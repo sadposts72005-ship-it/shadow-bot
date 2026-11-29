@@ -22,7 +22,7 @@ const __dirname = path.dirname(__filename);
 const BOT_ROOT = path.resolve(__dirname, '..');
 const SUB_BOTS_REGISTRY = path.join(BOT_ROOT, 'sessions', 'sub_bots_registry.json');
 
-const REMOTE_HUB_URL = 'https://shadow-bot-server.vercel.app';
+const REMOTE_HUB_URL = process.env.REMOTE_HUB_URL || 'https://shadow-bot-server-two.vercel.app';
 const HUB_TOKEN = 'SHADOW_HAJJ_SECURE_TOKEN_2026_9999';
 
 let isBridgeStarted = false;
