@@ -360,6 +360,11 @@ setTimeout(() => {
 
 // ✈️ تشغيل بوت تليجرام تلقائياً ومراقبته على السيرفر سحابياً 24/7 دون الحاجة لأي كمبيوتر
 setTimeout(async () => {
+    const isWorkerNode = Boolean(process.env.NODE_ROLE === 'worker' || process.env.WORKER_ROLE === 'worker' || (process.env.WORKER_ID && process.env.WORKER_ID !== 'worker_main' && process.env.WORKER_ID !== 'main' && process.env.WORKER_ID !== 'worker_1'));
+    if (isWorkerNode) {
+        console.log(`ℹ️ [Telegram] هذا السيرفر يعمل كوحدة فرعية (${process.env.WORKER_ID || 'worker'})، تم تخطي تشغيل تليجرام لمنع التعارض.`);
+        return;
+    }
     try {
         const tgToken = getSanitizedTelegramToken();
         console.log('✈️ [Telegram] جاري تشغيل بوت تليجرام السحابي 24/7 على الاستضافة...');
@@ -951,5 +956,12 @@ export async function startShadowBot() {
     });
 }
 
-// تشغيل البوت الأساسي لشادو
-startShadowBot();
+// تشغيل البوت الأساسي لشادو (على السيرفر الرئيسي فقط لمنع تعارض اتصال الواتساب)
+const isWorkerClusterNode = Boolean(process.env.NODE_ROLE === 'worker' || process.env.WORKER_ROLE === 'worker' || (process.env.WORKER_ID && process.env.WORKER_ID !== 'worker_main' && process.env.WORKER_ID !== 'main' && process.env.WORKER_ID !== 'worker_1'));
+if (isWorkerClusterNode) {
+    console.log(`\n============================================================`);
+    console.log(`🤖 [Cluster Worker: ${process.env.WORKER_ID || 'worker'}] شغال كوحدة خادم إضافية لتشغيل وتوزيع البوتات الفرعية بنجاح!`);
+    console.log(`============================================================\n`);
+} else {
+    startShadowBot();
+}

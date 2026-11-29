@@ -24,6 +24,7 @@ const SUB_BOTS_REGISTRY = path.join(BOT_ROOT, 'sessions', 'sub_bots_registry.jso
 
 const REMOTE_HUB_URL = process.env.REMOTE_HUB_URL || 'https://shadow-bot-server-two.vercel.app';
 const HUB_TOKEN = 'SHADOW_HAJJ_SECURE_TOKEN_2026_9999';
+export const WORKER_ID = process.env.WORKER_ID || (process.env.NODE_ROLE === 'worker' ? ('worker_' + Math.random().toString(36).substring(2, 7)) : 'worker_main');
 
 let isBridgeStarted = false;
 let isPolling = false;
@@ -282,7 +283,7 @@ export function startBridgeWorker() {
                     'Content-Type': 'application/json',
                     'Authorization': `Bearer ${HUB_TOKEN}`
                 },
-                body: JSON.stringify({ subbots: list, stats })
+                body: JSON.stringify({ workerId: WORKER_ID, subbots: list, stats })
             });
         } catch (_) {}
     }
@@ -295,7 +296,7 @@ export function startBridgeWorker() {
         if (isPolling) return;
         isPolling = true;
         try {
-            const res = await fetch(`${REMOTE_HUB_URL}/api/bridge/tasks`, {
+            const res = await fetch(`${REMOTE_HUB_URL}/api/bridge/tasks?workerId=${encodeURIComponent(WORKER_ID)}`, {
                 headers: { 'Authorization': `Bearer ${HUB_TOKEN}` }
             });
             if (res.ok) {
