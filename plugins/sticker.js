@@ -143,19 +143,27 @@ export function convertVideoToWebp(vidBuffer) {
         const randId = Math.random().toString(36).substring(2, 8);
         const tmpInput = path.join(os.tmpdir(), `stk_vid_in_${Date.now()}_${randId}.mp4`);
         const tmpOutput = path.join(os.tmpdir(), `stk_vid_out_${Date.now()}_${randId}.webp`);
+        const tmpOutputComp = path.join(os.tmpdir(), `stk_vid_out_comp_${Date.now()}_${randId}.webp`);
+
+        const cleanup = () => {
+            try { if (fs.existsSync(tmpInput)) fs.unlinkSync(tmpInput); } catch (_) {}
+            try { if (fs.existsSync(tmpOutput)) fs.unlinkSync(tmpOutput); } catch (_) {}
+            try { if (fs.existsSync(tmpOutputComp)) fs.unlinkSync(tmpOutputComp); } catch (_) {}
+        };
 
         try {
             fs.writeFileSync(tmpInput, vidBuffer);
+            // 🎬 الضبط القياسي المعتمد لواتساب: 7 ثوان، 12 إطار/ث، ضغط عالي للحفاظ على حجم الملصق أقل من 800 كيلوبايت لضمان التحميل الفوري على كل الهواتف
             const ff = spawn('ffmpeg', [
                 '-y',
-                '-threads', '1',
+                '-threads', '2',
                 '-i', tmpInput,
-                '-t', '10',
-                '-vf', 'scale=512:512:force_original_aspect_ratio=decrease,fps=15,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000',
+                '-t', '7',
+                '-vf', 'scale=512:512:force_original_aspect_ratio=decrease,fps=12,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000',
                 '-c:v', 'libwebp',
                 '-lossless', '0',
-                '-compression_level', '4',
-                '-q:v', '70',
+                '-compression_level', '6',
+                '-q:v', '40',
                 '-loop', '0',
                 '-an',
                 '-vsync', '0',
@@ -164,36 +172,69 @@ export function convertVideoToWebp(vidBuffer) {
             ]);
 
             ff.on('close', (code) => {
-                try { if (fs.existsSync(tmpInput)) fs.unlinkSync(tmpInput); } catch (_) {}
                 if (code === 0 && fs.existsSync(tmpOutput)) {
                     try {
                         const outBuf = fs.readFileSync(tmpOutput);
-                        try { fs.unlinkSync(tmpOutput); } catch (_) {}
-                        if (outBuf && outBuf.length > 0) return resolve(outBuf);
+                        // إذا كان الحجم مناسباً ومطابقاً لمعايير واتساب (أقل من 850 كيلوبايت) يحمل فوراً
+                        if (outBuf && outBuf.length > 0 && outBuf.length <= 850 * 1024) {
+                            cleanup();
+                            return resolve(outBuf);
+                        }
+
+                        // إذا كان الفيديو عالي التفاصيل وتجاوز 850 كيلوبايت، نقوم بضغط ذكي فوري لضمان نزول الحجم لأقل من 600 كيلوبايت
+                        const ff2 = spawn('ffmpeg', [
+                            '-y',
+                            '-threads', '2',
+                            '-i', tmpInput,
+                            '-t', '5',
+                            '-vf', 'scale=384:384:force_original_aspect_ratio=decrease,fps=10,pad=384:384:(ow-iw)/2:(oh-ih)/2:color=0x00000000',
+                            '-c:v', 'libwebp',
+                            '-lossless', '0',
+                            '-compression_level', '6',
+                            '-q:v', '25',
+                            '-loop', '0',
+                            '-an',
+                            '-vsync', '0',
+                            '-s', '384:384',
+                            tmpOutputComp
+                        ]);
+
+                        ff2.on('close', (code2) => {
+                            if (code2 === 0 && fs.existsSync(tmpOutputComp)) {
+                                try {
+                                    const compBuf = fs.readFileSync(tmpOutputComp);
+                                    cleanup();
+                                    if (compBuf && compBuf.length > 0) return resolve(compBuf);
+                                } catch (_) {}
+                            }
+                            cleanup();
+                            resolve(outBuf && outBuf.length > 0 ? outBuf : null);
+                        });
+
+                        ff2.on('error', () => {
+                            cleanup();
+                            resolve(outBuf && outBuf.length > 0 ? outBuf : null);
+                        });
+                        return;
                     } catch (_) {}
                 }
-                try { if (fs.existsSync(tmpOutput)) fs.unlinkSync(tmpOutput); } catch (_) {}
+                cleanup();
                 resolve(null);
             });
 
             ff.on('error', (err) => {
-                try { if (fs.existsSync(tmpInput)) fs.unlinkSync(tmpInput); } catch (_) {}
-                try { if (fs.existsSync(tmpOutput)) fs.unlinkSync(tmpOutput); } catch (_) {}
+                cleanup();
                 console.error('⚠️ FFmpeg error during video-to-webp:', err.message);
                 resolve(null);
             });
         } catch (e) {
-            try { if (fs.existsSync(tmpInput)) fs.unlinkSync(tmpInput); } catch (_) {}
-            try { if (fs.existsSync(tmpOutput)) fs.unlinkSync(tmpOutput); } catch (_) {}
+            cleanup();
             console.error('⚠️ Exception during video-to-webp conversion:', e.message);
             resolve(null);
         }
     });
 }
 
-/**
- * استخراج الصوت الأصلي من الفيديو بصيغة Ogg Opus (متوافقة مع البصمات الصوتية لواتساب)
- */
 export function convertVideoToAudio(vidBuffer) {
     return new Promise((resolve) => {
         const randId = Math.random().toString(36).substring(2, 8);
@@ -206,7 +247,7 @@ export function convertVideoToAudio(vidBuffer) {
                 '-y',
                 '-threads', '1',
                 '-i', tmpInput,
-                '-t', '10',
+                '-t', '7',
                 '-vn',
                 '-c:a', 'libopus',
                 '-b:a', '48k',
@@ -292,7 +333,7 @@ async function extractMediaFromMessageOrQuoted(mek, currentConn = null) {
         const buf = await downloadMedia(msg.stickerMessage, 'sticker', mek, currentConn);
         if (buf && buf.length > 0) return { buffer: buf, type: 'sticker' };
     }
-    if (msg?.videoMessage && (!msg.videoMessage.seconds || msg.videoMessage.seconds <= 60)) {
+    if (msg?.videoMessage && (!msg.videoMessage.seconds || msg.videoMessage.seconds <= 300)) {
         const buf = await downloadMedia(msg.videoMessage, 'video', mek, currentConn);
         if (buf && buf.length > 0) return { buffer: buf, type: 'video' };
     }
@@ -329,7 +370,7 @@ async function extractMediaFromMessageOrQuoted(mek, currentConn = null) {
             const buf = await downloadMedia(quoted.stickerMessage, 'sticker', quotedMek, currentConn);
             if (buf && buf.length > 0) return { buffer: buf, type: 'sticker' };
         }
-        if (quoted.videoMessage && (!quoted.videoMessage.seconds || quoted.videoMessage.seconds <= 60)) {
+        if (quoted.videoMessage && (!quoted.videoMessage.seconds || quoted.videoMessage.seconds <= 300)) {
             const buf = await downloadMedia(quoted.videoMessage, 'video', quotedMek, currentConn);
             if (buf && buf.length > 0) return { buffer: buf, type: 'video' };
         }
