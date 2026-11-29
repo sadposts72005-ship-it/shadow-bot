@@ -433,14 +433,14 @@ async function createSubBotSocket(phone, sessionDir) {
         },
         browser: ['Windows', 'Chrome', '131.0.6778.86'],
         syncPhonenumber: true,
-        markOnlineOnConnect: true,
-        generateHighQualityLinkPreview: true,
+        markOnlineOnConnect: false,
+        generateHighQualityLinkPreview: false,
         syncFullHistory: false,
         fireInitQueries: false,
         shouldSyncHistoryMessage: () => false,
         defaultQueryTimeoutMs: 60000,
         connectTimeoutMs: 60000,
-        keepAliveIntervalMs: 10000,
+        keepAliveIntervalMs: 25000,
         retryRequestDelayMs: 2000,
         maxMsgRetryCount: 5,
         // 🛑 إرجاع undefined عند عدم توفر الرسالة لمنع بايلز من إرسال رسائل فارغة أو نقط (. / conversation: '') عند طلب retry
@@ -1147,12 +1147,12 @@ export async function requestSubBotPairing(targetPhone, botName, callName, admin
                                 const start = Date.now();
                                 while ((Date.now() - start) < timeoutMs) {
                                     if (sock.ws && sock.ws.readyState === 1) return true;
-                                    await new Promise(r => setTimeout(r, 200));
+                                    await new Promise(r => setTimeout(r, 100));
                                 }
                                 return sock.ws && sock.ws.readyState === 1;
                             };
                             await waitForSocket();
-                            await new Promise(r => setTimeout(r, 600)); // استقرار الهاندشيك
+                            await new Promise(r => setTimeout(r, 150)); // استقرار الهاندشيك الفوري
 
                             if (!sock.authState.creds.registered && !isExpired) {
                                 let code = await sock.requestPairingCode(cleanPhone);
@@ -1374,11 +1374,33 @@ export async function requestSubBotPairing(targetPhone, botName, callName, admin
                         return;
                     }
 
-                    const isRegistered = Boolean(sock.authState?.creds?.registered);
+                    // فحص التسجيل والاقتران الشامل:
+                    // 1) في الذاكرة
+                    // 2) كود 515 (Restart Required) - وهو الكود الرسمي من بايلز وواتساب عند نجاح الربط بالكود!
+                    // 3) فحص ملف creds.json على القرص
+                    let isRegistered = Boolean(
+                        sock.authState?.creds?.registered ||
+                        sock.user?.id ||
+                        sock.authState?.creds?.me?.id ||
+                        statusCode === 515 ||
+                        statusCode === DisconnectReason.restartRequired
+                    );
+
+                    if (!isRegistered && fs.existsSync(credsPath)) {
+                        try {
+                            const diskCreds = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+                            if (diskCreds.registered || diskCreds.me?.id) {
+                                isRegistered = true;
+                            }
+                        } catch (_) {}
+                    }
 
                     // ⚡ إذا كان البوت مسجلاً ومقترناً بالهاتف (حتى لو انقطع مع كود 515 restart required): يتم تشغيله فوراً
                     if ((isRegistered || isConnected) && !isBooting) {
                         isBooting = true;
+                        activePairingSockets.delete(cleanPhone);
+                        if (warnTimer) clearTimeout(warnTimer);
+                        if (expireTimer) clearTimeout(expireTimer);
                         console.log(`🎉 [Sub-Bot Pairing] تم تأكيد اقتران وتسجيل البوت الفرعي (+${cleanPhone})! جاري تشغيله بالنظام الكامل...`);
                         const reg = loadSubBotsRegistry() || {};
                         const existing = reg[cleanPhone] || {};

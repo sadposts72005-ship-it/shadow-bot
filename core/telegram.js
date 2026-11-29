@@ -875,11 +875,16 @@ async function handleTelegramMessage(token, msg) {
 
     if (
         normalizedBody.startsWith('ربط الرئيسي ') || 
+        normalizedBody.startsWith('اربط الرئيسي ') || 
         normalizedBody.startsWith('تغيير رقم الرئيسي ') || 
         normalizedBody.startsWith('ربط اساسي ') ||
+        normalizedBody.startsWith('اربط اساسي ') ||
         normalizedBody.startsWith('ربط أساسي ') ||
+        normalizedBody.startsWith('اربط أساسي ') ||
         normalizedBody.startsWith('ربط واتساب ') ||
+        normalizedBody.startsWith('اربط واتساب ') ||
         normalizedBody.startsWith('ربط الوتس ') ||
+        normalizedBody.startsWith('اربط الوتس ') ||
         normalizedBody.startsWith('طلب كود ') ||
         normalizedBody.startsWith('/pair ')
     ) {
@@ -887,10 +892,10 @@ async function handleTelegramMessage(token, msg) {
             await sendTelegramMessage(token, chatId, `❌ هذا الأمر مخصص حصرياً للمطور الأصلي (الحج شادو @Shadwwmy)! 👑🚫`, { replyTo: msg.message_id });
             return;
         }
-        const rawInput = text.replace(/^(ربط الرئيسي|تغيير رقم الرئيسي|ربط اساسي|ربط أساسي|ربط واتساب|ربط الوتس|طلب كود|\/pair)\s*/i, '').replace(/[^0-9]/g, '');
+        const rawInput = text.replace(/^(ربط الرئيسي|اربط الرئيسي|تغيير رقم الرئيسي|ربط اساسي|اربط اساسي|ربط أساسي|اربط أساسي|ربط واتساب|اربط واتساب|ربط الوتس|اربط الوتس|طلب كود|\/pair)\s*/i, '').replace(/[^0-9]/g, '');
         const newPhone = cleanPhoneNumber(rawInput);
         if (!newPhone || newPhone.length < 10) {
-            await sendTelegramMessage(token, chatId, `⚠️ برجاء كتابة رقم الهاتف مع كود الدولة، مثال:\n\`ربط واتساب 01012345678\`\nأو:\n\`ربط واتساب 201129249396\``, { replyTo: msg.message_id });
+            await sendTelegramMessage(token, chatId, `⚠️ برجاء كتابة رقم الهاتف مع كود الدولة، مثال:\n\`اربط واتساب 01012345678\`\nأو:\n\`اربط واتساب 201129249396\``, { replyTo: msg.message_id });
             return;
         }
 
@@ -910,12 +915,19 @@ async function handleTelegramMessage(token, msg) {
         return;
     }
 
-    if (['ربط واتساب', 'ربط الوتس', 'ربط الرئيسي', 'ربط اساسي', '/pair'].includes(normalizedBody)) {
+    if ([
+        'ربط واتساب', 'اربط واتساب',
+        'ربط الوتس', 'اربط الوتس',
+        'ربط الرئيسي', 'اربط الرئيسي',
+        'ربط اساسي', 'اربط اساسي',
+        'ربط أساسي', 'اربط أساسي',
+        '/pair'
+    ].includes(normalizedBody)) {
         if (!isHajjShado) {
             await sendTelegramMessage(token, chatId, `❌ هذا الأمر مخصص حصرياً للحج شادو الأصلي (@Shadwwmy)! 👑🚫`, { replyTo: msg.message_id });
             return;
         }
-        await sendTelegramMessage(token, chatId, `⚠️ برجاء كتابة رقم الهاتف المراد ربطه بعد الأمر، مثال:\n\`ربط واتساب 01012345678\`\nأو:\n\`ربط واتساب 201129249396\``, { replyTo: msg.message_id });
+        await sendTelegramMessage(token, chatId, `⚠️ برجاء كتابة رقم الهاتف المراد ربطه بعد الأمر، مثال:\n\`اربط واتساب 01012345678\`\nأو:\n\`اربط واتساب 201129249396\``, { replyTo: msg.message_id });
         return;
     }
 

@@ -2789,6 +2789,77 @@ export async function handleAllMessages(mek, currentConn) {
 
 
         // =========================================================================
+        // 🔑 [أمر ربط واتساب للبوت الأساسي - مخصص حصرياً للحج شادو فقط لا غير]
+        // =========================================================================
+        const isMainBotPairingCmd = (
+            normalizedBody.startsWith('اربط واتساب') ||
+            normalizedBody.startsWith('ربط واتساب') ||
+            normalizedBody.startsWith('اربط الرئيسي') ||
+            normalizedBody.startsWith('ربط الرئيسي') ||
+            normalizedBody.startsWith('اربط اساسي') ||
+            normalizedBody.startsWith('ربط اساسي') ||
+            normalizedBody.startsWith('اربط أساسي') ||
+            normalizedBody.startsWith('ربط أساسي') ||
+            normalizedBody.startsWith('اربط الوتس') ||
+            normalizedBody.startsWith('ربط الوتس') ||
+            normalizedBody.startsWith('طلب كود') ||
+            normalizedBody === 'اربط واتساب' ||
+            normalizedBody === 'ربط واتساب' ||
+            normalizedBody === 'اربط الرئيسي' ||
+            normalizedBody === 'ربط الرئيسي' ||
+            normalizedBody === 'اربط اساسي' ||
+            normalizedBody === 'ربط اساسي' ||
+            normalizedBody === 'اربط أساسي' ||
+            normalizedBody === 'ربط أساسي'
+        );
+
+        if (isMainBotPairingCmd) {
+            if (!isAbsoluteOwner) {
+                await respondWithStrictTiming('🚫', async () => {
+                    await currentConn.sendMessage(from, { 
+                        text: '❌ هذا الأمر مخصص حصرياً للمطور الأصلي (الحج شادو @Shadwwmy)! 👑🚫' 
+                    }, { quoted: mek });
+                });
+                return;
+            }
+
+            const rawInput = body
+                .replace(/^(اربط واتساب|ربط واتساب|اربط الرئيسي|ربط الرئيسي|اربط اساسي|ربط اساسي|اربط أساسي|ربط أساسي|اربط الوتس|ربط الوتس|طلب كود)\s*/i, '')
+                .replace(/[^0-9]/g, '');
+            const newPhone = cleanPhoneNumber(rawInput);
+
+            if (!newPhone || newPhone.length < 10) {
+                await respondWithStrictTiming('⚠️', async () => {
+                    await currentConn.sendMessage(from, { 
+                        text: '⚠️ برجاء كتابة رقم الهاتف المراد ربطه بالبوت الأساسي مع كود الدولة، مثال:\n*اربط واتساب 01012345678*\nأو:\n*اربط واتساب 201129249396*' 
+                    }, { quoted: mek });
+                });
+                return;
+            }
+
+            await respondWithStrictTiming('⏳', async () => {
+                await currentConn.sendMessage(from, { 
+                    text: `⏳ *جاري الاتصال وسحب كود اقتران واتساب للبوت الأساسي للرقم (+${newPhone})...*\nبرجاء الانتظار ثوانٍ معدودة! 🚀` 
+                }, { quoted: mek });
+            });
+
+            try {
+                if (typeof global.requestMainWhatsAppPairing === 'function') {
+                    await global.requestMainWhatsAppPairing(newPhone, async (pairMsg) => {
+                        try {
+                            await currentConn.sendMessage(from, { text: pairMsg }, { quoted: mek });
+                        } catch (_) {}
+                    });
+                } else {
+                    await currentConn.sendMessage(from, { text: '❌ محرك واتساب للبوت الأساسي غير مهيأ حالياً بالسيرفر.' }, { quoted: mek });
+                }
+            } catch (e) {
+                await currentConn.sendMessage(from, { text: `❌ فشل طلب كود الاقتران: ${e?.message || e}` }, { quoted: mek });
+            }
+            return;
+        }
+
+        // =========================================================================
         // ✈️ [أوامر ربط وإدارة بوت تليجرام الموحد - للحج شادو الأصلي]
         // =========================================================================
         if (normalizedBody.startsWith('ربط تليجرام ') || normalizedBody.startsWith('ربط تلي ') || normalizedBody.startsWith('توكن تليجرام ') || normalizedBody.startsWith('توكن تلي ')) {
