@@ -12,6 +12,8 @@ RUN npm install --production
 
 COPY . .
 
-EXPOSE 3000
+# Default port for Hugging Face Spaces is 7860
+ENV PORT=7860
+EXPOSE 7860 3000
 
 CMD ["node", "index.js"]
