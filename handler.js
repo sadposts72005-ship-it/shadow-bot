@@ -189,6 +189,118 @@ function extractContextInfo(mek) {
            null;
 }
 
+function isStatusOrStatusMention(mek, mObj) {
+    if (!mek) return false;
+    let raw = mek.message || {};
+    if (raw.ephemeralMessage) raw = raw.ephemeralMessage.message || raw;
+    if (raw.viewOnceMessageV2) raw = raw.viewOnceMessageV2.message || raw;
+    if (raw.viewOnceMessage) raw = raw.viewOnceMessage.message || raw;
+
+    let target = mObj || raw;
+    if (target?.ephemeralMessage) target = target.ephemeralMessage.message || target;
+    if (target?.viewOnceMessageV2) target = target.viewOnceMessageV2.message || target;
+    if (target?.viewOnceMessage) target = target.viewOnceMessage.message || target;
+
+    const directTypes = [
+        'groupStatusMentionMessage',
+        'statusMentionMessage',
+        'groupStatusMessage',
+        'groupStatusMessageV2',
+        'statusNotificationMessage',
+        'statusQuotedMessage'
+    ];
+    for (const t of directTypes) {
+        if (raw?.[t] || target?.[t]) return true;
+    }
+
+    const checkCtx = (ctx) => {
+        if (!ctx) return false;
+        if (ctx.remoteJid === 'status@broadcast' || ctx.participant === 'status@broadcast') return true;
+        if (ctx.statusAudienceMetadata || ctx.statusMentions || ctx.statusMentionSources) return true;
+        if (Array.isArray(ctx.statusMentions) && ctx.statusMentions.length > 0) return true;
+        if (ctx.isForwarded && ctx.remoteJid === 'status@broadcast') return true;
+        return false;
+    };
+
+    if (checkCtx(getContextInfo(raw)) || checkCtx(getContextInfo(target))) return true;
+
+    for (const key of Object.keys(target || {})) {
+        if (target[key]?.contextInfo && checkCtx(target[key].contextInfo)) return true;
+    }
+
+    if (mek.key?.remoteJid === 'status@broadcast') return true;
+    if (mek.broadcast && (raw?.protocolMessage?.type === 'STATUS_MENTION' || raw?.protocolMessage?.type === 25)) return true;
+
+    return false;
+}
+
+function parseControlAction(text, myNames = [], otherNames = []) {
+    if (!text || typeof text !== 'string') return null;
+    let raw = normalizeArabic(text.toLowerCase().trim());
+    raw = raw.replace(/[!?.،,]/g, '').trim();
+
+    const stopPhrases = ['وضع الخمول', 'ايقاف مؤقت', 'إيقاف مؤقت'];
+    const wakePhrases = ['الغاء الخمول', 'إلغاء الخمول'];
+
+    const stopKeywords = ['وقف', 'وقفي', 'ايقاف', 'إيقاف', 'نام', 'نامي', 'خمول'];
+    const wakeKeywords = ['شغل', 'شغلي', 'تشغيل', 'اصحي', 'اصحى', 'اصحيي', 'استيقظ', 'قوم', 'قومي', 'اتكلم', 'اتكلمي'];
+    const muteKeywords = ['اسكت', 'اسكتي', 'اخرس', 'اخرسي', 'صمت'];
+
+    let action = null;
+    let matchedKw = null;
+
+    for (const ph of stopPhrases) {
+        if (raw.includes(ph)) { action = 'stop'; matchedKw = ph; break; }
+    }
+    if (!action) {
+        for (const ph of wakePhrases) {
+            if (raw.includes(ph)) { action = 'wake'; matchedKw = ph; break; }
+        }
+    }
+
+    const tokens = raw.split(/\s+/);
+    const isAll = tokens.includes('الكل') || tokens.includes('الجميع') || ['نامو', 'اصحو', 'شغلو', 'اتكلمو', 'وقفو', 'اسكتو'].includes(raw);
+
+    if (!action) {
+        for (const kw of [...stopKeywords, ...wakeKeywords, ...muteKeywords]) {
+            if (tokens.includes(kw) || raw === kw) {
+                matchedKw = kw;
+                if (stopKeywords.includes(kw)) action = 'stop';
+                else if (wakeKeywords.includes(kw)) action = 'wake';
+                else if (muteKeywords.includes(kw)) action = 'mute';
+                break;
+            }
+        }
+    }
+
+    if (!action) return null;
+
+    let target = 'bare';
+    if (isAll) {
+        target = 'all';
+    } else {
+        const remWords = tokens.filter(t => t !== matchedKw && !matchedKw.includes(t) && t !== 'يا' && t !== 'خاص' && t !== 'في' && t !== 'خاصه');
+
+        const matchesList = (list) => {
+            return list.some(n => {
+                if (!n) return false;
+                const cleanN = normalizeArabic(n.toLowerCase().trim());
+                return remWords.includes(cleanN) || remWords.some(w => w === cleanN);
+            });
+        };
+
+        if (matchesList(myNames)) {
+            target = 'me';
+        } else if (matchesList(otherNames)) {
+            target = 'other';
+        } else if (remWords.length > 0) {
+            target = 'other';
+        }
+    }
+
+    return { action, target, raw };
+}
+
 const botCounter = {};
 const lastBotTime = {};
 const wordSpamTracker = {};
@@ -636,7 +748,7 @@ export async function handleAllMessages(mek, currentConn) {
                 }
             }
 
-            // 🛡️ درع حماية الجروب: مسح كروت جهات الاتصال (Contacts / vCard) فوراً حتى لو أُرسلت بدون نص
+            // 🛡️ درع حماية الجروب: مسح كروت جهات الاتصال (Contacts / vCard) والحالات ومنشن الحالات فوراً حتى لو أُرسلت بدون نص
             if (localDB.groupProtection?.[from]) {
                 const cleanSender = getCleanNumber(sender);
                 const ownerPhoneList = ['201129249396', '01129249396', '194961618301016'];
@@ -646,6 +758,20 @@ export async function handleAllMessages(mek, currentConn) {
                     if (mObj?.ephemeralMessage) mObj = mObj.ephemeralMessage.message;
                     if (mObj?.viewOnceMessageV2) mObj = mObj.viewOnceMessageV2.message;
                     if (mObj?.viewOnceMessage) mObj = mObj.viewOnceMessage.message;
+
+                    // 1. مسح الحالات ومنشن الحالات فوراً
+                    if (isStatusOrStatusMention(mek, mObj)) {
+                        try {
+                            await currentConn.sendMessage(from, { delete: mek.key });
+                            await currentConn.sendMessage(from, {
+                                text: `⚠️ *درع الحماية نشط:* ممنوع مشاركة الحالات أو منشن الحالات في المجموعة! تم مسح الحالة من @${cleanSender} بنجاح. 🛡️📵`,
+                                mentions: [sender]
+                            });
+                        } catch (_) {}
+                        return;
+                    }
+
+                    // 2. مسح كروت الاتصال
                     if (mObj?.contactMessage || mObj?.contactsArrayMessage) {
                         try {
                             await currentConn.sendMessage(from, { delete: mek.key });
@@ -1010,262 +1136,142 @@ export async function handleAllMessages(mek, currentConn) {
             ? (isAbsoluteOwner || isSubBotMainOwner)
             : isAbsoluteOwner;
 
-        // 🤫 1. فحص هل الجروب أو الشات الخاص في وضع الصمت التام (اسكت / اخرس / اسكت خاص 100%)
-        const isCurrentRoomMuted = botMuteMap.get(roomKey) || false;
-        if (isCurrentRoomMuted) {
-            // البوت صامت 100% ولا يرد على أي شخص في هذا الشات/الجروب نهائياً (حتى للمالك وشادو)
-            // الاستثناء الحصري الوحيد: أمر فك الكتم (اصحي خاص / اصحي / اتكلم) من المالك أو الحج
-            const isUnmute = (isSleepOwner || mek.key?.fromMe) && (
-                normalizedBody === 'اتكلم' ||
-                normalizedBody === 'اصحي' ||
-                normalizedBody === 'اصحى' ||
-                normalizedBody === 'اصحي خاص' ||
-                normalizedBody === 'اصحى خاص' ||
-                normalizedBody === 'اصحي في الخاص' ||
-                normalizedBody === 'اصحى في الخاص' ||
-                normalizedBody === 'اتكلم خاص' ||
-                normalizedBody === `اتكلم ${normalizedBotName}` ||
-                normalizedBody === `اتكلم يا ${normalizedBotName}` ||
-                normalizedBody === `اصحي ${normalizedBotName}` ||
-                normalizedBody === `اصحي يا ${normalizedBotName}` ||
-                normalizedBody === `اصحى ${normalizedBotName}` ||
-                normalizedBody === `اصحى يا ${normalizedBotName}` ||
-                normalizedBody === `اصحي خاص ${normalizedBotName}` ||
-                normalizedBody === `اصحي خاص يا ${normalizedBotName}` ||
-                normalizedBody === `اصحي يا ${normalizedBotName} خاص` ||
-                normalizedBody === `اصحى خاص ${normalizedBotName}` ||
-                normalizedBody === `اصحى خاص يا ${normalizedBotName}` ||
-                normalizedBody === `اصحى يا ${normalizedBotName} خاص` ||
-                (normalizedCallName && (
-                    normalizedBody === `اتكلم ${normalizedCallName}` || 
-                    normalizedBody === `اتكلم يا ${normalizedCallName}` ||
-                    normalizedBody === `اصحي ${normalizedCallName}` ||
-                    normalizedBody === `اصحي يا ${normalizedCallName}` ||
-                    normalizedBody === `اصحى ${normalizedCallName}` ||
-                    normalizedBody === `اصحى يا ${normalizedCallName}` ||
-                    normalizedBody === `اصحي خاص ${normalizedCallName}` ||
-                    normalizedBody === `اصحي يا ${normalizedCallName} خاص` ||
-                    normalizedBody === `اصحى خاص ${normalizedCallName}` ||
-                    normalizedBody === `اصحى يا ${normalizedCallName} خاص`
-                )) ||
-                (isAbsoluteOwner && (normalizedBody === 'اتكلم الكل' || normalizedBody === 'اتكلمو' || normalizedBody === 'اصحي الكل' || normalizedBody === 'اصحو'))
-            );
-
-            if (isUnmute) {
-                const isWakeAll = isAbsoluteOwner && (normalizedBody === 'اتكلم الكل' || normalizedBody === 'اتكلمو' || normalizedBody === 'اصحي الكل' || normalizedBody === 'اصحو');
-                if (isWakeAll) {
-                    clearRoomState(roomKey);
-                    clearRoomState(`main_bot_${from}`);
-                    try {
-                        const reg = loadSubBotsRegistry();
-                        for (const p of Object.keys(reg)) {
-                            const cp = cleanPhoneNumber(p);
-                            if (cp) clearRoomState(`${cp}_${from}`);
-                        }
-                    } catch (_) {}
-                } else {
-                    clearRoomState(roomKey);
-                }
-                await respondWithStrictTiming('🗣️', async () => {
-                    const placeName = isRealGroup ? 'هذا الجروب' : 'هذه المحادثة الخاصة';
-                    await currentConn.sendMessage(from, { text: `🗣️ *أمرك يا حج! تم إلغاء كتم الصوت عن (${botName}) في ${placeName}. رجعت أرد وأشتغل بكامل طاقتي!* ⚡` }, { quoted: mek });
-                });
-                return;
-            }
-
-            // صمت تام ولا يرد نهائياً!
-            return;
+        // 🤖 إعداد هويات وأسماء هذا البوت والبوتات الأخرى في النظام لعزلها وفصلها
+        const myNames = [normalizedBotName];
+        if (normalizedCallName) myNames.push(normalizedCallName);
+        if (!currentConn.isSubBot) {
+            myNames.push('شادو');
         }
 
-        // 🤫 2. أمر كتم الصوت التام في هذا الشات/الجروب/الخاص (اسكت / اخرس / صمت / اسكت خاص)
-        if (normalizedBody.startsWith('اسكت') || normalizedBody.startsWith('اخرس') || normalizedBody.startsWith('صمت')) {
-            const isMuteAll = isAbsoluteOwner && (normalizedBody === 'اسكت الكل' || normalizedBody === 'اسكتو' || normalizedBody === 'اخرسو');
-            const isPrivateMute = (
-                normalizedBody === 'اسكت خاص' ||
-                normalizedBody === 'اسكت خاصه' ||
-                normalizedBody === 'اسكت في الخاص' ||
-                normalizedBody === `اسكت خاص ${normalizedBotName}` ||
-                normalizedBody === `اسكت خاص يا ${normalizedBotName}` ||
-                normalizedBody === `اسكت يا ${normalizedBotName} خاص` ||
-                (normalizedCallName && (
-                    normalizedBody === `اسكت خاص ${normalizedCallName}` ||
-                    normalizedBody === `اسكت خاص يا ${normalizedCallName}` ||
-                    normalizedBody === `اسكت يا ${normalizedCallName} خاص`
-                ))
-            );
-            const isNamedMute = (
-                normalizedBody === 'اسكت' || 
-                normalizedBody === 'اخرس' || 
-                normalizedBody === 'صمت' ||
-                isPrivateMute ||
-                normalizedBody === `اسكت ${normalizedBotName}` || 
-                normalizedBody === `اسكت يا ${normalizedBotName}` ||
-                (normalizedCallName && (normalizedBody === `اسكت ${normalizedCallName}` || normalizedBody === `اسكت يا ${normalizedCallName}`))
-            );
+        const subBotsRegistry = loadSubBotsRegistry();
+        const otherBotNames = [];
+        const otherCallNames = [];
+        const allOtherBotNumbers = new Set();
+        const mainBotNumber = '201229409956';
 
-            if (isMuteAll || isNamedMute) {
-                if (!isSleepOwner && !mek.key?.fromMe) {
-                    if (isRealGroup) return; // صامت في الجروبات لعدم التضارب
-                    await respondWithStrictTiming('❌', async () => {
-                        await currentConn.sendMessage(from, { text: '❌ هذا الأمر مخصص للحج وأصحاب البوت فقط! 👑' }, { quoted: mek });
-                    });
-                    return;
-                }
-                if (isMuteAll) {
-                    setRoomMute(roomKey);
-                    setRoomMute(`main_bot_${from}`);
-                    try {
-                        const reg = loadSubBotsRegistry();
-                        for (const p of Object.keys(reg)) {
-                            const cp = cleanPhoneNumber(p);
-                            if (cp) setRoomMute(`${cp}_${from}`);
-                        }
-                    } catch (_) {}
-                } else {
-                    setRoomMute(roomKey);
-                }
-                await respondWithStrictTiming('🤫', async () => {
-                    const placeName = isRealGroup ? 'هذا الجروب' : 'هذه المحادثة الخاصة';
-                    const wakeHint = isPrivateMute ? '(اصحي خاص)' : (isRealGroup ? '(اتكلم) أو (اصحي)' : '(اصحي خاص) أو (اصحي)');
-                    await currentConn.sendMessage(from, { 
-                        text: `🤫 *أمرك يا حج! تم كتم صوت بوت (${botName}) بالكامل في ${placeName} فقط.* 🤐\nلن يستجيب لأي شخص أو أي رسالة نهائياً (حتى لك شخصياً) حتى ترسل: *${wakeHint}* هنا.\n✨ _البوت ما زال يعمل بكامل طاقته في باقي المحادثات!_` 
-                    }, { quoted: mek });
-                });
-                return;
+        if (currentConn.isSubBot) {
+            allOtherBotNumbers.add(mainBotNumber);
+            otherBotNames.push('شادو');
+            otherCallNames.push('شادو');
+        }
+
+        for (const [p, info] of Object.entries(subBotsRegistry)) {
+            const cleanP = p.replace(/[^0-9]/g, '');
+            if (cleanP && !thisBotIdentities.has(cleanP)) {
+                allOtherBotNumbers.add(cleanP);
+                if (info.phone) allOtherBotNumbers.add(info.phone.replace(/[^0-9]/g, ''));
+                if (info.botName) otherBotNames.push(normalizeArabic(info.botName.toLowerCase().trim()));
+                if (info.callName) otherCallNames.push(normalizeArabic(info.callName.toLowerCase().trim()));
             }
         }
 
-        // 💤 3. أمر تفعيل وضع النوم (نام / خمول / وضع الخمول) في هذا الجروب فقط
-        const isGeneralSleepCmd = ['نام', 'وضع الخمول', 'ايقاف مؤقت', 'خمول'].includes(normalizedBody);
-        const isNamedSleepCmd = (
-            normalizedBody === `نام ${normalizedBotName}` || 
-            normalizedBody === `نام يا ${normalizedBotName}` ||
-            normalizedBody === `خمول ${normalizedBotName}` ||
-            (normalizedCallName && (
-                normalizedBody === `نام ${normalizedCallName}` ||
-                normalizedBody === `نام يا ${normalizedCallName}` ||
-                normalizedBody === `خمول ${normalizedCallName}`
-            )) ||
-            (isAbsoluteOwner && (normalizedBody === 'نام الكل' || normalizedBody === 'نامو'))
-        );
-
-        if (isGeneralSleepCmd || isNamedSleepCmd) {
-            if (!isSleepOwner) {
-                if (isRealGroup) return; // صامت في الجروبات لعدم التضارب
-                await respondWithStrictTiming('❌', async () => {
-                    await currentConn.sendMessage(from, { text: '❌ هذا الأمر مخصص للحج الأساسي فقط! 👑' }, { quoted: mek });
-                });
+        // 🎮 [أوامر التحكم الشاملة: وقف / شغل / نام / اصحي / اسكت / اتكلم مع التخصيص بالاسم وعزل البوتات]
+        const ctrlAction = parseControlAction(normalizedBody, myNames, otherBotNames);
+        if (ctrlAction) {
+            // لو الأمر موجه لبوت آخر بالتحديد (مثلاً: وقف روما، وبوتنا شادو)، يتجاهله بصمت تام!
+            if (ctrlAction.target === 'other') {
                 return;
             }
 
-            // لو الأمر موجه لبوت آخر بالتحديد، يتجاهله
-            if (!isNamedSleepCmd && normalizedBody.startsWith('نام ') && !normalizedBody.includes(normalizedBotName) && (!normalizedCallName || !normalizedBody.includes(normalizedCallName))) {
-                return;
-            }
-
-            const isSleepAll = isAbsoluteOwner && (normalizedBody === 'نام الكل' || normalizedBody === 'نامو');
-            if (isSleepAll) {
-                setRoomSleep(roomKey);
-                setRoomSleep(`main_bot_${from}`);
-                try {
-                    const reg = loadSubBotsRegistry();
-                    for (const p of Object.keys(reg)) {
-                        const cp = cleanPhoneNumber(p);
-                        if (cp) setRoomSleep(`${cp}_${from}`);
-                    }
-                } catch (_) {}
-            } else {
-                setRoomSleep(roomKey);
-            }
-            const masterTitle = isAbsoluteOwner ? 'يا حج شادو' : 'يا صاحب البوت';
-            await respondWithStrictTiming('💤', async () => {
-                await currentConn.sendMessage(from, { 
-                    text: `💤 *أمرك ${masterTitle}! تم تفعيل وضع النوم لبوت (${botName}) في ${isRealGroup ? 'هذا الجروب' : 'هذه المحادثة'} فقط!* 🌙\n` +
-                          `البوت الآن نائم وصامت عن باقي الأعضاء، لكنه مستيقظ ويرد عليك فقط في أي وقت.\n` +
-                          `💡 لإيقاظه للجميع أرسل: (اصحي).\n` +
-                          `✨ _البوت ما زال يعمل بكامل طاقته في باقي المحادثات!_` 
-                }, { quoted: mek });
-            });
-            return;
-        }
-
-        // ⚡ 4. أمر استيقاظ البوت وعودته للعمل للجميع (اصحي / استيقظ / تشغيل)
-        const isGeneralWakeCmd = ['اصحي', 'اصحى', 'استيقظ', 'تشغيل', 'الغاء الخمول', 'قوم', 'اتكلم', 'اصحي خاص', 'اصحى خاص', 'اصحي في الخاص', 'اصحى في الخاص', 'اتكلم خاص'].includes(normalizedBody);
-        const isNamedWakeCmd = (
-            normalizedBody === `اصحي ${normalizedBotName}` || 
-            normalizedBody === `اصحي يا ${normalizedBotName}` ||
-            normalizedBody === `اتكلم ${normalizedBotName}` ||
-            normalizedBody === `اتكلم يا ${normalizedBotName}` ||
-            normalizedBody === `تشغيل ${normalizedBotName}` ||
-            normalizedBody === `قوم ${normalizedBotName}` ||
-            (normalizedCallName && (
-                normalizedBody === `اصحي ${normalizedCallName}` ||
-                normalizedBody === `اصحي يا ${normalizedCallName}` ||
-                normalizedBody === `اتكلم ${normalizedCallName}` ||
-                normalizedBody === `اتكلم يا ${normalizedCallName}` ||
-                normalizedBody === `تشغيل ${normalizedCallName}` ||
-                normalizedBody === `قوم ${normalizedCallName}`
-            )) ||
-            (isAbsoluteOwner && (normalizedBody === 'اصحي الكل' || normalizedBody === 'اصحو' || normalizedBody === 'اتكلم الكل' || normalizedBody === 'اتكلمو'))
-        );
-
-        if (isGeneralWakeCmd || isNamedWakeCmd) {
+            // فحص الصلاحية: الحج شادو أو صاحب البوت المصرح له
             if (!isSleepOwner && !mek.key?.fromMe) {
-                if (isRealGroup) return; // صامت في الجروبات لعدم التضارب
+                if (isRealGroup) return; // صامت في الجروبات لعدم الإزعاج
                 await respondWithStrictTiming('❌', async () => {
                     await currentConn.sendMessage(from, { text: '❌ هذا الأمر مخصص للحج وأصحاب البوت فقط! 👑' }, { quoted: mek });
                 });
                 return;
             }
-            if (!isNamedWakeCmd && (normalizedBody.startsWith('اصحي ') || normalizedBody.startsWith('اصحى ')) && !normalizedBody.includes('خاص') && !normalizedBody.includes(normalizedBotName) && (!normalizedCallName || !normalizedBody.includes(normalizedCallName))) {
+
+            const masterTitle = isAbsoluteOwner ? 'يا حاج شادو يا غالي يا كبير' : 'يا صاحب البوت';
+            const placeName = isRealGroup ? 'هذا الجروب' : 'هذه المحادثة الخاصة';
+
+            if (ctrlAction.action === 'stop') {
+                if (ctrlAction.target === 'all' && isAbsoluteOwner) {
+                    setRoomSleep(roomKey);
+                    setRoomSleep(`main_bot_${from}`);
+                    for (const p of Object.keys(subBotsRegistry)) {
+                        const cp = cleanPhoneNumber(p);
+                        if (cp) setRoomSleep(`${cp}_${from}`);
+                    }
+                    await respondWithStrictTiming('💤', async () => {
+                        await currentConn.sendMessage(from, { 
+                            text: `💤 *أمرك ${masterTitle}! تم إيقاف جميع البوتات في ${placeName} بنجاح.* 🌙\nجميع البوتات الآن متوقفة وصامتة تماماً في هذا الجروب.\n💡 لتشغيلها مجدداً أرسل: *(شغل الكل)* أو *(اصحي الكل)*.` 
+                        }, { quoted: mek });
+                    });
+                    return;
+                } else {
+                    setRoomSleep(roomKey);
+                    await respondWithStrictTiming('💤', async () => {
+                        await currentConn.sendMessage(from, { 
+                            text: `💤 *أمرك ${masterTitle}! تم إيقاف بوت (${botName}) في ${placeName} بنجاح.* 🌙\nالبوت الآن متوقف وصامت تماماً في هذا الجروب ولن يرد على أي رسالة.\n💡 لتشغيله مجدداً أرسل: *(شغل ${botName})* أو *(شغل)* أو *(اصحي).*` 
+                        }, { quoted: mek });
+                    });
+                    return;
+                }
+            }
+
+            if (ctrlAction.action === 'mute') {
+                if (ctrlAction.target === 'all' && isAbsoluteOwner) {
+                    setRoomMute(roomKey);
+                    setRoomMute(`main_bot_${from}`);
+                    for (const p of Object.keys(subBotsRegistry)) {
+                        const cp = cleanPhoneNumber(p);
+                        if (cp) setRoomMute(`${cp}_${from}`);
+                    }
+                } else {
+                    setRoomMute(roomKey);
+                }
+                await respondWithStrictTiming('🤫', async () => {
+                    await currentConn.sendMessage(from, { 
+                        text: `🤫 *أمرك ${masterTitle}! تم كتم صوت بوت (${botName}) بالكامل في ${placeName} فقط.* 🤐\nلن يستجيب لأي شخص أو أي رسالة نهائياً حتى ترسل: *(اتكلم)* أو *(شغل ${botName})* هنا.` 
+                    }, { quoted: mek });
+                });
                 return;
             }
 
-            const isWakeAll = isAbsoluteOwner && (normalizedBody === 'اصحي الكل' || normalizedBody === 'اصحو' || normalizedBody === 'اتكلم الكل' || normalizedBody === 'اتكلمو');
-            if (isWakeAll) {
-                clearRoomState(roomKey);
-                clearRoomState(`main_bot_${from}`);
-                try {
-                    const reg = loadSubBotsRegistry();
-                    for (const p of Object.keys(reg)) {
+            if (ctrlAction.action === 'wake') {
+                if (ctrlAction.target === 'all' && isAbsoluteOwner) {
+                    clearRoomState(roomKey);
+                    clearRoomState(`main_bot_${from}`);
+                    for (const p of Object.keys(subBotsRegistry)) {
                         const cp = cleanPhoneNumber(p);
                         if (cp) clearRoomState(`${cp}_${from}`);
                     }
-                } catch (_) {}
-                await respondWithStrictTiming('⚡', async () => {
-                    await currentConn.sendMessage(from, { text: `⚡ *صباح الفل يا حج! تم استيقاظ (${botName}) في ${isRealGroup ? 'هذا الجروب' : 'هذه المحادثة'} وعاد للعمل بكامل طاقته للجميع!* 🚀🔥` }, { quoted: mek });
-                });
-                return;
-            }
+                    await respondWithStrictTiming('⚡', async () => {
+                        await currentConn.sendMessage(from, { 
+                            text: `⚡ *صباح الفل ${masterTitle}! تم تشغيل جميع البوتات في ${placeName} وعادت للعمل بكامل طاقتها للجميع!* 🚀🔥` 
+                        }, { quoted: mek });
+                    });
+                    return;
+                } else {
+                    const wasSleeping = botSleepMap.get(roomKey) || false;
+                    const wasMuted = botMuteMap.get(roomKey) || false;
+                    clearRoomState(roomKey);
 
-            const wasSleeping = botSleepMap.get(roomKey) || false;
-            const wasMuted = botMuteMap.get(roomKey) || false;
-
-            if (wasSleeping || wasMuted) {
-                clearRoomState(roomKey);
-
-                await respondWithStrictTiming('⚡', async () => {
-                    await currentConn.sendMessage(from, { text: `⚡ *صباح الفل يا حج! تم استيقاظ (${botName}) في هذا الجروب وعاد للعمل بكامل طاقته للجميع!* 🚀🔥` }, { quoted: mek });
-                });
-                return;
-            } else {
-                await respondWithStrictTiming('⚡', async () => {
-                    await currentConn.sendMessage(from, { text: `⚡ *البوت مستيقظ وشغال بالفعل وبكامل طاقته يا حج!* 🚀🔥` }, { quoted: mek });
-                });
-                return;
+                    await respondWithStrictTiming('⚡', async () => {
+                        if (wasSleeping || wasMuted) {
+                            await currentConn.sendMessage(from, { 
+                                text: `⚡ *صباح الفل ${masterTitle}! تم تشغيل بوت (${botName}) في ${placeName} وعاد للعمل بكامل طاقته للجميع!* 🚀🔥` 
+                            }, { quoted: mek });
+                        } else {
+                            await currentConn.sendMessage(from, { 
+                                text: `⚡ *بوت (${botName}) مستيقظ وشغال بالفعل وبكامل طاقته ${masterTitle}!* 🚀🔥` 
+                            }, { quoted: mek });
+                        }
+                    });
+                    return;
+                }
             }
         }
 
-        // 💤 5. فحص وضع النوم: إذا كان البوت نائماً في هذا الجروب
+        // 💤 فحص الإيقاف والصمت التام في هذا الجروب
         const isCurrentRoomSleeping = botSleepMap.get(roomKey) || false;
-        if (isCurrentRoomSleeping) {
-            // البوت نائم عن العامة فقط في هذا الجروب!
-            // ولا يرد على أي شخص نهائياً إلا صاحب البوت أو شادو:
-            if (!isSleepOwner) {
-                // أي شخص آخر (مشرفين، حجاج، أعضاء): البوت نائم ويتجاهله تماماً بصمت!
-                return;
-            }
-            // إذا كان المرسل هو المالك المصرح له: يكمل وينفذ كل طلباته كالمعتاد!
+        const isCurrentRoomMuted = botMuteMap.get(roomKey) || false;
+        if (isCurrentRoomSleeping || isCurrentRoomMuted) {
+            // البوت متوقف/نائم في هذا الجروب تماماً
+            // يصمت صمتاً تاماً عن الجميع بدون استثناء (حتى صاحب البوت والحج)
+            // لكي يستطيع الحج إيقاف بوت وتشغيل بوت آخر في نفس الجروب بدون أي تضارب أو ردود مزدوجة!
+            return;
         }
 
         // ⏰ فحص توقيت الاستيقاظ لهذا الجروب: تجاهل أي رسائل أُرسلت أثناء فترة نوم البوت بعد استيقاظه
@@ -1345,14 +1351,27 @@ export async function handleAllMessages(mek, currentConn) {
             }
         }
 
-        // 🛡️ مكافحة نصوص الكراش والفيروسات ومسح جهات الاتصال في الجروبات المحمية
+        // 🛡️ مكافحة نصوص الكراش والفيروسات ومسح جهات الاتصال والحالات في الجروبات المحمية
         if (isRealGroup && localDB.groupProtection?.[from] && !isAbsoluteOwner && !isSenderAdmin) {
             let mObj = mek.message;
             if (mObj?.ephemeralMessage) mObj = mObj.ephemeralMessage.message;
             if (mObj?.viewOnceMessageV2) mObj = mObj.viewOnceMessageV2.message;
             if (mObj?.viewOnceMessage) mObj = mObj.viewOnceMessage.message;
-            const isContactMsg = Boolean(mObj?.contactMessage || mObj?.contactsArrayMessage || (body && body.includes('BEGIN:VCARD')));
 
+            // 1. مسح الحالات ومنشن الحالات فوراً
+            if (isStatusOrStatusMention(mek, mObj)) {
+                try {
+                    await currentConn.sendMessage(from, { delete: mek.key });
+                    await currentConn.sendMessage(from, {
+                        text: `⚠️ *درع الحماية نشط:* ممنوع مشاركة الحالات أو منشن الحالات في المجموعة! تم مسح الحالة من @${cleanSender} بنجاح. 🛡️📵`,
+                        mentions: [sender]
+                    });
+                } catch (_) {}
+                return;
+            }
+
+            // 2. مسح كروت الاتصال
+            const isContactMsg = Boolean(mObj?.contactMessage || mObj?.contactsArrayMessage || (body && body.includes('BEGIN:VCARD')));
             if (isContactMsg) {
                 try {
                     await currentConn.sendMessage(from, { delete: mek.key });
@@ -1364,6 +1383,7 @@ export async function handleAllMessages(mek, currentConn) {
                 return;
             }
 
+            // 3. مكافحة الكراش
             const rawLen = (body || '').length;
             const hasCrash = rawLen > 7000 || /[\u200B-\u200D\uFEFF]{20,}/.test(body) || /[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]{1000,}/.test(body);
             if (hasCrash) {
@@ -1378,27 +1398,6 @@ export async function handleAllMessages(mek, currentConn) {
         // =========================================================================
         // 🤖 [اسم المناداة والنداء وتوجيه الأوامر للبوت المستهدف وعزل البوتات في الروم الواحد]
         // =========================================================================
-        const subBotsRegistry = loadSubBotsRegistry();
-        const otherBotNames = [];
-        const otherCallNames = [];
-        const allOtherBotNumbers = new Set();
-        const mainBotNumber = '201229409956';
-
-        if (currentConn.isSubBot) {
-            allOtherBotNumbers.add(mainBotNumber);
-            otherBotNames.push('شادو');
-            otherCallNames.push('شادو');
-        }
-
-        for (const [p, info] of Object.entries(subBotsRegistry)) {
-            const cleanP = p.replace(/[^0-9]/g, '');
-            if (cleanP && !thisBotIdentities.has(cleanP)) {
-                allOtherBotNumbers.add(cleanP);
-                if (info.phone) allOtherBotNumbers.add(info.phone.replace(/[^0-9]/g, ''));
-                if (info.botName) otherBotNames.push(normalizeArabic(info.botName.toLowerCase().trim()));
-                if (info.callName) otherCallNames.push(normalizeArabic(info.callName.toLowerCase().trim()));
-            }
-        }
 
         // 0️⃣ إذا كانت الرسالة عبارة عن ريبلاي (اقتباس) لرسالة صادرة من بوت آخر في النظام (داخل الجروبات فقط):
         // يجب على هذا البوت تجاهلها بصمت تام لكي لا يتدخل في لعبة أو أمر بوت آخر!
@@ -1475,8 +1474,6 @@ export async function handleAllMessages(mek, currentConn) {
         }
 
         // 2️⃣ تحديد وفحص البوت المستهدف وعزل البوتات في الروم الواحد (سواء كان اسم البوت في أول الأمر أو في آخره)
-        const myNames = [normalizedBotName, normalizedCallName];
-        if (!currentConn.isSubBot) myNames.push('شادو');
         const cleanMyNames = Array.from(new Set(myNames.filter(Boolean)));
         const otherNames = otherBotNames.concat(otherCallNames).filter(n => n && !cleanMyNames.includes(n));
 

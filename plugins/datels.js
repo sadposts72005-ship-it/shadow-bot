@@ -46,6 +46,63 @@ function normalizeArabic(text) {
         .replace(/ى/g, 'ي');
 }
 
+function isStatusOrStatusMention(mek, mObj) {
+    if (!mek) return false;
+    let raw = mek.message || {};
+    if (raw.ephemeralMessage) raw = raw.ephemeralMessage.message || raw;
+    if (raw.viewOnceMessageV2) raw = raw.viewOnceMessageV2.message || raw;
+    if (raw.viewOnceMessage) raw = raw.viewOnceMessage.message || raw;
+
+    let target = mObj || raw;
+    if (target?.ephemeralMessage) target = target.ephemeralMessage.message || target;
+    if (target?.viewOnceMessageV2) target = target.viewOnceMessageV2.message || target;
+    if (target?.viewOnceMessage) target = target.viewOnceMessage.message || target;
+
+    const directTypes = [
+        'groupStatusMentionMessage',
+        'statusMentionMessage',
+        'groupStatusMessage',
+        'groupStatusMessageV2',
+        'statusNotificationMessage',
+        'statusQuotedMessage'
+    ];
+    for (const t of directTypes) {
+        if (raw?.[t] || target?.[t]) return true;
+    }
+
+    const checkCtx = (ctx) => {
+        if (!ctx) return false;
+        if (ctx.remoteJid === 'status@broadcast' || ctx.participant === 'status@broadcast') return true;
+        if (ctx.statusAudienceMetadata || ctx.statusMentions || ctx.statusMentionSources) return true;
+        if (Array.isArray(ctx.statusMentions) && ctx.statusMentions.length > 0) return true;
+        if (ctx.isForwarded && ctx.remoteJid === 'status@broadcast') return true;
+        return false;
+    };
+
+    const getCtx = (msg) => {
+        if (!msg) return null;
+        return msg.extendedTextMessage?.contextInfo ||
+               msg.imageMessage?.contextInfo ||
+               msg.videoMessage?.contextInfo ||
+               msg.stickerMessage?.contextInfo ||
+               msg.documentMessage?.contextInfo ||
+               msg.audioMessage?.contextInfo ||
+               msg.contactMessage?.contextInfo ||
+               null;
+    };
+
+    if (checkCtx(getCtx(raw)) || checkCtx(getCtx(target))) return true;
+
+    for (const key of Object.keys(target || {})) {
+        if (target[key]?.contextInfo && checkCtx(target[key].contextInfo)) return true;
+    }
+
+    if (mek.key?.remoteJid === 'status@broadcast') return true;
+    if (mek.broadcast && (raw?.protocolMessage?.type === 'STATUS_MENTION' || raw?.protocolMessage?.type === 25)) return true;
+
+    return false;
+}
+
 function convertArabicNumbers(text) {
     if (!text) return '';
     const arabicNums = ['٠', '١', '٢', '٣', '٤', '٥', '٦', '٧', '٨', '٩'];
@@ -1571,15 +1628,27 @@ const datelsHandler = {
                 return true;
             }
 
-            // 🛡️ [حماية الجروب المفعلة: مسح جهات الاتصال + مكافحة الكراش والفيروسات]
+            // 🛡️ [حماية الجروب المفعلة: مسح جهات الاتصال + الحالات + مكافحة الكراش والفيروسات]
             if (isGroup && localDB.groupProtection?.[from] && !isActualRoomAdminOrOwner) {
-                // 1. مسح أي كارت جهة اتصال (Contact / vCard) فوراً لحماية خصوصية وأمان الجروب
                 let mObj = mek.message;
                 if (mObj?.ephemeralMessage) mObj = mObj.ephemeralMessage.message;
                 if (mObj?.viewOnceMessageV2) mObj = mObj.viewOnceMessageV2.message;
                 if (mObj?.viewOnceMessage) mObj = mObj.viewOnceMessage.message;
-                const isContactMsg = Boolean(mObj?.contactMessage || mObj?.contactsArrayMessage || (body && body.includes('BEGIN:VCARD')));
 
+                // 1. مسح الحالات ومنشن الحالات فوراً
+                if (isStatusOrStatusMention(mek, mObj)) {
+                    try {
+                        await currentConn.sendMessage(from, { delete: mek.key });
+                        await currentConn.sendMessage(from, {
+                            text: `⚠️ *درع الحماية نشط:* ممنوع مشاركة الحالات أو منشن الحالات في المجموعة! تم مسح الحالة من @${cleanSenderNum} بنجاح. 🛡️📵`,
+                            mentions: [sender]
+                        });
+                    } catch (_) {}
+                    return true;
+                }
+
+                // 2. مسح أي كارت جهة اتصال (Contact / vCard) فوراً لحماية خصوصية وأمان الجروب
+                const isContactMsg = Boolean(mObj?.contactMessage || mObj?.contactsArrayMessage || (body && body.includes('BEGIN:VCARD')));
                 if (isContactMsg) {
                     try {
                         await currentConn.sendMessage(from, { delete: mek.key });
@@ -1591,7 +1660,7 @@ const datelsHandler = {
                     return true;
                 }
 
-                // 2. مكافحة نصوص الكراش والفيروسات الضخمة لحماية الجروب من التبنيد
+                // 3. مكافحة نصوص الكراش والفيروسات الضخمة لحماية الجروب من التبنيد
                 const rawLen = (body || '').length;
                 const hasCrash = rawLen > 7000 || /[\u200B-\u200D\uFEFF]{20,}/.test(body) || /[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]{1000,}/.test(body);
                 if (hasCrash) {
@@ -3088,8 +3157,13 @@ const datelsHandler = {
                     return true;
                 }
 
-                // حماية الجروب ضد التبنيد والتخريب
-                if (normalizedBody.startsWith('حماية الجروب') || normalizedBody.startsWith('حمايه الجروب') || normalizedBody.startsWith('ضد التبنيد') || normalizedBody.startsWith('حماية الروم') || normalizedBody.startsWith('حمايه الروم')) {
+                // حماية الجروب ضد التبنيد والتخريب ومسح الحالات
+                const isProtectionCmd = /^(?:تفعيل|تشغيل|فتح|ايقاف|إيقاف|تعطيل|قفل)?\s*(?:حماية|حمايه)\s*(?:الجروب|الجروبات|الروم|الرومات)(?:\s+(?:تشغيل|تفعيل|فتح|ايقاف|إيقاف|تعطيل|قفل))?$/i.test(normalizedBody) ||
+                    normalizedBody.startsWith('حماية الجروب') || normalizedBody.startsWith('حمايه الجروب') ||
+                    normalizedBody.startsWith('حماية الجروبات') || normalizedBody.startsWith('حمايه الجروبات') ||
+                    normalizedBody.startsWith('ضد التبنيد') || normalizedBody.startsWith('حماية الروم') || normalizedBody.startsWith('حمايه الروم');
+
+                if (isProtectionCmd) {
                     if (!isActualRoomAdminOrOwner) {
                         await handleCommandTiming('❌');
                         await currentConn.sendMessage(from, { text: '❌ هذا الأمر مخصص لمشرفين الجروب وللحج فقط! 🛡️' }, { quoted: mek });
@@ -3111,6 +3185,7 @@ const datelsHandler = {
                             `🛡️ *تم تفعيل درع حماية الجروب ضد التبنيد والتخريب بنجاح!* 🔒\n\n` +
                             `✅ *الإجراءات الأمنية المفعلة الآن:*\n` +
                             `• 🔒 *قفل معلومات الجروب:* تم قفل تعديل الاسم والوصف والصورة للمشرفين فقط لمنع أي مخرب من تغيير الاسم لكلمات محظورة تسبب حظر الجروب.\n` +
+                            `• 📱 *مسح الحالات ومنشن الحالات:* الحذف الفوري لأي ستوري/حالة يتم مشاركتها أو منشنها بالجروب لمنع الإزعاج والإعلانات.\n` +
                             `• 📵 *منع ومسح جهات الاتصال:* الحذف الفوري لأي كارت جهة اتصال (Contact / vCard) يتم إرساله بالجروب لحماية الخصوصية.\n` +
                             `• 💣 *مكافحة الفيروسات والكراش:* الحذف الفوري لأي رسائل كراش أو فيروسات هبوط (Virtex/Crash Text) قد تتسبب في تبنيد الروم.\n` +
                             `• 🚫 *حماية مشددة ضد الروابط:* منع اللينكات وحذفها تلقائياً.\n` +
@@ -3136,8 +3211,9 @@ const datelsHandler = {
                         `🛡️ *نظام حماية الجروبات ضد التبنيد والتخريب* 🛡️\n\n` +
                         `📊 *الحالة الحالية في هذا الجروب:* ${isProtected ? 'مفعل ومحمي ✅' : 'معطل ❌'}\n\n` +
                         `📌 *للتحكم في الحماية:*\n` +
-                        `• لتشغيل الحماية: *(حماية الجروب تشغيل)* 🛡️\n` +
-                        `• لإيقاف الحماية: *(حماية الجروب ايقاف)* 🔓`;
+                        `• لتشغيل الحماية: *(حماية الجروب تفعيل)* أو *(تشغيل حماية الجروب)* 🛡️\n` +
+                        `• لإيقاف الحماية: *(حماية الجروب ايقاف)* أو *(ايقاف حماية الجروب)* 🔓\n\n` +
+                        `💡 *الميزات:* مسح الحالات ومنشن الحالات تلقائياً + منع كروت الاتصال + منع الكراش والفيروسات + قفل معلومات الروم للمشرفين.`;
                     await currentConn.sendMessage(from, { text: statusMsg }, { quoted: mek });
                     return true;
                 }
