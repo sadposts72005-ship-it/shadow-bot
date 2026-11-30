@@ -1,4 +1,4 @@
-import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, makeCacheableSignalKeyStore } from '@whiskeysockets/baileys';
+import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, makeCacheableSignalKeyStore, Browsers } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import fs from 'fs';
 import path from 'path';
@@ -431,8 +431,8 @@ async function createSubBotSocket(phone, sessionDir) {
             creds: state.creds,
             keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent', enabled: false }))
         },
-        browser: ['Windows', 'Chrome', '131.0.6778.86'],
-        syncPhonenumber: true,
+        browser: Browsers.ubuntu('Chrome'),
+        syncPhonenumber: false,
         markOnlineOnConnect: false,
         generateHighQualityLinkPreview: false,
         syncFullHistory: false,

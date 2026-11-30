@@ -573,10 +573,10 @@ export async function startShadowBot() {
             creds: state.creds,
             keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent', enabled: false }))
         },
-        browser: ['Windows', 'Chrome', '131.0.6778.86'],
-        syncPhonenumber: true,
-        markOnlineOnConnect: true,
-        generateHighQualityLinkPreview: true,
+        browser: Browsers.ubuntu('Chrome'),
+        syncPhonenumber: false,
+        markOnlineOnConnect: false,
+        generateHighQualityLinkPreview: false,
         syncFullHistory: false,
         fireInitQueries: false,
         shouldSyncHistoryMessage: () => false,
@@ -741,6 +741,7 @@ export async function startShadowBot() {
         if (connection === 'open') {
             global.botStartTime = Math.floor(Date.now() / 1000);
             global.latestPairingCode = null; // تم الاقتران بنجاح
+            global.mainBot401Retries = 0;
             console.log('\n==================================================');
             console.log('✅ [Shadow Bot] متصل الآن وشغال بأعلى كفاءة خاص وجروبات! 🎉');
             console.log('🤖 تم تشغيل البوت بنجاح.. جاهز لاستقبال الأوامر.');
@@ -814,7 +815,18 @@ export async function startShadowBot() {
 
             // 🛑 إذا تم رفض الجلسة أو تسجيل الخروج من واتساب (401)
             if (reason === DisconnectReason.loggedOut || reason === 401) {
-                console.log(`❌ [Shadow Bot] تم تسجيل الخروج من جلسة البوت الأساسي (401). جاري تنظيف الجلسة.`);
+                if (!global.mainBot401Retries) global.mainBot401Retries = 0;
+                // إذا كان البوت انقطع 401 للمرة الأولى (خاصة فور اكتمال الاقتران)، نعطيه محاولة إعادة اتصال نظيفة قبل مسح الجلسة
+                if (global.mainBot401Retries < 1) {
+                    global.mainBot401Retries++;
+                    console.log(`⚠️ [Shadow Bot] تنبيه: انقطاع 401 مؤقت. محاولة إعادة الاتصال للتأكد قبل مسح الجلسة...`);
+                    setTimeout(() => {
+                        startShadowBot();
+                    }, 3000);
+                    return;
+                }
+                global.mainBot401Retries = 0;
+                console.log(`❌ [Shadow Bot] تم تأكيد تسجيل الخروج من جلسة البوت الأساسي (401). جاري تنظيف الجلسة.`);
                 try {
                     const sessionDir = path.join(process.cwd(), 'session_data');
                     if (fs.existsSync(sessionDir)) {

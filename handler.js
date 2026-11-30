@@ -9,6 +9,7 @@ import gameFootball from './plugins/game-football.js';
 import gameBakasa from './plugins/game-bakasa.js';
 import gamePuzzle from './plugins/puzzle.js';
 import gameMovies from './plugins/game-movies.js';
+import { handleMarriageCommand } from './plugins/game-marriage.js';
 import menuHandler from './plugins/menu.js';
 import fontsModule, { handleFontsCommand } from './plugins/fonts.js';
 import translateModule, { handleTranslateCommand, checkTranslateSession } from './plugins/translate.js';
@@ -1553,7 +1554,7 @@ export async function handleAllMessages(mek, currentConn) {
 
                 if (!isQuotedToThisBot && !isGameActiveOnMe) {
                     const cleanCheck = normalizedBody.replace(/^[./#!]/, '').trim();
-                    const isGameStarter = /^(كوره|كورة|لعبة الكورة|احزر|احذر|رتب|ترتيب|xo|اكس او|صراحه|صراحة|بكاسه|بكاسة|بازل|puzzle|فيلم|افلام)$/i.test(cleanCheck);
+                    const isGameStarter = /^(كوره|كورة|لعبة الكورة|احزر|احذر|رتب|ترتيب|xo|اكس او|صراحه|صراحة|بكاسه|بكاسة|بازل|puzzle|فيلم|افلام|زواج|جواز|زوجني)$/i.test(cleanCheck);
                     const isGeneralCmd = /^(اوامر|الاوامر|أوامر|الأوامر|منيو|المنيو|مطور|المطور|بنج|ping)$/i.test(cleanCheck);
                     if (isGameStarter || isGeneralCmd) {
                         if (mainBotPresentInRoom) {
@@ -4043,6 +4044,17 @@ export async function handleAllMessages(mek, currentConn) {
                     else if (gameMovies.default && typeof gameMovies.default === 'function') await gameMovies.default(mek, currentConn);
                 });
             }
+            return;
+        }
+
+        // =========================================================================
+        // 💍 [لعبة زواج / جواز - إعلان زواج كوميدي بين اثنين من أعضاء الجروب]
+        // =========================================================================
+        if (/^(?:\.|\/|!)?(?:زواج|جواز|زوجني|لعبة زواج|لعبه زواج|لعبة جواز|لعبه جواز)(?:\s+.*)?$/i.test(normalizedBody)) {
+            await respondWithStrictTiming('💍', async () => {
+                const groupMeta = isRealGroup ? await getCachedGroupMetadata(currentConn, from) : null;
+                await handleMarriageCommand(mek, currentConn, from, isRealGroup, sender, groupMeta);
+            });
             return;
         }
 
