@@ -444,6 +444,12 @@ global.manualPairingNotifier = null;
  * دالة طلب كود اقتران واتساب للبوت الأساسي عند الطلب اليدوي فقط
  */
 export async function requestMainWhatsAppPairing(phoneNumber, notifyCallback = null) {
+    const isWorkerNode = Boolean(process.env.NODE_ROLE === 'worker' || process.env.WORKER_ROLE === 'worker' || (process.env.WORKER_ID && process.env.WORKER_ID !== 'worker_main' && process.env.WORKER_ID !== 'main' && process.env.WORKER_ID !== 'worker_1'));
+    if (isWorkerNode) {
+        if (notifyCallback) await notifyCallback('⚠️ هذا السيرفر يعمل كوحدة فرعية (Worker)، طلب ربط البوت الأساسي يتم حصراً من السيرفر الرئيسي (worker_1) لمنع تعارض الاتصال.');
+        return false;
+    }
+
     const cleanPhone = String(phoneNumber || '').replace(/[^0-9]/g, '');
     if (!cleanPhone || cleanPhone.length < 10) {
         if (notifyCallback) await notifyCallback('❌ رقم الهاتف غير صالح! برجاء كتابة رقم صحيح مع كود الدولة.');
@@ -816,30 +822,18 @@ export async function startShadowBot() {
             // 🛑 إذا تم رفض الجلسة أو تسجيل الخروج من واتساب (401)
             if (reason === DisconnectReason.loggedOut || reason === 401) {
                 if (!global.mainBot401Retries) global.mainBot401Retries = 0;
-                // إذا كان البوت انقطع 401 للمرة الأولى (خاصة فور اكتمال الاقتران)، نعطيه محاولة إعادة اتصال نظيفة قبل مسح الجلسة
-                if (global.mainBot401Retries < 1) {
+                // إذا كان البوت انقطع 401 (خاصة فور اكتمال الاقتران وتفاوض مفاتيح prekey)، نعطيه محاولة إعادة اتصال نظيفة
+                if (global.mainBot401Retries < 2) {
                     global.mainBot401Retries++;
-                    console.log(`⚠️ [Shadow Bot] تنبيه: انقطاع 401 مؤقت. محاولة إعادة الاتصال للتأكد قبل مسح الجلسة...`);
+                    console.log(`⚠️ [Shadow Bot] تنبيه: انقطاع 401 مؤقت. محاولة إعادة الاتصال للتأكد (${global.mainBot401Retries}/2)...`);
                     setTimeout(() => {
                         startShadowBot();
-                    }, 3000);
+                    }, 3500);
                     return;
                 }
                 global.mainBot401Retries = 0;
-                console.log(`❌ [Shadow Bot] تم تأكيد تسجيل الخروج من جلسة البوت الأساسي (401). جاري تنظيف الجلسة.`);
-                try {
-                    const sessionDir = path.join(process.cwd(), 'session_data');
-                    if (fs.existsSync(sessionDir)) {
-                        const files = fs.readdirSync(sessionDir);
-                        for (const file of files) {
-                            if (file !== 'scramble_db_backup.json') {
-                                try { fs.rmSync(path.join(sessionDir, file), { recursive: true, force: true }); } catch (_) {}
-                            }
-                        }
-                    }
-                } catch (_) {}
+                console.log(`❌ [Shadow Bot] تم تأكيد توقف جلسة البوت الأساسي (401). في وضع الانتظار لحين طلب كود جديد.`);
                 global.latestPairingCode = null;
-                // بعد 401 أصبحت الجلسة غير مسجلة، فلا نعيد الاتصال التلقائي لتفادي الحظر
                 return;
             }
 

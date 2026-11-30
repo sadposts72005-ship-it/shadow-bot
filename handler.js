@@ -190,6 +190,15 @@ function extractContextInfo(mek) {
            null;
 }
 
+function getContextInfo(msg) {
+    if (!msg || typeof msg !== 'object') return null;
+    if (msg.contextInfo) return msg.contextInfo;
+    for (const k of Object.keys(msg)) {
+        if (msg[k]?.contextInfo) return msg[k].contextInfo;
+    }
+    return null;
+}
+
 function isStatusOrStatusMention(mek, mObj) {
     if (!mek) return false;
     let raw = mek.message || {};
