@@ -227,8 +227,14 @@ async function handleBridgeTask(task) {
                 await resolveBridgeTask(id, false, null, 'إجراء غير مدعوم');
             }
 
-        } else if (type === 'system-action' || type === 'update') {
+        } else if (type === 'system-action' || type === 'update' || type === 'clear-all-subbots') {
             const { action } = payload || {};
+            if (action === 'clear-all' || action === 'clear-all-subbots' || type === 'clear-all-subbots') {
+                const { clearAllSubBots } = await import('./subbot.js');
+                const clearRes = await clearAllSubBots();
+                await resolveBridgeTask(id, true, clearRes);
+                return;
+            }
             if (action === 'update' || action === 'git-pull' || type === 'update') {
                 await resolveBridgeTask(id, true, { success: true, message: `🚀 جاري تحديث الخادم (+${WORKER_ID}) وسحب أحدث كود...` });
                 try {

@@ -63,6 +63,56 @@ const sentSubBotActivationPhones = new Set();
 export const subBotSentMsgIds = new Set();
 global.subBotSentMsgIds = subBotSentMsgIds;
 const subBot401Attempts = new Map();
+const subBotFailures = new Map();
+
+/**
+ * 🧹 مسح وتصفير كافة التنصيبات والجلسات القديمة بطلب الحج شادو لضمان بيئة بيور 100%
+ */
+export function applyGlobalCleanSlate() {
+    try {
+        const token = 'RESET_ALL_SUBBOTS_2026_12_01_CLEAN_SLATE_V1';
+        const doneFile = path.join(BOT_ROOT, 'sessions', 'last_subbots_clean_token.txt');
+        let doneToken = '';
+        if (fs.existsSync(doneFile)) {
+            try { doneToken = fs.readFileSync(doneFile, 'utf8').trim(); } catch (_) {}
+        }
+        if (doneToken !== token) {
+            console.log('🧹 [Global Clean Slate] جاري مسح كافة التنصيبات والجلسات القديمة لتنظيف السيرفر بالكامل...');
+            for (const [phone, item] of activeSubBots.entries()) {
+                if (item?.sock) {
+                    try { item.sock.end(new Error('Resetting clean slate')); } catch (_) {}
+                }
+            }
+            activeSubBots.clear();
+            activePairingSockets.clear();
+            bootingPhones.clear();
+            subBotFailures.clear();
+
+            if (fs.existsSync(SUB_BOTS_DIR)) {
+                try { fs.rmSync(SUB_BOTS_DIR, { recursive: true, force: true }); } catch (_) {}
+                try { fs.mkdirSync(SUB_BOTS_DIR, { recursive: true }); } catch (_) {}
+            }
+
+            const regFile = path.join(BOT_ROOT, 'sessions', 'sub_bots_registry.json');
+            const regBackup = path.join(BOT_ROOT, 'sessions', 'sub_bots_registry_backup.json');
+            const deletedFile = path.join(BOT_ROOT, 'sessions', 'deleted_sub_bots.json');
+            const rootSubBotsJson = path.join(BOT_ROOT, 'sub_bots.json');
+            const rootSubBotsSavedJson = path.join(BOT_ROOT, 'sub_bots_saved.json');
+
+            try { fs.writeFileSync(regFile, '{}', 'utf8'); } catch (_) {}
+            try { fs.writeFileSync(regBackup, '{}', 'utf8'); } catch (_) {}
+            try { fs.writeFileSync(deletedFile, '[]', 'utf8'); } catch (_) {}
+            try { fs.writeFileSync(rootSubBotsJson, '{}', 'utf8'); } catch (_) {}
+            try { fs.writeFileSync(rootSubBotsSavedJson, '{}', 'utf8'); } catch (_) {}
+
+            try { fs.writeFileSync(doneFile, token, 'utf8'); } catch (_) {}
+            console.log('✅ [Global Clean Slate] تم تنظيف السيرفر بنجاح! جميع البوتات القديمة حُذفت والسيرفر بيور 100%.');
+        }
+    } catch (e) {
+        console.error('❌ خطأ في مسح التنصيبات القديمة:', e);
+    }
+}
+applyGlobalCleanSlate();
 
 /**
  * تحميل قائمة أرقام البوتات المحذوفة نهائياً لمنع استرجاعها بعد التحديثات
@@ -685,6 +735,7 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
             sock.subBotStartTime = subBotStartTime;
             console.log(`🤖 [Sub-Bot] البوت الفرعي (${cfg.botName || cleanPhone}) متصل وشغال الآن! (+${cleanPhone})`);
             subBot401Attempts.delete(cleanPhone);
+            subBotFailures.delete(cleanPhone);
 
             if (typeof global.gc === 'function') {
                 try { global.gc(); } catch (_) {}
@@ -737,44 +788,70 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
 
             console.log(`⚠️ [Sub-Bot] انقطع اتصال البوت الفرعي (+${cleanPhone}). الرمز: ${statusCode}`);
 
-            // 🔒 إذا كان كود 401: نتحقق بمحاولة واحدة أخيرة للتأكد هل تم تسجيل الخروج فعلاً من الهاتف أم أنه خطأ شبكة مؤقت
-            if (statusCode === 401 || statusCode === DisconnectReason.loggedOut) {
-                const attempts = (subBot401Attempts.get(cleanPhone) || 0) + 1;
-                subBot401Attempts.set(cleanPhone, attempts);
-                if (attempts === 1) {
-                    console.log(`⚠️ [Sub-Bot] استلام كود 401 للبوت (+${cleanPhone}) (فحص تأكيدي)، جاري إعادة المحاولة بعد ثانيتين لحماية الجلسة...`);
-                    setTimeout(() => {
-                        const reg = loadSubBotsRegistry() || {};
-                        const latestCfg = reg[cleanPhone] || cfg;
-                        if (latestCfg.status !== 'stopped' && latestCfg.status !== 'banned') {
-                            bootSubBot(cleanPhone, latestCfg, mainConn || global.conn).catch(e => console.error(e));
-                        }
-                    }, 2000);
-                    return;
+            // 1. فحص هل الجلسة مسجلة فعلياً بالواتساب أم تنصيب فاشل غير مكتمل
+            let isRegisteredOnDisk = false;
+            try {
+                const credsFile = path.join(SUB_BOTS_DIR, cleanPhone, 'creds.json');
+                if (fs.existsSync(credsFile)) {
+                    const cData = JSON.parse(fs.readFileSync(credsFile, 'utf8'));
+                    if (cData.registered && (cData.me?.id || cData.me?.jid)) {
+                        isRegisteredOnDisk = true;
+                    }
                 }
+            } catch (_) {}
+
+            if (!sock.authState?.creds?.registered && !isRegisteredOnDisk) {
+                console.log(`🗑️ [Sub-Bot Cleanup] تم اكتشاف تنصيب فاشل أو غير مسجل (+${cleanPhone}). جاري حذفه فوراً من السيرفر.`);
+                try {
+                    const reg = loadSubBotsRegistry() || {};
+                    delete reg[cleanPhone];
+                    saveSubBotsRegistry(reg);
+                    const sDir = path.join(SUB_BOTS_DIR, cleanPhone);
+                    if (fs.existsSync(sDir)) fs.rmSync(sDir, { recursive: true, force: true });
+                } catch (_) {}
+                subBotFailures.delete(cleanPhone);
+                return;
             }
 
+            // 2. إذا كان كود 401 أو تسجيل خروج صريح أو حظر (403, loggedOut)
             const isTerminal = statusCode === 403 || statusCode === 401 || statusCode === DisconnectReason.loggedOut;
             if (isTerminal) {
-                console.log(`🗑️ [Sub-Bot Cleanup] تم تأكيد تسجيل خروج أو حظر رقم البوت الفرعي (+${cleanPhone}) بكود: ${statusCode}. جاري مسحه وحذفه نهائياً...`);
+                console.log(`🗑️ [Sub-Bot Cleanup] تم تسجيل خروج أو حظر رقم البوت الفرعي (+${cleanPhone}) بكود: ${statusCode}. جاري مسحه وحذفه نهائياً...`);
                 try {
                     const registry = loadSubBotsRegistry() || {};
                     delete registry[cleanPhone];
                     saveSubBotsRegistry(registry);
 
-                    const sessionDir = path.join(SUB_BOTS_DIR, cleanPhone);
-                    if (fs.existsSync(sessionDir)) {
-                        fs.rmSync(sessionDir, { recursive: true, force: true });
+                    const sDir = path.join(SUB_BOTS_DIR, cleanPhone);
+                    if (fs.existsSync(sDir)) {
+                        fs.rmSync(sDir, { recursive: true, force: true });
                     }
                 } catch (_) {}
+                subBotFailures.delete(cleanPhone);
                 return;
             }
 
-            // لا نقوم بحذف الجلسة مطلقاً، ونعيد الاتصال تلقائياً طالما لم يتم إيقافه يدوياً بأمر (ايقاف تنصيب)
+            // 3. مراقبة محاولات الفشل المتتالية لمنع تكرار الخطأ (الرمز: undefined) في حلقة مفرغة
+            const currentFailures = (subBotFailures.get(cleanPhone) || 0) + 1;
+            subBotFailures.set(cleanPhone, currentFailures);
+            if (currentFailures >= 3) {
+                console.log(`🗑️ [Sub-Bot Cleanup] فشل اتصال البوت الفرعي (+${cleanPhone}) 3 مرات متتالية (الرمز: ${statusCode}). تم حذفه وتنظيف السيرفر نهائياً.`);
+                try {
+                    const registry = loadSubBotsRegistry() || {};
+                    delete registry[cleanPhone];
+                    saveSubBotsRegistry(registry);
+                    const sDir = path.join(SUB_BOTS_DIR, cleanPhone);
+                    if (fs.existsSync(sDir)) fs.rmSync(sDir, { recursive: true, force: true });
+                } catch (_) {}
+                subBotFailures.delete(cleanPhone);
+                return;
+            }
+
+            // 4. إعادة تشغيل البوت فقط للجلسات السليمة المسجلة فعلياً
             const isManuallyStopped = cfg.status === 'stopped' || cfg.status === 'banned';
             if (!isManuallyStopped) {
-                const delayMs = statusCode === 515 ? 300 : 2500;
-                console.log(`🔄 [Sub-Bot] إعادة تشغيل البوت الفرعي تلقائياً (+${cleanPhone}) بعد ${delayMs / 1000} ثوانٍ...`);
+                const delayMs = statusCode === 515 ? 300 : 3000;
+                console.log(`🔄 [Sub-Bot] إعادة تشغيل البوت الفرعي تلقائياً (+${cleanPhone}) (محاولة ${currentFailures}/3) بعد ${delayMs / 1000} ثوانٍ...`);
                 setTimeout(() => {
                     const reg = loadSubBotsRegistry() || {};
                     const latestCfg = reg[cleanPhone] || cfg;
@@ -811,7 +888,29 @@ export async function bootSubBot(cleanPhone, cfg, mainConn = null) {
     const sessionDir = path.join(SUB_BOTS_DIR, cleanPhone);
     const credsPath = path.join(sessionDir, 'creds.json');
     if (!fs.existsSync(credsPath)) {
-        console.log(`⚠️ جلسة البوت الفرعي (+${cleanPhone}) غير مكتملة، تم تجاهلها.`);
+        console.log(`⚠️ جلسة البوت الفرعي (+${cleanPhone}) غير مكتملة، جاري حذفها فوراً.`);
+        try { fs.rmSync(sessionDir, { recursive: true, force: true }); } catch (_) {}
+        const reg = loadSubBotsRegistry() || {};
+        delete reg[cleanPhone];
+        saveSubBotsRegistry(reg);
+        bootingPhones.delete(cleanPhone);
+        return false;
+    }
+
+    // 🔒 فحص التسجيل الفعلي: إذا لم تكن مسجلة بالكامل بالواتساب نقوم بحذفها فوراً لتجنب كراش السيرفر والرمز undefined
+    try {
+        const diskCreds = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+        if (!diskCreds.registered || (!diskCreds.me?.id && !diskCreds.me?.jid)) {
+            console.log(`🗑️ [Sub-Bot Cleanup] جلسة البوت الفرعي (+${cleanPhone}) غير مسجلة (فشلت أو لم تكتمل). جاري مسحها فوراً لمنع تعليق السيرفر...`);
+            try { fs.rmSync(sessionDir, { recursive: true, force: true }); } catch (_) {}
+            const reg = loadSubBotsRegistry() || {};
+            delete reg[cleanPhone];
+            saveSubBotsRegistry(reg);
+            bootingPhones.delete(cleanPhone);
+            return false;
+        }
+    } catch (_) {
+        try { fs.rmSync(sessionDir, { recursive: true, force: true }); } catch (_) {}
         bootingPhones.delete(cleanPhone);
         return false;
     }
@@ -1150,11 +1249,28 @@ export async function requestSubBotPairing(targetPhone, botName, callName, admin
                                 }
                                 return sock.ws && sock.ws.readyState === 1;
                             };
-                            await waitForSocket();
-                            await new Promise(r => setTimeout(r, 150)); // استقرار الهاندشيك الفوري
+                            let code = null;
+                            for (let attempt = 1; attempt <= 3; attempt++) {
+                                if (isExpired || sock.authState?.creds?.registered) break;
+                                await waitForSocket(12000);
+                                await new Promise(r => setTimeout(r, 200));
+
+                                try {
+                                    if (sock.ws && sock.ws.readyState === 1 && !sock.authState.creds.registered) {
+                                        code = await sock.requestPairingCode(cleanPhone);
+                                        if (code) break;
+                                    }
+                                } catch (attemptErr) {
+                                    console.warn(`⚠️ [Sub-Bot Pairing] محاولة طلب الكود (${attempt}/3) للرقم (+${cleanPhone}) واجهت تعليق:`, attemptErr?.message || attemptErr);
+                                    if (attempt < 3) await new Promise(r => setTimeout(r, 1500));
+                                }
+                            }
+
+                            if (!code) {
+                                throw new Error('تعذر استخراج كود الاقتران من خوادم واتساب. يرجى التأكد من كتابة الرقم بشكل صحيح مع كود الدولة وإعادة المحاولة.');
+                            }
 
                             if (!sock.authState.creds.registered && !isExpired) {
-                                let code = await sock.requestPairingCode(cleanPhone);
                                 code = code?.match(/.{1,4}/g)?.join("-") || code;
 
                                 // ⚡ إرسال الكود فوراً وبدون تأخير لموقع الويب والجسور والـ Callback
