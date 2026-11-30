@@ -227,6 +227,23 @@ async function handleBridgeTask(task) {
                 await resolveBridgeTask(id, false, null, 'إجراء غير مدعوم');
             }
 
+        } else if (type === 'system-action' || type === 'update') {
+            const { action } = payload || {};
+            if (action === 'update' || action === 'git-pull' || type === 'update') {
+                await resolveBridgeTask(id, true, { success: true, message: `🚀 جاري تحديث الخادم (+${WORKER_ID}) وسحب أحدث كود...` });
+                try {
+                    const { exec } = await import('child_process');
+                    exec('git pull origin main', (err, stdout) => {
+                        console.log(`[Bridge Worker: ${WORKER_ID}] تم استلام أمر تحديث وسحب:`, stdout || err?.message);
+                        setTimeout(() => { process.exit(0); }, 1500);
+                    });
+                } catch (_) {
+                    setTimeout(() => { process.exit(0); }, 1500);
+                }
+            } else {
+                await resolveBridgeTask(id, false, null, 'إجراء نظام غير مدعوم');
+            }
+
         } else if (type === 'subbot-status') {
             const phone = payload.phone;
             const cleanP = cleanPhoneNumber(phone) || phone;

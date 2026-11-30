@@ -432,16 +432,15 @@ async function createSubBotSocket(phone, sessionDir) {
             keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent', enabled: false }))
         },
         browser: Browsers.ubuntu('Chrome'),
-        syncPhonenumber: false,
         markOnlineOnConnect: false,
         generateHighQualityLinkPreview: false,
         syncFullHistory: false,
-        fireInitQueries: false,
+        fireInitQueries: true,
         shouldSyncHistoryMessage: () => false,
         defaultQueryTimeoutMs: 60000,
-        connectTimeoutMs: 60000,
+        connectTimeoutMs: 30000,
         keepAliveIntervalMs: 25000,
-        retryRequestDelayMs: 2000,
+        retryRequestDelayMs: 250,
         maxMsgRetryCount: 5,
         // 🛑 إرجاع undefined عند عدم توفر الرسالة لمنع بايلز من إرسال رسائل فارغة أو نقط (. / conversation: '') عند طلب retry
         getMessage: async (key) => {
@@ -1271,13 +1270,22 @@ export async function requestSubBotPairing(targetPhone, botName, callName, admin
                             } catch (_) {}
                         }
                         if (!cleanLid && cleanAdmin && cleanAdmin.length <= 13) {
-                            try {
-                                const waCheck = await sock.onWhatsApp(`${cleanAdmin}@s.whatsapp.net`);
+                            sock.onWhatsApp(`${cleanAdmin}@s.whatsapp.net`).then(waCheck => {
                                 if (waCheck && waCheck[0]?.lid) {
-                                    cleanLid = waCheck[0].lid.split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
-                                    console.log(`🔍 [Sub-Bot] تم اكتشاف LID الحج بنجاح: ${cleanLid}`);
+                                    const detectedLid = waCheck[0].lid.split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
+                                    console.log(`🔍 [Sub-Bot] تم اكتشاف LID الحج بنجاح: ${detectedLid}`);
+                                    try {
+                                        const dbPath = path.join(BOT_ROOT, 'scramble_db.json');
+                                        if (fs.existsSync(dbPath)) {
+                                            const db = JSON.parse(fs.readFileSync(dbPath, 'utf8'));
+                                            if (!db.lidMap) db.lidMap = {};
+                                            db.lidMap[cleanAdmin] = detectedLid;
+                                            db.lidMap[detectedLid] = cleanAdmin;
+                                            fs.writeFileSync(dbPath, JSON.stringify(db, null, 2), 'utf8');
+                                        }
+                                    } catch (_) {}
                                 }
-                            } catch (_) {}
+                            }).catch(() => {});
                         }
 
                         const adminLocal = (cleanAdmin.startsWith('201') && cleanAdmin.length === 12) ? ('01' + cleanAdmin.slice(2)) : '';
@@ -1498,6 +1506,13 @@ export function startSubBotWatchdog(mainConn) {
             }
         } catch (_) {}
     }, 60 * 1000);
+
+    // 3. تنظيف تلقائي دوري كل 5 دقائق لمسح أي جلسات بوتات لم يكتمل ربطها أو مهجورة للحفاظ على نظافة السيرفر
+    setInterval(() => {
+        try {
+            cleanUnlinkedSubBots();
+        } catch (_) {}
+    }, 5 * 60 * 1000);
 }
 
 /**
@@ -1505,6 +1520,10 @@ export function startSubBotWatchdog(mainConn) {
  * يتم استرجاعها تلقائياً من السجل ومجلد الجلسات لمنع مسح أي بوت بعد أي تحديث
  */
 export async function initAllSubBots(mainConn) {
+    try {
+        cleanUnlinkedSubBots();
+    } catch (_) {}
+
     startSubBotWatchdog(mainConn || global.conn);
 
     const now = Date.now();
@@ -1784,6 +1803,90 @@ export async function deleteSubBotRemote(phone, mainConn = null, notifyOwner = f
             ? `🗑️ تم حذف البوت الفرعي (+${cleanPhone}) وملفاته نهائياً بنجاح وإرسال إشعار التحديث لصاحبه! ✅`
             : `🗑️ تم حذف البوت الفرعي (+${cleanPhone}) وملفاته نهائياً بنجاح في صمت تام دون إرسال أي إشعار لصاحبه! 🤫`
     };
+}
+
+/**
+ * 🧹 تنظيف البوتات التي لم يكتمل ربطها تلقائياً (Zombies / Unlinked Sessions)
+ * يفحص مجلدات الجلسات وسجل البوتات ويحذف أي جلسة لم يكتمل ربطها أو مهجورة تلقائياً
+ */
+export function cleanUnlinkedSubBots() {
+    try {
+        const deletedList = loadDeletedSubBots();
+        const registry = loadSubBotsRegistry() || {};
+        let regModified = false;
+        const now = Date.now();
+
+        // 1. فحص مجلد sessions/sub_bots
+        if (fs.existsSync(SUB_BOTS_DIR)) {
+            const dirs = fs.readdirSync(SUB_BOTS_DIR);
+            for (const d of dirs) {
+                const phone = cleanPhoneNumber(d) || d;
+                const sessionPath = path.join(SUB_BOTS_DIR, d);
+                try {
+                    const stats = fs.statSync(sessionPath);
+                    if (!stats.isDirectory()) continue;
+
+                    // تخطي البوتات التي يتم تنصيبها الآن وما زالت في فترة الكود
+                    if (activePairingSockets.has(phone)) continue;
+
+                    // تخطي البوتات النشطة والمتصلة حالياً
+                    if (activeSubBots.has(phone) && activeSubBots.get(phone)?.sock?.user?.id) continue;
+
+                    const credsPath = path.join(sessionPath, 'creds.json');
+                    let isRegistered = false;
+
+                    if (fs.existsSync(credsPath)) {
+                        try {
+                            const credsData = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+                            if (credsData.registered === true && (credsData.me?.id || credsData.me?.jid)) {
+                                isRegistered = true;
+                            }
+                        } catch (_) {}
+                    }
+
+                    // إذا لم يكن البوت مسجلاً ومر على إنشاء الجلسة أكثر من 3 دقائق (كود انتهى أو لم يكتمل)
+                    const ageMs = now - stats.mtimeMs;
+                    if (!isRegistered && ageMs > 180000) {
+                        console.log(`🧹 [Auto-Cleanup] مسح جلسة بوت غير مربوط (+${phone}) تلقائياً لتنظيف السيرفر...`);
+                        try {
+                            fs.rmSync(sessionPath, { recursive: true, force: true });
+                        } catch (_) {}
+                        if (registry[phone] && registry[phone].status !== 'active') {
+                            delete registry[phone];
+                            regModified = true;
+                        }
+                    }
+                } catch (_) {}
+            }
+        }
+
+        // 2. فحص السجل وحذف أي بوت فرعي معلق لم يكتمل تسجيله
+        for (const [phone, data] of Object.entries(registry)) {
+            if (deletedList.has(phone)) continue;
+            if (data.status === 'pairing' || data.status === 'pending') {
+                const sessionPath = path.join(SUB_BOTS_DIR, phone);
+                const credsPath = path.join(sessionPath, 'creds.json');
+                let isRegistered = false;
+                if (fs.existsSync(credsPath)) {
+                    try {
+                        const credsData = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+                        if (credsData.registered === true) isRegistered = true;
+                    } catch (_) {}
+                }
+                if (!isRegistered && !activePairingSockets.has(phone)) {
+                    delete registry[phone];
+                    regModified = true;
+                }
+            }
+        }
+
+        if (regModified) {
+            saveSubBotsRegistry(registry);
+            console.log('✨ [Auto-Cleanup] تم تحديث السجل وتنظيف البوتات غير المربوطة بنجاح.');
+        }
+    } catch (err) {
+        console.error('❌ خطأ في تنظيف البوتات غير المربوطة:', err?.message || err);
+    }
 }
 
 /**

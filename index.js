@@ -6,7 +6,7 @@ import http from 'http';
 import net from 'net';
 import v8 from 'v8';
 import vm from 'vm';
-import { execSync } from 'child_process';
+import { execSync, exec } from 'child_process';
 import { handleAllMessages } from './handler.js';
 
 // 🔄 محاولة سحب أحدث كود وتحديثات من GitHub تلقائياً عند بدء التشغيل إذا كان السيرفر يدعم git
@@ -19,6 +19,58 @@ try {
 } catch (e) {
     // تخطي صامت إذا لم يكن git متوفراً في حاوية الاستضافة
 }
+
+// 🔄 مراقب التحديثات السحابي التلقائي لـ Bot-Hosting ومستودعات GitHub لجميع الـ 8 إيميلات وخوادم الكلاود
+export function startAutoGitUpdater() {
+    const gitDir = path.join(process.cwd(), '.git');
+    if (!fs.existsSync(gitDir)) {
+        return;
+    }
+
+    console.log('🚀 [Auto-Updater] تم تفعيل المزامنة التلقائية مع GitHub لمراقبة وسحب أي تحديثات فوراً 24/7...');
+
+    let isUpdating = false;
+
+    // فحص دوري كل 60 ثانية للتحقق من وجود أي Commit جديد على origin/main
+    setInterval(() => {
+        if (isUpdating) return;
+        try {
+            exec('git fetch origin main', { timeout: 20000 }, (fetchErr) => {
+                if (fetchErr) return;
+                exec('git rev-parse HEAD', (err1, localSha) => {
+                    if (err1 || !localSha) return;
+                    exec('git rev-parse origin/main', (err2, remoteSha) => {
+                        if (err2 || !remoteSha) return;
+                        const local = localSha.trim();
+                        const remote = remoteSha.trim();
+                        if (local && remote && local !== remote) {
+                            isUpdating = true;
+                            console.log('\n============================================================');
+                            console.log(`🚀 [Auto-Updater] تم رصد تحديث جديد على GitHub!`);
+                            console.log(`📥 النسخة الحالية: ${local.slice(0, 7)} ⬅️ أحدث نسخة: ${remote.slice(0, 7)}`);
+                            console.log(`🔄 جاري سحب التحديث (git pull) وإعادة التشغيل لتطبيق التحديث على الخادم فوراً...`);
+                            console.log('============================================================\n');
+
+                            exec('git pull origin main', { timeout: 35000 }, (pullErr, pullOut) => {
+                                if (pullErr) {
+                                    console.error('❌ خطأ أثناء سحب التحديث:', pullErr?.message || pullErr);
+                                    isUpdating = false;
+                                    return;
+                                }
+                                console.log('✅ [Auto-Updater] نتيجة التحديث:\n', pullOut?.trim());
+                                console.log('⚡ جاري إعادة التشغيل لتطبيق التحديث الجديد فوراً...');
+                                setTimeout(() => {
+                                    process.exit(0);
+                                }, 1500);
+                            });
+                        }
+                    });
+                });
+            });
+        } catch (_) {}
+    }, 60000);
+}
+startAutoGitUpdater();
 
 // 🛡️ حارس النسخة الواحدة الصارم: منع تشغيل نسختين من البوت على الجهاز نهائياً لمنع تعارض السوكيت (440) وخروج البوتات
 const INSTANCE_LOCK_PORT = 34567;
@@ -88,7 +140,8 @@ if (typeof global.gc === 'function') {
 // ⏰ استيراد دالة الأذكار التلقائية والترحيب من ملف الـ plugins
 import { startAutoReminders } from './plugins/datels.js';
 // 🤖 استيراد محرك البوتات الفرعية (Sub-Bots)
-import { initAllSubBots } from './core/subbot.js';
+import { initAllSubBots, cleanUnlinkedSubBots } from './core/subbot.js';
+try { cleanUnlinkedSubBots(); } catch (_) {}
 // 🌐 استيراد وتشغيل محرك الجسر السحابي للربط مع موقع الويب وتطبيق الفلاتر (Cloud Bridge Worker)
 import { startBridgeWorker } from './core/bridge_worker.js';
 startBridgeWorker();
@@ -99,6 +152,22 @@ import { loadLocalDB } from './core/database.js';
 // 🌐 خادم ويب ولوحة تحكم مصغرة (HTTP Dashboard) لإدارة البوت وفحص حالته 24/7
 const PORT = process.env.PORT || 3000;
 const server = http.createServer((req, res) => {
+    // 🔄 استلام طلب سحب التحديث الفوري وإعادة التشغيل
+    if (req.url === '/update' || req.url === '/git-pull' || req.url === '/api/update') {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ success: true, message: '🚀 جاري سحب أحدث كود من GitHub وإعادة التشغيل لتطبيق التحديث فوراً...' }));
+        console.log('🔄 [Manual Update Trigger] تم استلام طلب تحديث وسحب أحدث كود عبر الويب...');
+        try {
+            exec('git pull origin main', { timeout: 35000 }, (err, stdout) => {
+                console.log('✅ نتيجة سحب التحديث:', stdout || err?.message);
+                setTimeout(() => { process.exit(0); }, 1200);
+            });
+        } catch (_) {
+            setTimeout(() => { process.exit(0); }, 1200);
+        }
+        return;
+    }
+
     // تفعيل بوت تليجرام الجديد فوراً في الذاكرة (@Shadowcomm_bot) وحظر التوكن القديم نهائياً
     if ((req.url === '/activate-new-telegram' || req.url === '/activate-telegram') && (req.method === 'POST' || req.method === 'GET')) {
         (async () => {
@@ -580,16 +649,15 @@ export async function startShadowBot() {
             keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent', enabled: false }))
         },
         browser: Browsers.ubuntu('Chrome'),
-        syncPhonenumber: false,
         markOnlineOnConnect: false,
         generateHighQualityLinkPreview: false,
         syncFullHistory: false,
-        fireInitQueries: false,
+        fireInitQueries: true,
         shouldSyncHistoryMessage: () => false,
         defaultQueryTimeoutMs: 60000,
-        connectTimeoutMs: 60000,
+        connectTimeoutMs: 30000,
         keepAliveIntervalMs: 25000,
-        retryRequestDelayMs: 2000,
+        retryRequestDelayMs: 250,
         maxMsgRetryCount: 5,
         shouldIgnoreJid: () => false,
         // 🛑 إرجاع undefined عند عدم توفر الرسالة لمنع بايلز من إرسال رسائل فارغة أو نقط (. / conversation: '') عند طلب retry
