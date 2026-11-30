@@ -1244,19 +1244,20 @@ export async function requestSubBotPairing(targetPhone, botName, callName, admin
                             const waitForSocket = async (timeoutMs = 15000) => {
                                 const start = Date.now();
                                 while ((Date.now() - start) < timeoutMs) {
-                                    if (sock.ws && sock.ws.readyState === 1) return true;
+                                    if (sock.ws && (sock.ws.isOpen || sock.ws.readyState === 1)) return true;
                                     await new Promise(r => setTimeout(r, 100));
                                 }
-                                return sock.ws && sock.ws.readyState === 1;
+                                return Boolean(sock.ws && (sock.ws.isOpen || sock.ws.readyState === 1));
                             };
                             let code = null;
                             for (let attempt = 1; attempt <= 3; attempt++) {
                                 if (isExpired || sock.authState?.creds?.registered) break;
-                                await waitForSocket(12000);
+                                const isReady = await waitForSocket(8000);
+                                if (!isReady) continue;
                                 await new Promise(r => setTimeout(r, 200));
 
                                 try {
-                                    if (sock.ws && sock.ws.readyState === 1 && !sock.authState.creds.registered) {
+                                    if (sock.ws && (sock.ws.isOpen || sock.ws.readyState === 1) && !sock.authState.creds.registered) {
                                         code = await sock.requestPairingCode(cleanPhone);
                                         if (code) break;
                                     }
