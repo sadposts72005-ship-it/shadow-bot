@@ -29,6 +29,256 @@ const linkSpamCounter = {};
 const stopRequestsControl = {};
 const recentWelcomes = new Set();
 const recentJoinRequesters = new Map(); // groupId -> Map<cleanId, timestamp>
+const pendingLastRequestRangePrompt = new Map(); // `${botKey}_${from}_${cleanSenderNum}` -> { startHour, startMin, endHour, endMin, startMeridiem, endMeridiem, expiresAt }
+
+/**
+ * 🕵️‍♂️ حل هوية المسؤول أو العضو (رقم الهاتف والـ LID) من بيانات الحدث أو أعضاء الجروب
+ */
+function resolveActorIdentity(jid, pn, groupMeta, localDB) {
+    const cleanA = getCleanNumber(jid);
+    const cleanPn = getCleanNumber(pn);
+    let resolvedPhone = cleanPn || (jid?.endsWith('@s.whatsapp.net') ? cleanA : '') || localDB.lidMap?.[cleanA] || '';
+    let resolvedLid = (jid?.endsWith('@lid') ? cleanA : '') || localDB.lidMap?.[cleanPn] || '';
+
+    if ((!resolvedPhone || !resolvedLid) && Array.isArray(groupMeta?.participants)) {
+        const found = groupMeta.participants.find(m => {
+            const m1 = getCleanNumber(m.id);
+            const m2 = getCleanNumber(m.lid);
+            const m3 = getCleanNumber(m.phoneNumber);
+            return (cleanA && (m1 === cleanA || m2 === cleanA || m3 === cleanA)) ||
+                   (cleanPn && (m1 === cleanPn || m2 === cleanPn || m3 === cleanPn));
+        });
+        if (found) {
+            if (!resolvedPhone) resolvedPhone = getCleanNumber(found.phoneNumber) || (found.id?.endsWith('@s.whatsapp.net') ? getCleanNumber(found.id) : '');
+            if (!resolvedLid) resolvedLid = getCleanNumber(found.lid) || (found.id?.endsWith('@lid') ? getCleanNumber(found.id) : '');
+        }
+    }
+    if (resolvedPhone && resolvedLid) {
+        if (!localDB.lidMap) localDB.lidMap = {};
+        localDB.lidMap[resolvedPhone] = resolvedLid;
+        localDB.lidMap[resolvedLid] = resolvedPhone;
+    }
+    return {
+        jid: resolvedPhone ? `${resolvedPhone}@s.whatsapp.net` : (pn || jid || ''),
+        lid: resolvedLid ? `${resolvedLid}@lid` : (jid?.endsWith('@lid') ? jid : ''),
+        displayNum: resolvedPhone || cleanPn || cleanA
+    };
+}
+
+/**
+ * 📝 حفظ سجل قبول/رفض طلبات الانضمام للجروب (أحدث 300 سجل / 7 أيام)
+ */
+function recordJoinRequestLog(localDB, groupId, entry) {
+    if (!localDB.joinRequestLogs) localDB.joinRequestLogs = {};
+    if (!Array.isArray(localDB.joinRequestLogs[groupId])) localDB.joinRequestLogs[groupId] = [];
+    const now = Date.now();
+    const retentionCutoff = now - 7 * 24 * 60 * 60 * 1000;
+    localDB.joinRequestLogs[groupId] = localDB.joinRequestLogs[groupId]
+        .filter(e => e && (e.timestamp || 0) >= retentionCutoff)
+        .slice(-299);
+    localDB.joinRequestLogs[groupId].push(entry);
+
+    if (!localDB.lastJoinRequestAction) localDB.lastJoinRequestAction = {};
+    localDB.lastJoinRequestAction[groupId] = entry;
+    if (entry.type === 'approved') {
+        if (!localDB.lastAcceptedRequest) localDB.lastAcceptedRequest = {};
+        localDB.lastAcceptedRequest[groupId] = {
+            ...entry,
+            acceptedMembers: entry.members,
+            acceptedAt: entry.timestamp,
+            acceptedAtFormatted: entry.timeFormatted
+        };
+    }
+    saveLocalDB(localDB);
+}
+
+function getCairoParts(ts = Date.now()) {
+    const parts = new Intl.DateTimeFormat('en-US', {
+        timeZone: 'Africa/Cairo',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false
+    }).formatToParts(new Date(ts));
+    const map = {};
+    for (const p of parts) map[p.type] = p.value;
+    let h = parseInt(map.hour, 10);
+    if (h === 24) h = 0;
+    return {
+        year: parseInt(map.year, 10),
+        month: parseInt(map.month, 10),
+        day: parseInt(map.day, 10),
+        hour: h,
+        minute: parseInt(map.minute, 10),
+        second: parseInt(map.second, 10)
+    };
+}
+
+function cairoWallClockToEpoch(year, month, day, hour, minute) {
+    const utcGuess = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+    const cairoAtGuess = getCairoParts(utcGuess);
+    const cairoGuessAsUtc = Date.UTC(cairoAtGuess.year, cairoAtGuess.month - 1, cairoAtGuess.day, cairoAtGuess.hour, cairoAtGuess.minute, 0, 0);
+    const offsetMs = cairoGuessAsUtc - utcGuess;
+    return utcGuess - offsetMs;
+}
+
+function formatCairoTime12h(ts) {
+    const { hour, minute } = getCairoParts(ts);
+    const isPm = hour >= 12;
+    const h12 = (hour % 12) === 0 ? 12 : (hour % 12);
+    const mStr = String(minute).padStart(2, '0');
+    return `${h12}:${mStr} ${isPm ? 'مساءً (PM)' : 'صباحاً (AM)'}`;
+}
+
+function parseRelativeDurationMs(rawText) {
+    const t = normalizeArabic(convertArabicNumbers(rawText || '')).replace(/\s+/g, ' ').trim();
+    if (!t) return null;
+    if (/نصف\s*ساع|نص\s*ساع/.test(t)) return { ms: 30 * 60 * 1000, label: 'نصف ساعة' };
+    if (/ربع\s*ساع/.test(t)) return { ms: 15 * 60 * 1000, label: 'ربع ساعة' };
+    if (/(?:تلت|ثلث)\s*ساع/.test(t)) return { ms: 20 * 60 * 1000, label: 'ثلث ساعة' };
+    if (/ساعتين/.test(t)) return { ms: 2 * 3600 * 1000, label: 'ساعتين' };
+    if (/دقيقتين/.test(t)) return { ms: 2 * 60 * 1000, label: 'دقيقتين' };
+    if (/يومين/.test(t)) return { ms: 2 * 86400 * 1000, label: 'يومين' };
+
+    const hrMatch = t.match(/(\d+)\s*(?:ساع[هة]|ساعات|س)(?=\s|$)/);
+    if (hrMatch) {
+        const n = Math.max(1, Math.min(168, parseInt(hrMatch[1], 10)));
+        return { ms: n * 3600 * 1000, label: `${n} ساعة` };
+    }
+    const minMatch = t.match(/(\d+)\s*(?:دقيق[هة]|دقائق|دقايق|د)(?=\s|$)/);
+    if (minMatch) {
+        const n = Math.max(1, Math.min(10080, parseInt(minMatch[1], 10)));
+        return { ms: n * 60 * 1000, label: `${n} دقيقة` };
+    }
+    const dayMatch = t.match(/(\d+)\s*(?:يوم|ايام)(?=\s|$)/);
+    if (dayMatch) {
+        const n = Math.max(1, Math.min(7, parseInt(dayMatch[1], 10)));
+        return { ms: n * 86400 * 1000, label: `${n} يوم` };
+    }
+    if (/(?:^|\s)ساعه(?:\s|$)/.test(t)) return { ms: 3600 * 1000, label: 'ساعة' };
+    if (/(?:^|\s)دقيقه(?:\s|$)/.test(t)) return { ms: 60 * 1000, label: 'دقيقة' };
+    if (/(?:^|\s)يوم(?:\s|$)/.test(t)) return { ms: 86400 * 1000, label: 'يوم' };
+    return null;
+}
+
+function parseMeridiemToken(txt) {
+    const t = normalizeArabic(txt || '').replace(/[\u064B-\u065F]/g, '').toLowerCase();
+    if (/(?:\bpm\b|(?:^|\s|\d)م(?:\s|$)|مساء|مسا|بليل|بالليل|عصر|العصر|مغرب|المغرب|عشاء|العشاء)/.test(t)) return 'pm';
+    if (/(?:\bam\b|(?:^|\s|\d)ص(?:\s|$)|صباح|صبح|الصبح|فجر|الفجر|نهار|بالنهار)/.test(t)) return 'am';
+    return null;
+}
+
+function parseClockToken(token) {
+    const clean = normalizeArabic(convertArabicNumbers(token || '')).replace(/[\u064B-\u065F]/g, '').trim();
+    const m = clean.match(/(\d{1,2})(?:[:.](\d{1,2}))?/);
+    if (!m) return null;
+    const hour = parseInt(m[1], 10);
+    const min = m[2] ? parseInt(m[2], 10) : 0;
+    if (hour < 0 || hour > 23 || min < 0 || min > 59) return null;
+    let meridiem = parseMeridiemToken(clean);
+    if (hour === 0 || hour >= 13) meridiem = '24h';
+    return { hour, min, meridiem };
+}
+
+function applyMeridiemToHour(hour, meridiem) {
+    if (meridiem === '24h') return hour;
+    if (meridiem === 'pm') return hour === 12 ? 12 : (hour % 12) + 12;
+    if (meridiem === 'am') return hour === 12 ? 0 : hour % 12;
+    return hour;
+}
+
+function parseTimeRangeFromText(rawText) {
+    const clean = normalizeArabic(convertArabicNumbers(rawText || '')).replace(/[\u064B-\u065F]/g, '').replace(/\s+/g, ' ').trim();
+    const m = clean.match(/(?:^|\s)(?:من\s+)?(\d{1,2}(?:[:.]\d{1,2})?(?:\s*(?:am|pm|ص|م|صباحا|صباح|مساء|مسا|الصبح|بليل|بالليل))?)\s*(?:لي|لـ|ل|الى|الي|حتي|-)\s*(\d{1,2}(?:[:.]\d{1,2})?(?:\s*(?:am|pm|ص|م|صباحا|صباح|مساء|مسا|الصبح|بليل|بالليل))?)(?:\s|$)/i);
+    if (!m) return null;
+    const startTok = parseClockToken(m[1]);
+    const endTok = parseClockToken(m[2]);
+    if (!startTok || !endTok) return null;
+
+    // إذا ذُكر صباحاً/مساءً في النهاية فقط (مثل: من 5 لي 7 pm) يُطبق على البداية أيضاً
+    const finalStartMeridiem = startTok.meridiem || (endTok.meridiem !== '24h' ? endTok.meridiem : null);
+    const finalEndMeridiem = endTok.meridiem || (startTok.meridiem !== '24h' ? startTok.meridiem : null);
+
+    return {
+        startHour: startTok.hour,
+        startMin: startTok.min,
+        startMeridiem: finalStartMeridiem,
+        endHour: endTok.hour,
+        endMin: endTok.min,
+        endMeridiem: finalEndMeridiem
+    };
+}
+
+function buildCairoRangeReport(logs, startHourRaw, startMin, startMer, endHourRaw, endMin, endMer) {
+    const sH24 = applyMeridiemToHour(startHourRaw, startMer);
+    const eH24 = applyMeridiemToHour(endHourRaw, endMer);
+    const now = Date.now();
+    const cNow = getCairoParts(now);
+
+    let startEpoch = cairoWallClockToEpoch(cNow.year, cNow.month, cNow.day, sH24, startMin);
+    let endEpoch = cairoWallClockToEpoch(cNow.year, cNow.month, cNow.day, eH24, endMin);
+    if (endEpoch <= startEpoch) {
+        endEpoch += 86400000;
+    }
+    if (startEpoch > now) {
+        startEpoch -= 86400000;
+        endEpoch -= 86400000;
+    }
+
+    const filtered = (Array.isArray(logs) ? logs : []).filter(e => (e.timestamp || 0) >= startEpoch && (e.timestamp || 0) <= endEpoch);
+    const title = `سجل الركوستات من ${formatCairoTime12h(startEpoch)} إلى ${formatCairoTime12h(endEpoch)}`;
+    return buildJoinRequestRangeMessage(filtered, title);
+}
+
+function buildJoinRequestRangeMessage(entries, headerTitle) {
+    const mentions = [];
+    if (!entries || entries.length === 0) {
+        return {
+            text: `📋 *${headerTitle}*\n\nلا توجد أي عمليات قبول أو رفض لطلبات الانضمام خلال هذه الفترة حتى الآن.`,
+            mentions: []
+        };
+    }
+
+    const approvedList = entries.filter(e => e.type !== 'rejected');
+    const rejectedList = entries.filter(e => e.type === 'rejected');
+
+    const shown = entries.slice(-25).reverse(); // الأحدث أولاً (بحد أقصى 25 سجل لعدم تجاوز طول الرسالة)
+    const lines = [];
+    for (const e of shown) {
+        const icon = e.type === 'rejected' ? '❌ *رفض*' : '✅ *قبول*';
+        const actorNum = e.authorDisplayNum || getCleanNumber(e.authorJid || e.authorLid) || 'غير معروف';
+        if (e.authorJid) mentions.push(e.authorJid);
+        if (e.authorLid && e.authorLid !== e.authorJid) mentions.push(e.authorLid);
+
+        const mems = [];
+        for (const m of (Array.isArray(e.members) ? e.members.slice(0, 5) : [])) {
+            if (m?.num) mems.push(`@${m.num}`);
+            if (m?.jid) mentions.push(m.jid);
+            if (m?.lid && m.lid !== m.jid) mentions.push(m.lid);
+        }
+        const extraM = (Array.isArray(e.members) && e.members.length > 5) ? ` (+${e.members.length - 5})` : '';
+        const timeStr = e.timestamp ? formatCairoTime12h(e.timestamp) : (e.timeFormatted || '');
+
+        lines.push(
+            `${icon} | ⏰ ${timeStr}\n` +
+            `   🛡️ *المسؤول:* @${actorNum}${e.authorName ? ` (${e.authorName})` : ''}\n` +
+            (mems.length > 0 ? `   👤 *العضو:* ${mems.join('، ')}${extraM}` : '')
+        );
+    }
+
+    const extraEntriesNote = entries.length > 25 ? `\n📌 *(يتم عرض أحدث 25 عملية من أصل ${entries.length})*\n` : '';
+    const text =
+        `╭━━━〔 🕵️‍♂️ *${headerTitle}* 〕━━━╮\n\n` +
+        `📊 *الملخص:* ✅ مقبول: [ ${approvedList.length} ]  |  ❌ مرفوض: [ ${rejectedList.length} ]\n\n` +
+        lines.join('\n───────────────\n') +
+        extraEntriesNote +
+        `\n╰━━━━━━━━━━━━━━━━━━━━━━╯`;
+
+    return { text, mentions: [...new Set(mentions.filter(Boolean))] };
+}
 let cronStarted = false;
 let dynamicPrayers = {
     "04:52": "الفجر 🌌",
@@ -1132,9 +1382,9 @@ export async function startAutoReminders(currentConn) {
 }
 
 const datelsHandler = {
-    joinRequestUpdate: async function (update) {
+    joinRequestUpdate: async function (update, currentConn = null) {
         try {
-            const { id, participant, participantPn, action } = update || {};
+            const { id, participant, participantPn, action, author, authorPn, authorUsername } = update || {};
             if (!id || !id.endsWith('@g.us')) return;
             if (!recentJoinRequesters.has(id)) recentJoinRequesters.set(id, new Map());
             const reqMap = recentJoinRequesters.get(id);
@@ -1152,6 +1402,31 @@ const datelsHandler = {
             } else if (action === 'rejected' || action === 'revoked') {
                 if (p1) reqMap.delete(p1);
                 if (p2) reqMap.delete(p2);
+
+                // تسجيل المسؤول اللي رفض الركوست عند action === 'rejected'
+                if (action === 'rejected' && (author || authorPn)) {
+                    const localDB = loadLocalDB();
+                    let groupMeta = null;
+                    try {
+                        if (currentConn) groupMeta = await getCachedGroupMetadata(currentConn, id);
+                    } catch (_) {}
+                    const actor = resolveActorIdentity(author, authorPn, groupMeta, localDB);
+                    const target = resolveActorIdentity(participant, participantPn, groupMeta, localDB);
+                    recordJoinRequestLog(localDB, id, {
+                        type: 'rejected',
+                        authorJid: actor.jid,
+                        authorLid: actor.lid,
+                        authorDisplayNum: actor.displayNum,
+                        authorName: authorUsername || '',
+                        members: [{
+                            jid: target.jid,
+                            lid: target.lid,
+                            num: target.displayNum
+                        }],
+                        timestamp: Date.now(),
+                        timeFormatted: formatCairoTime12h(Date.now())
+                    });
+                }
             }
         } catch (_) {}
     },
@@ -1228,37 +1503,18 @@ const datelsHandler = {
                     }
 
                     if (!sameAsJoined && (wasJoinRequest || groupMeta?.joinApprovalMode)) {
-                        let resolvedPhone = cleanAuthorPn || (author?.endsWith('@s.whatsapp.net') ? cleanAuthor : '') || localDB.lidMap?.[cleanAuthor] || '';
-                        let resolvedLid = (author?.endsWith('@lid') ? cleanAuthor : '') || localDB.lidMap?.[cleanAuthorPn] || '';
-                        if ((!resolvedPhone || !resolvedLid) && Array.isArray(groupMeta?.participants)) {
-                            const foundAdmin = groupMeta.participants.find(m => {
-                                const m1 = getCleanNumber(m.id);
-                                const m2 = getCleanNumber(m.lid);
-                                const m3 = getCleanNumber(m.phoneNumber);
-                                return (cleanAuthor && (m1 === cleanAuthor || m2 === cleanAuthor || m3 === cleanAuthor)) ||
-                                       (cleanAuthorPn && (m1 === cleanAuthorPn || m2 === cleanAuthorPn || m3 === cleanAuthorPn));
-                            });
-                            if (foundAdmin) {
-                                if (!resolvedPhone) resolvedPhone = getCleanNumber(foundAdmin.phoneNumber) || (foundAdmin.id?.endsWith('@s.whatsapp.net') ? getCleanNumber(foundAdmin.id) : '');
-                                if (!resolvedLid) resolvedLid = getCleanNumber(foundAdmin.lid) || (foundAdmin.id?.endsWith('@lid') ? getCleanNumber(foundAdmin.id) : '');
-                            }
-                        }
-                        if (resolvedPhone && resolvedLid) {
-                            if (!localDB.lidMap) localDB.lidMap = {};
-                            localDB.lidMap[resolvedPhone] = resolvedLid;
-                            localDB.lidMap[resolvedLid] = resolvedPhone;
-                        }
-                        if (!localDB.lastAcceptedRequest) localDB.lastAcceptedRequest = {};
-                        localDB.lastAcceptedRequest[id] = {
-                            authorJid: resolvedPhone ? `${resolvedPhone}@s.whatsapp.net` : (authorPn || author || ''),
-                            authorLid: resolvedLid ? `${resolvedLid}@lid` : (author?.endsWith('@lid') ? author : ''),
-                            authorDisplayNum: resolvedPhone || cleanAuthorPn || cleanAuthor,
+                        const actor = resolveActorIdentity(author, authorPn, groupMeta, localDB);
+                        const nowTs = Date.now();
+                        recordJoinRequestLog(localDB, id, {
+                            type: 'approved',
+                            authorJid: actor.jid,
+                            authorLid: actor.lid,
+                            authorDisplayNum: actor.displayNum,
                             authorName: authorUsername || '',
-                            acceptedMembers,
-                            acceptedAt: Date.now(),
-                            acceptedAtFormatted: new Date().toLocaleString('ar-EG', { timeZone: 'Africa/Cairo' })
-                        };
-                        saveLocalDB(localDB);
+                            members: acceptedMembers,
+                            timestamp: nowTs,
+                            timeFormatted: formatCairoTime12h(nowTs)
+                        });
                     }
                 }
             } catch (_) {}
@@ -3657,42 +3913,113 @@ const datelsHandler = {
                     return true;
                 }
 
-                // 🕵️‍♂️ معرفة آخر مسؤول قبل طلبات انضمام (لاست ركوست) - للحج والأدمن فقط
-                const isLastRequestCmd = /^(?:\.|\/|!)?(?:لاست\s*ركوست|لاست\s*ريكوست|اخر\s*ركوست|آخر\s*ركوست|اخر\s*ريكوست|آخر\s*ريكوست|last\s*request)$/i.test(normalizedBody);
-                if (isLastRequestCmd) {
+                // 🕵️‍♂️ معرفة آخر مسؤول قبل أو رفض طلبات الانضمام (لاست ركوست) + الفلترة بالوقت (قبل ساعة / من كذا لـ كذا) - للحج والأدمن فقط
+                const lrPromptKey = `${myGlobalBotKey}_${from}_${cleanSenderNum}`;
+                const pendingPrompt = pendingLastRequestRangePrompt.get(lrPromptKey);
+                if (pendingPrompt && pendingPrompt.expiresAt > Date.now() && isActualRoomAdminOrOwner) {
+                    const explicitRange = parseTimeRangeFromText(normalizedBody);
+                    const replyMeridiem = parseMeridiemToken(normalizedBody);
+                    if (explicitRange || replyMeridiem) {
+                        const startHourRaw = explicitRange ? explicitRange.startHour : pendingPrompt.startHour;
+                        const startMin = explicitRange ? explicitRange.startMin : pendingPrompt.startMin;
+                        const endHourRaw = explicitRange ? explicitRange.endHour : pendingPrompt.endHour;
+                        const endMin = explicitRange ? explicitRange.endMin : pendingPrompt.endMin;
+                        const startMer = explicitRange ? (explicitRange.startMeridiem || replyMeridiem) : (pendingPrompt.startMeridiem || replyMeridiem);
+                        const endMer = explicitRange ? (explicitRange.endMeridiem || replyMeridiem) : (pendingPrompt.endMeridiem || replyMeridiem);
+
+                        if (startMer && endMer) {
+                            pendingLastRequestRangePrompt.delete(lrPromptKey);
+                            await handleCommandTiming('🕵️‍♂️');
+                            const logs = Array.isArray(localDB.joinRequestLogs?.[from]) ? localDB.joinRequestLogs[from] : [];
+                            const report = buildCairoRangeReport(logs, startHourRaw, startMin, startMer, endHourRaw, endMin, endMer);
+                            await currentConn.sendMessage(from, { text: report.text, mentions: report.mentions }, { quoted: mek });
+                            return true;
+                        }
+                    }
+                }
+
+                const lastRequestMatch = normalizedBody.match(/^(?:\.|\/|!)?(?:لاست\s*ركوست|لاست\s*ريكوست|لايت\s*ركوست|لايت\s*ريكوست|اخر\s*ركوست|آخر\s*ركوست|اخر\s*ريكوست|آخر\s*ريكوست|last\s*request)(?:\s+(.+))?$/i);
+                if (lastRequestMatch) {
                     if (!isActualRoomAdminOrOwner) {
                         await handleCommandTiming('❌');
                         await currentConn.sendMessage(from, { text: '❌ هذا الأمر مخصص لمشرفين الجروب وللحج فقط! 🛡️' }, { quoted: mek });
                         return true;
                     }
+
+                    const argsRaw = (lastRequestMatch[1] || '').trim();
+                    const logs = Array.isArray(localDB.joinRequestLogs?.[from]) ? localDB.joinRequestLogs[from] : [];
+
+                    // 1️⃣ لو حدد مدة نسبية (مثال: لاست ركوست قبل ساعه / قبل 30 دقيقه)
+                    if (argsRaw) {
+                        const rel = parseRelativeDurationMs(argsRaw);
+                        if (rel) {
+                            await handleCommandTiming('🕵️‍♂️');
+                            const cutoff = Date.now() - rel.ms;
+                            const filtered = logs.filter(e => (e.timestamp || 0) >= cutoff);
+                            const report = buildJoinRequestRangeMessage(filtered, `سجل الركوستات خلال آخر ${rel.label}`);
+                            await currentConn.sendMessage(from, { text: report.text, mentions: report.mentions }, { quoted: mek });
+                            return true;
+                        }
+
+                        // 2️⃣ لو حدد نطاق وقت (مثال: لاست ركوست من 5 لي 7)
+                        const range = parseTimeRangeFromText(argsRaw);
+                        if (range) {
+                            if (!range.startMeridiem || !range.endMeridiem) {
+                                pendingLastRequestRangePrompt.set(lrPromptKey, {
+                                    ...range,
+                                    expiresAt: Date.now() + 120000
+                                });
+                                await handleCommandTiming('⏰');
+                                await currentConn.sendMessage(from, {
+                                    text: `⏰ تقصد الوقت ده (من ${range.startHour}${range.startMin ? ':' + String(range.startMin).padStart(2, '0') : ''} إلى ${range.endHour}${range.endMin ? ':' + String(range.endMin).padStart(2, '0') : ''}) **PM (مساءً 🌙)** ولا **AM (صباحاً ☀️)**؟\n\n` +
+                                          `📌 *للتوضيح:*\n` +
+                                          `• *PM* = مساءً (من الظهر لحد بليل) 🌙\n` +
+                                          `• *AM* = صباحاً (من نص الليل لحد الظهر) ☀️\n\n` +
+                                          `👇 رد بـ *PM* أو *AM* (أو *مساء* / *صباحا*) وهجيبلك كل اللي اتقبل واترفض ومين قبلهم فوراً!\n` +
+                                          `💡 ولو البداية والنهاية مختلفين اكتب مثلاً: \`من 11 am لي 2 pm\``
+                                }, { quoted: mek });
+                                return true;
+                            }
+
+                            await handleCommandTiming('🕵️‍♂️');
+                            const report = buildCairoRangeReport(logs, range.startHour, range.startMin, range.startMeridiem, range.endHour, range.endMin, range.endMeridiem);
+                            await currentConn.sendMessage(from, { text: report.text, mentions: report.mentions }, { quoted: mek });
+                            return true;
+                        }
+                    }
+
+                    // 3️⃣ بدون تحديد وقت: عرض آخر قبول أو رفض مسجل
                     await handleCommandTiming('🕵️‍♂️');
-                    const lastReq = localDB.lastAcceptedRequest?.[from];
-                    if (!lastReq || (!lastReq.authorDisplayNum && !lastReq.authorJid && !lastReq.authorLid)) {
-                        await currentConn.sendMessage(from, { text: '📋 لم يتم تسجيل أي قبول لطلب انضمام في هذا الجروب منذ تشغيل البوت حتى الآن.' }, { quoted: mek });
+                    const lastAction = localDB.lastJoinRequestAction?.[from] || (logs.length > 0 ? logs[logs.length - 1] : null) || localDB.lastAcceptedRequest?.[from];
+                    if (!lastAction || (!lastAction.authorDisplayNum && !lastAction.authorJid && !lastAction.authorLid)) {
+                        await currentConn.sendMessage(from, { text: '📋 لم يتم تسجيل أي قبول أو رفض لطلبات الانضمام في هذا الجروب منذ تشغيل البوت حتى الآن.' }, { quoted: mek });
                         return true;
                     }
+                    const isRejected = lastAction.type === 'rejected';
                     const mentions = [];
-                    if (lastReq.authorJid) mentions.push(lastReq.authorJid);
-                    if (lastReq.authorLid && lastReq.authorLid !== lastReq.authorJid) mentions.push(lastReq.authorLid);
+                    if (lastAction.authorJid) mentions.push(lastAction.authorJid);
+                    if (lastAction.authorLid && lastAction.authorLid !== lastAction.authorJid) mentions.push(lastAction.authorLid);
 
+                    const rawMembers = Array.isArray(lastAction.members) ? lastAction.members : (Array.isArray(lastAction.acceptedMembers) ? lastAction.acceptedMembers : []);
                     const membersLines = [];
-                    const membersList = Array.isArray(lastReq.acceptedMembers) ? lastReq.acceptedMembers.slice(0, 10) : [];
-                    for (const m of membersList) {
+                    for (const m of rawMembers.slice(0, 10)) {
                         const mNum = m?.num || '';
                         if (mNum) membersLines.push(`@${mNum}`);
                         if (m?.jid) mentions.push(m.jid);
                         if (m?.lid && m.lid !== m.jid) mentions.push(m.lid);
                     }
-                    const extraCount = (Array.isArray(lastReq.acceptedMembers) && lastReq.acceptedMembers.length > 10)
-                        ? ` (+${lastReq.acceptedMembers.length - 10} آخرين)`
-                        : '';
+                    const extraCount = rawMembers.length > 10 ? ` (+${rawMembers.length - 10} آخرين)` : '';
+                    const timeStr = (lastAction.timestamp || lastAction.acceptedAt)
+                        ? formatCairoTime12h(lastAction.timestamp || lastAction.acceptedAt)
+                        : (lastAction.timeFormatted || lastAction.acceptedAtFormatted || 'غير مسجل');
 
                     const replyText =
-                        `╭━━━〔 🕵️‍♂️ *آخر قبول طلب انضمام* 〕━━━╮\n\n` +
-                        `🛡️ *المسؤول اللي قبل الركوست:* @${lastReq.authorDisplayNum || getCleanNumber(lastReq.authorJid || lastReq.authorLid)}\n` +
-                        (lastReq.authorName ? `🏷️ *الاسم:* ${lastReq.authorName}\n` : '') +
-                        (membersLines.length > 0 ? `👤 *العضو المقبول:* ${membersLines.join('، ')}${extraCount}\n` : '') +
-                        `⏰ *التوقيت:* ${lastReq.acceptedAtFormatted || 'غير مسجل'}\n\n` +
+                        `╭━━━〔 🕵️‍♂️ *${isRejected ? 'آخر رفض طلب انضمام' : 'آخر قبول طلب انضمام'}* 〕━━━╮\n\n` +
+                        `📌 *الحالة:* ${isRejected ? 'مرفوض ❌' : 'مقبول ✅'}\n` +
+                        `🛡️ *المسؤول اللي ${isRejected ? 'رفض' : 'قبل'} الركوست:* @${lastAction.authorDisplayNum || getCleanNumber(lastAction.authorJid || lastAction.authorLid)}\n` +
+                        (lastAction.authorName ? `🏷️ *الاسم:* ${lastAction.authorName}\n` : '') +
+                        (membersLines.length > 0 ? `👤 *العضو:* ${membersLines.join('، ')}${extraCount}\n` : '') +
+                        `⏰ *التوقيت:* ${timeStr}\n\n` +
                         `╰━━━━━━━━━━━━━━━━━━━━━━╯`;
 
                     await currentConn.sendMessage(from, {
