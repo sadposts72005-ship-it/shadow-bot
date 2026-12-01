@@ -9,69 +9,6 @@ import vm from 'vm';
 import { execSync, exec } from 'child_process';
 import { handleAllMessages } from './handler.js';
 
-// 🔄 محاولة سحب أحدث كود وتحديثات من GitHub تلقائياً عند بدء التشغيل إذا كان السيرفر يدعم git
-try {
-    if (fs.existsSync(path.join(process.cwd(), '.git'))) {
-        console.log('🔄 [Auto-Update] جاري سحب أحدث التحديثات من GitHub تلقائياً...');
-        const pullOutput = execSync('git pull origin main', { timeout: 15000, encoding: 'utf8' });
-        console.log('✅ [Auto-Update] نتيجة التحديث:', pullOutput.trim());
-    }
-} catch (e) {
-    // تخطي صامت إذا لم يكن git متوفراً في حاوية الاستضافة
-}
-
-// 🔄 مراقب التحديثات السحابي التلقائي لـ Bot-Hosting ومستودعات GitHub لجميع الـ 8 إيميلات وخوادم الكلاود
-export function startAutoGitUpdater() {
-    const gitDir = path.join(process.cwd(), '.git');
-    if (!fs.existsSync(gitDir)) {
-        return;
-    }
-
-    console.log('🚀 [Auto-Updater] تم تفعيل المزامنة التلقائية مع GitHub لمراقبة وسحب أي تحديثات فوراً 24/7...');
-
-    let isUpdating = false;
-
-    // فحص دوري كل 60 ثانية للتحقق من وجود أي Commit جديد على origin/main
-    setInterval(() => {
-        if (isUpdating) return;
-        try {
-            exec('git fetch origin main', { timeout: 20000 }, (fetchErr) => {
-                if (fetchErr) return;
-                exec('git rev-parse HEAD', (err1, localSha) => {
-                    if (err1 || !localSha) return;
-                    exec('git rev-parse origin/main', (err2, remoteSha) => {
-                        if (err2 || !remoteSha) return;
-                        const local = localSha.trim();
-                        const remote = remoteSha.trim();
-                        if (local && remote && local !== remote) {
-                            isUpdating = true;
-                            console.log('\n============================================================');
-                            console.log(`🚀 [Auto-Updater] تم رصد تحديث جديد على GitHub!`);
-                            console.log(`📥 النسخة الحالية: ${local.slice(0, 7)} ⬅️ أحدث نسخة: ${remote.slice(0, 7)}`);
-                            console.log(`🔄 جاري سحب التحديث (git pull) وإعادة التشغيل لتطبيق التحديث على الخادم فوراً...`);
-                            console.log('============================================================\n');
-
-                            exec('git pull origin main', { timeout: 35000 }, (pullErr, pullOut) => {
-                                if (pullErr) {
-                                    console.error('❌ خطأ أثناء سحب التحديث:', pullErr?.message || pullErr);
-                                    isUpdating = false;
-                                    return;
-                                }
-                                console.log('✅ [Auto-Updater] نتيجة التحديث:\n', pullOut?.trim());
-                                console.log('⚡ جاري إعادة التشغيل لتطبيق التحديث الجديد فوراً...');
-                                setTimeout(() => {
-                                    process.exit(0);
-                                }, 1500);
-                            });
-                        }
-                    });
-                });
-            });
-        } catch (_) {}
-    }, 60000);
-}
-startAutoGitUpdater();
-
 // 🛡️ حارس النسخة الواحدة الصارم: منع تشغيل نسختين من البوت على الجهاز نهائياً لمنع تعارض السوكيت (440) وخروج البوتات
 const INSTANCE_LOCK_PORT = 34567;
 const instanceLockServer = net.createServer();
