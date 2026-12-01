@@ -746,6 +746,17 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
         } catch (_) {}
     });
 
+    // 📩 متابعة طلبات الانضمام للجروبات لتسجيل آخر مسؤول قبل الركوستات
+    sock.ev.on('group.join-request', async (update) => {
+        try {
+            const datelsModule = await import('../plugins/datels.js');
+            const handler = datelsModule.default || datelsModule;
+            if (handler && typeof handler.joinRequestUpdate === 'function') {
+                await handler.joinRequestUpdate(update, sock);
+            }
+        } catch (_) {}
+    });
+
     sock.ev.on('connection.update', async (update) => {
         const { connection, lastDisconnect } = update;
 

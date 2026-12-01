@@ -28,6 +28,7 @@ const pendingGroupRequests = {};
 const linkSpamCounter = {};
 const stopRequestsControl = {};
 const recentWelcomes = new Set();
+const recentJoinRequesters = new Map(); // groupId -> Map<cleanId, timestamp>
 let cronStarted = false;
 let dynamicPrayers = {
     "04:52": "الفجر 🌌",
@@ -738,6 +739,12 @@ function getLiveConnection() {
 // 🕌 فحص هل الأذان والأذكار معطلة لبوت محدد في جروب معين
 export function isMuslimDisabledForBot(gid, botKey, localDB) {
     if (!gid || !localDB) return false;
+    if (Array.isArray(localDB.disabledMuslimAllRoomsBots) && localDB.disabledMuslimAllRoomsBots.includes(botKey)) {
+        if (Array.isArray(localDB.enabledMuslimOverrideBots?.[botKey]) && localDB.enabledMuslimOverrideBots[botKey].includes(gid)) {
+            return false;
+        }
+        return true;
+    }
     if (localDB.disabledMuslimBots && localDB.disabledMuslimBots[gid]) {
         if (localDB.disabledMuslimBots[gid].includes(botKey)) return true;
         return false;
@@ -752,6 +759,12 @@ export function isMuslimDisabledForBot(gid, botKey, localDB) {
 // 👋 فحص هل الترحيبات معطلة لبوت محدد في جروب معين
 export function isWelcomeDisabledForBot(gid, botKey, localDB) {
     if (!gid || !localDB) return false;
+    if (Array.isArray(localDB.disabledWelcomeAllRoomsBots) && localDB.disabledWelcomeAllRoomsBots.includes(botKey)) {
+        if (Array.isArray(localDB.enabledWelcomeOverrideBots?.[botKey]) && localDB.enabledWelcomeOverrideBots[botKey].includes(gid)) {
+            return false;
+        }
+        return true;
+    }
     if (localDB.disabledWelcomesBots && localDB.disabledWelcomesBots[gid]) {
         if (localDB.disabledWelcomesBots[gid].includes(botKey)) return true;
     }
@@ -1119,8 +1132,31 @@ export async function startAutoReminders(currentConn) {
 }
 
 const datelsHandler = {
+    joinRequestUpdate: async function (update) {
+        try {
+            const { id, participant, participantPn, action } = update || {};
+            if (!id || !id.endsWith('@g.us')) return;
+            if (!recentJoinRequesters.has(id)) recentJoinRequesters.set(id, new Map());
+            const reqMap = recentJoinRequesters.get(id);
+            const p1 = getCleanNumber(participant);
+            const p2 = getCleanNumber(participantPn);
+
+            if (action === 'created') {
+                const now = Date.now();
+                if (p1) reqMap.set(p1, now);
+                if (p2) reqMap.set(p2, now);
+                // تنظيف الطلبات الأقدم من 24 ساعة
+                for (const [k, ts] of reqMap.entries()) {
+                    if (now - ts > 86400000) reqMap.delete(k);
+                }
+            } else if (action === 'rejected' || action === 'revoked') {
+                if (p1) reqMap.delete(p1);
+                if (p2) reqMap.delete(p2);
+            }
+        } catch (_) {}
+    },
     participantsUpdate: async function (update, currentConn) {
-        const { id, participants, action } = update;
+        const { id, participants, action, author, authorPn, authorUsername } = update;
         if (id && id.endsWith('@g.us')) {
             try {
                 let localDB = loadLocalDB();
@@ -1142,19 +1178,92 @@ const datelsHandler = {
             const botKey = currentConn.isSubBot 
                 ? (cleanPhoneNumber(currentConn.subBotConfig?.phone || currentConn.user?.id) || 'sub') 
                 : 'main_bot';
-            if (localDB.bannedGroups?.includes(id) || isWelcomeDisabledForBot(id, botKey, localDB)) return;
 
             const myBotNum = currentConn.user?.id?.split(':')[0]?.replace(/[^0-9]/g, '') || '';
             const botName = currentConn.botName || (currentConn.subBotConfig?.botName) || 'شادو';
 
-            // جلب معلومات الجروب (الاسم والوصف)
+            // جلب معلومات الجروب (الاسم، الوصف، ووضع الموافقة على الطلبات)
             let groupName = '';
             let groupDesc = '';
+            let groupMeta = null;
             try {
-                const groupMeta = await currentConn.groupMetadata(id);
+                groupMeta = await currentConn.groupMetadata(id);
                 groupName = groupMeta?.subject || '';
                 groupDesc = groupMeta?.desc?.toString() || '';
             } catch (_) {}
+
+            // 📩 تسجيل آخر مسؤول قبل طلبات الانضمام (يعمل حتى لو الترحيب مقفول)
+            try {
+                if (author || authorPn) {
+                    const cleanAuthor = getCleanNumber(author);
+                    const cleanAuthorPn = getCleanNumber(authorPn);
+                    const reqMap = recentJoinRequesters.get(id);
+                    let wasJoinRequest = false;
+                    let sameAsJoined = false;
+                    const acceptedMembers = [];
+
+                    for (const p of (participants || [])) {
+                        const pJid = typeof p === 'string' ? p : (p.id || '');
+                        const pPhone = typeof p === 'string' ? '' : (p.phoneNumber || '');
+                        const pLid = typeof p === 'string' ? '' : (p.lid || '');
+                        const c1 = getCleanNumber(pJid);
+                        const c2 = getCleanNumber(pPhone);
+                        const c3 = getCleanNumber(pLid);
+
+                        if ((cleanAuthor && (cleanAuthor === c1 || cleanAuthor === c2 || cleanAuthor === c3)) ||
+                            (cleanAuthorPn && (cleanAuthorPn === c1 || cleanAuthorPn === c2 || cleanAuthorPn === c3))) {
+                            sameAsJoined = true;
+                        }
+                        if (reqMap && ((c1 && reqMap.has(c1)) || (c2 && reqMap.has(c2)) || (c3 && reqMap.has(c3)))) {
+                            wasJoinRequest = true;
+                            if (c1) reqMap.delete(c1);
+                            if (c2) reqMap.delete(c2);
+                            if (c3) reqMap.delete(c3);
+                        }
+                        acceptedMembers.push({
+                            jid: pPhone || pJid || pLid,
+                            lid: pLid || (pJid.endsWith('@lid') ? pJid : ''),
+                            num: c2 || c1 || c3
+                        });
+                    }
+
+                    if (!sameAsJoined && (wasJoinRequest || groupMeta?.joinApprovalMode)) {
+                        let resolvedPhone = cleanAuthorPn || (author?.endsWith('@s.whatsapp.net') ? cleanAuthor : '') || localDB.lidMap?.[cleanAuthor] || '';
+                        let resolvedLid = (author?.endsWith('@lid') ? cleanAuthor : '') || localDB.lidMap?.[cleanAuthorPn] || '';
+                        if ((!resolvedPhone || !resolvedLid) && Array.isArray(groupMeta?.participants)) {
+                            const foundAdmin = groupMeta.participants.find(m => {
+                                const m1 = getCleanNumber(m.id);
+                                const m2 = getCleanNumber(m.lid);
+                                const m3 = getCleanNumber(m.phoneNumber);
+                                return (cleanAuthor && (m1 === cleanAuthor || m2 === cleanAuthor || m3 === cleanAuthor)) ||
+                                       (cleanAuthorPn && (m1 === cleanAuthorPn || m2 === cleanAuthorPn || m3 === cleanAuthorPn));
+                            });
+                            if (foundAdmin) {
+                                if (!resolvedPhone) resolvedPhone = getCleanNumber(foundAdmin.phoneNumber) || (foundAdmin.id?.endsWith('@s.whatsapp.net') ? getCleanNumber(foundAdmin.id) : '');
+                                if (!resolvedLid) resolvedLid = getCleanNumber(foundAdmin.lid) || (foundAdmin.id?.endsWith('@lid') ? getCleanNumber(foundAdmin.id) : '');
+                            }
+                        }
+                        if (resolvedPhone && resolvedLid) {
+                            if (!localDB.lidMap) localDB.lidMap = {};
+                            localDB.lidMap[resolvedPhone] = resolvedLid;
+                            localDB.lidMap[resolvedLid] = resolvedPhone;
+                        }
+                        if (!localDB.lastAcceptedRequest) localDB.lastAcceptedRequest = {};
+                        localDB.lastAcceptedRequest[id] = {
+                            authorJid: resolvedPhone ? `${resolvedPhone}@s.whatsapp.net` : (authorPn || author || ''),
+                            authorLid: resolvedLid ? `${resolvedLid}@lid` : (author?.endsWith('@lid') ? author : ''),
+                            authorDisplayNum: resolvedPhone || cleanAuthorPn || cleanAuthor,
+                            authorName: authorUsername || '',
+                            acceptedMembers,
+                            acceptedAt: Date.now(),
+                            acceptedAtFormatted: new Date().toLocaleString('ar-EG', { timeZone: 'Africa/Cairo' })
+                        };
+                        saveLocalDB(localDB);
+                    }
+                }
+            } catch (_) {}
+
+            if (localDB.bannedGroups?.includes(id) || isWelcomeDisabledForBot(id, botKey, localDB)) return;
 
             for (let participant of participants) {
                 let newUser = typeof participant === 'string' ? participant : (participant.id || '');
@@ -2303,6 +2412,112 @@ const datelsHandler = {
             }
 
             // =========================================================================
+            // 🌐 [أوامر إيقاف/تفعيل الترحيب ومسلم في كل الرومات - للحج والمالك فقط]
+            // =========================================================================
+            const myGlobalBotKey = currentConn.isSubBot
+                ? (cleanPhoneNumber(currentConn.subBotConfig?.phone || currentConn.user?.id) || 'sub')
+                : 'main_bot';
+            const canToggleAllRooms = isAbsoluteOwner || isMainHajj || (currentConn.isSubBot && isSubBotOwner);
+
+            // إلغاء الترحيب في كل الرومات
+            if (/^(?:\.|\/|!)?(?:الغاء|إلغاء|القاء|ايقاف|إيقاف|تعطيل|قفل|اقفل|وقف)\s*(?:الترحيب|ترحيب|الترحيبات|ترحيبات)\s*(?:في\s+)?(?:كل\s*(?:الرومات|الجروبات)|جميع\s*(?:الرومات|الجروبات))$/i.test(normalizedBody)) {
+                if (!canToggleAllRooms) {
+                    if (isGroup) return true;
+                    await handleCommandTiming('❌');
+                    await currentConn.sendMessage(from, { text: '❌ هذا الأمر مخصص للحج الأساسي ومالك البوت فقط! 👑' }, { quoted: mek });
+                    return true;
+                }
+                localDB.disabledWelcomeAllRoomsBots = localDB.disabledWelcomeAllRoomsBots || [];
+                if (!localDB.disabledWelcomeAllRoomsBots.includes(myGlobalBotKey)) {
+                    localDB.disabledWelcomeAllRoomsBots.push(myGlobalBotKey);
+                }
+                if (localDB.enabledWelcomeOverrideBots && localDB.enabledWelcomeOverrideBots[myGlobalBotKey]) {
+                    delete localDB.enabledWelcomeOverrideBots[myGlobalBotKey];
+                }
+                saveLocalDB(localDB);
+                await handleCommandTiming('❌');
+                await currentConn.sendMessage(from, { text: `🛑 *تم إلغاء وتعطيل الترحيب التلقائي لبوت (${botName}) في كل الرومات والجروبات بنجاح!* 📴\n(مقتصر على هذا البوت فقط ولا يؤثر على أي بوت آخر)` }, { quoted: mek });
+                return true;
+            }
+
+            // تفعيل الترحيب في كل الرومات
+            if (/^(?:\.|\/|!)?(?:تفعيل|تشغيل|فتح|افتح)\s*(?:الترحيب|ترحيب|الترحيبات|ترحيبات)\s*(?:في\s+)?(?:كل\s*(?:الرومات|الجروبات)|جميع\s*(?:الرومات|الجروبات))$/i.test(normalizedBody)) {
+                if (!canToggleAllRooms) {
+                    if (isGroup) return true;
+                    await handleCommandTiming('❌');
+                    await currentConn.sendMessage(from, { text: '❌ هذا الأمر مخصص للحج الأساسي ومالك البوت فقط! 👑' }, { quoted: mek });
+                    return true;
+                }
+                if (Array.isArray(localDB.disabledWelcomeAllRoomsBots)) {
+                    localDB.disabledWelcomeAllRoomsBots = localDB.disabledWelcomeAllRoomsBots.filter(b => b !== myGlobalBotKey);
+                }
+                if (localDB.enabledWelcomeOverrideBots && localDB.enabledWelcomeOverrideBots[myGlobalBotKey]) {
+                    delete localDB.enabledWelcomeOverrideBots[myGlobalBotKey];
+                }
+                if (localDB.disabledWelcomesBots && typeof localDB.disabledWelcomesBots === 'object') {
+                    for (const gid of Object.keys(localDB.disabledWelcomesBots)) {
+                        localDB.disabledWelcomesBots[gid] = (localDB.disabledWelcomesBots[gid] || []).filter(b => b !== myGlobalBotKey);
+                    }
+                }
+                if (myGlobalBotKey === 'main_bot' && Array.isArray(localDB.disabledWelcomes)) {
+                    localDB.disabledWelcomes = [];
+                }
+                saveLocalDB(localDB);
+                await handleCommandTiming('👋');
+                await currentConn.sendMessage(from, { text: `✅ *تم تشغيل وتفعيل الترحيب التلقائي لبوت (${botName}) في كل الرومات بنجاح!* 🎉` }, { quoted: mek });
+                return true;
+            }
+
+            // إلغاء مسلم (الأذكار والأذان) في كل الرومات
+            if (/^(?:\.|\/|!)?(?:الغاء|إلغاء|القاء|ايقاف|إيقاف|تعطيل|قفل|اقفل|وقف)\s*(?:مسلم|مصلم|المسلم|المصلم|الاذان|الأذان|الاذكار|الأذكار|اذان|اذكار)\s*(?:في\s+)?(?:كل\s*(?:الرومات|الجروبات)|جميع\s*(?:الرومات|الجروبات))$/i.test(normalizedBody)) {
+                if (!canToggleAllRooms) {
+                    if (isGroup) return true;
+                    await handleCommandTiming('❌');
+                    await currentConn.sendMessage(from, { text: '❌ هذا الأمر مخصص للحج الأساسي ومالك البوت فقط! 👑' }, { quoted: mek });
+                    return true;
+                }
+                localDB.disabledMuslimAllRoomsBots = localDB.disabledMuslimAllRoomsBots || [];
+                if (!localDB.disabledMuslimAllRoomsBots.includes(myGlobalBotKey)) {
+                    localDB.disabledMuslimAllRoomsBots.push(myGlobalBotKey);
+                }
+                if (localDB.enabledMuslimOverrideBots && localDB.enabledMuslimOverrideBots[myGlobalBotKey]) {
+                    delete localDB.enabledMuslimOverrideBots[myGlobalBotKey];
+                }
+                saveLocalDB(localDB);
+                await handleCommandTiming('🛑');
+                await currentConn.sendMessage(from, { text: `🛑 *تم إلغاء وإيقاف مواقيت الصلاة والأذكار التلقائية (مسلم) لبوت (${botName}) في كل الرومات والجروبات بنجاح!* 📴\n(مقتصر على هذا البوت فقط ولا يؤثر على أي بوت آخر)` }, { quoted: mek });
+                return true;
+            }
+
+            // تفعيل مسلم (الأذكار والأذان) في كل الرومات
+            if (/^(?:\.|\/|!)?(?:تفعيل|تشغيل|فتح|افتح)\s*(?:مسلم|مصلم|المسلم|المصلم|الاذان|الأذان|الاذكار|الأذكار|اذان|اذكار)\s*(?:في\s+)?(?:كل\s*(?:الرومات|الجروبات)|جميع\s*(?:الرومات|الجروبات))$/i.test(normalizedBody)) {
+                if (!canToggleAllRooms) {
+                    if (isGroup) return true;
+                    await handleCommandTiming('❌');
+                    await currentConn.sendMessage(from, { text: '❌ هذا الأمر مخصص للحج الأساسي ومالك البوت فقط! 👑' }, { quoted: mek });
+                    return true;
+                }
+                if (Array.isArray(localDB.disabledMuslimAllRoomsBots)) {
+                    localDB.disabledMuslimAllRoomsBots = localDB.disabledMuslimAllRoomsBots.filter(b => b !== myGlobalBotKey);
+                }
+                if (localDB.enabledMuslimOverrideBots && localDB.enabledMuslimOverrideBots[myGlobalBotKey]) {
+                    delete localDB.enabledMuslimOverrideBots[myGlobalBotKey];
+                }
+                if (localDB.disabledMuslimBots && typeof localDB.disabledMuslimBots === 'object') {
+                    for (const gid of Object.keys(localDB.disabledMuslimBots)) {
+                        localDB.disabledMuslimBots[gid] = (localDB.disabledMuslimBots[gid] || []).filter(b => b !== myGlobalBotKey);
+                    }
+                }
+                if (myGlobalBotKey === 'main_bot' && Array.isArray(localDB.disabledMuslim)) {
+                    localDB.disabledMuslim = [];
+                }
+                saveLocalDB(localDB);
+                await handleCommandTiming('🕌');
+                await currentConn.sendMessage(from, { text: `✅ *تم تشغيل وتفعيل مواقيت الصلاة والأذكار التلقائية (مسلم) لبوت (${botName}) في كل الرومات بنجاح!* 🕌🎉` }, { quoted: mek });
+                return true;
+            }
+
+            // =========================================================================
             // 🛡️ 5️⃣ [أوامر إشراف الجروب - للمشرفين والحجاج]
             // =========================================================================
             if (isGroup) {
@@ -2376,6 +2591,13 @@ const datelsHandler = {
                     if (Array.isArray(localDB.disabledWelcomes)) {
                         localDB.disabledWelcomes = localDB.disabledWelcomes.filter(g => g !== from);
                     }
+                    if (Array.isArray(localDB.disabledWelcomeAllRoomsBots) && localDB.disabledWelcomeAllRoomsBots.includes(myBotKey)) {
+                        localDB.enabledWelcomeOverrideBots = localDB.enabledWelcomeOverrideBots || {};
+                        localDB.enabledWelcomeOverrideBots[myBotKey] = localDB.enabledWelcomeOverrideBots[myBotKey] || [];
+                        if (!localDB.enabledWelcomeOverrideBots[myBotKey].includes(from)) {
+                            localDB.enabledWelcomeOverrideBots[myBotKey].push(from);
+                        }
+                    }
                     saveLocalDB(localDB);
                     await handleCommandTiming('👋');
                     await currentConn.sendMessage(from, { text: `✅ *تم تفعيل رسائل الترحيب التلقائية لبوت (${botName}) بالأعضاء الجدد بنجاح!* 🎉` }, { quoted: mek });
@@ -2399,6 +2621,9 @@ const datelsHandler = {
                     if (!localDB.disabledWelcomesBots[from]) localDB.disabledWelcomesBots[from] = [];
                     if (!localDB.disabledWelcomesBots[from].includes(myBotKey)) {
                         localDB.disabledWelcomesBots[from].push(myBotKey);
+                    }
+                    if (localDB.enabledWelcomeOverrideBots && Array.isArray(localDB.enabledWelcomeOverrideBots[myBotKey])) {
+                        localDB.enabledWelcomeOverrideBots[myBotKey] = localDB.enabledWelcomeOverrideBots[myBotKey].filter(g => g !== from);
                     }
                     saveLocalDB(localDB);
                     await handleCommandTiming('❌');
@@ -2426,6 +2651,13 @@ const datelsHandler = {
                     if (Array.isArray(localDB.disabledMuslim)) {
                         localDB.disabledMuslim = localDB.disabledMuslim.filter(g => g !== from);
                     }
+                    if (Array.isArray(localDB.disabledMuslimAllRoomsBots) && localDB.disabledMuslimAllRoomsBots.includes(myBotKey)) {
+                        localDB.enabledMuslimOverrideBots = localDB.enabledMuslimOverrideBots || {};
+                        localDB.enabledMuslimOverrideBots[myBotKey] = localDB.enabledMuslimOverrideBots[myBotKey] || [];
+                        if (!localDB.enabledMuslimOverrideBots[myBotKey].includes(from)) {
+                            localDB.enabledMuslimOverrideBots[myBotKey].push(from);
+                        }
+                    }
                     saveLocalDB(localDB);
                     await handleCommandTiming('🕌');
                     await currentConn.sendMessage(from, { text: `✅ *تم تشغيل وتفعيل مواقيت الصلاة والأذكار التلقائية لبوت (${botName}) في هذا الجروب بنجاح!* 🕌🎉` }, { quoted: mek });
@@ -2449,6 +2681,9 @@ const datelsHandler = {
                     if (!localDB.disabledMuslimBots[from]) localDB.disabledMuslimBots[from] = [];
                     if (!localDB.disabledMuslimBots[from].includes(myBotKey)) {
                         localDB.disabledMuslimBots[from].push(myBotKey);
+                    }
+                    if (localDB.enabledMuslimOverrideBots && Array.isArray(localDB.enabledMuslimOverrideBots[myBotKey])) {
+                        localDB.enabledMuslimOverrideBots[myBotKey] = localDB.enabledMuslimOverrideBots[myBotKey].filter(g => g !== from);
                     }
                     saveLocalDB(localDB);
                     await handleCommandTiming('🛑');
@@ -3419,6 +3654,51 @@ const datelsHandler = {
                     stopRequestsControl[from] = true;
                     await handleCommandTiming('🛑');
                     await currentConn.sendMessage(from, { text: '🛑 تم إيقاف عملية قبول الطلبات الجارية بنجاح!' }, { quoted: mek });
+                    return true;
+                }
+
+                // 🕵️‍♂️ معرفة آخر مسؤول قبل طلبات انضمام (لاست ركوست) - للحج والأدمن فقط
+                const isLastRequestCmd = /^(?:\.|\/|!)?(?:لاست\s*ركوست|لاست\s*ريكوست|اخر\s*ركوست|آخر\s*ركوست|اخر\s*ريكوست|آخر\s*ريكوست|last\s*request)$/i.test(normalizedBody);
+                if (isLastRequestCmd) {
+                    if (!isActualRoomAdminOrOwner) {
+                        await handleCommandTiming('❌');
+                        await currentConn.sendMessage(from, { text: '❌ هذا الأمر مخصص لمشرفين الجروب وللحج فقط! 🛡️' }, { quoted: mek });
+                        return true;
+                    }
+                    await handleCommandTiming('🕵️‍♂️');
+                    const lastReq = localDB.lastAcceptedRequest?.[from];
+                    if (!lastReq || (!lastReq.authorDisplayNum && !lastReq.authorJid && !lastReq.authorLid)) {
+                        await currentConn.sendMessage(from, { text: '📋 لم يتم تسجيل أي قبول لطلب انضمام في هذا الجروب منذ تشغيل البوت حتى الآن.' }, { quoted: mek });
+                        return true;
+                    }
+                    const mentions = [];
+                    if (lastReq.authorJid) mentions.push(lastReq.authorJid);
+                    if (lastReq.authorLid && lastReq.authorLid !== lastReq.authorJid) mentions.push(lastReq.authorLid);
+
+                    const membersLines = [];
+                    const membersList = Array.isArray(lastReq.acceptedMembers) ? lastReq.acceptedMembers.slice(0, 10) : [];
+                    for (const m of membersList) {
+                        const mNum = m?.num || '';
+                        if (mNum) membersLines.push(`@${mNum}`);
+                        if (m?.jid) mentions.push(m.jid);
+                        if (m?.lid && m.lid !== m.jid) mentions.push(m.lid);
+                    }
+                    const extraCount = (Array.isArray(lastReq.acceptedMembers) && lastReq.acceptedMembers.length > 10)
+                        ? ` (+${lastReq.acceptedMembers.length - 10} آخرين)`
+                        : '';
+
+                    const replyText =
+                        `╭━━━〔 🕵️‍♂️ *آخر قبول طلب انضمام* 〕━━━╮\n\n` +
+                        `🛡️ *المسؤول اللي قبل الركوست:* @${lastReq.authorDisplayNum || getCleanNumber(lastReq.authorJid || lastReq.authorLid)}\n` +
+                        (lastReq.authorName ? `🏷️ *الاسم:* ${lastReq.authorName}\n` : '') +
+                        (membersLines.length > 0 ? `👤 *العضو المقبول:* ${membersLines.join('، ')}${extraCount}\n` : '') +
+                        `⏰ *التوقيت:* ${lastReq.acceptedAtFormatted || 'غير مسجل'}\n\n` +
+                        `╰━━━━━━━━━━━━━━━━━━━━━━╯`;
+
+                    await currentConn.sendMessage(from, {
+                        text: replyText,
+                        mentions: [...new Set(mentions.filter(Boolean))]
+                    }, { quoted: mek });
                     return true;
                 }
 

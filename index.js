@@ -977,6 +977,17 @@ export async function startShadowBot() {
             console.error('❌ خطأ في تشغيل الترحيب التلقائي للجروب:', err);
         }
     });
+
+    // 📩 متابعة طلبات الانضمام للجروبات لتسجيل آخر مسؤول قبل الركوستات
+    conn.ev.on('group.join-request', async (update) => {
+        try {
+            const datelsModule = await import('./plugins/datels.js');
+            const handler = datelsModule.default || datelsModule;
+            if (handler && typeof handler.joinRequestUpdate === 'function') {
+                await handler.joinRequestUpdate(update, conn);
+            }
+        } catch (_) {}
+    });
 }
 
 // تشغيل البوت الأساسي لشادو (على السيرفر الرئيسي فقط لمنع تعارض اتصال الواتساب)
