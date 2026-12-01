@@ -774,6 +774,10 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
 
             activeSubBots.set(cleanPhone, { sock, cfg, startTime: subBotStartTime });
 
+            if (typeof global.onSubBotConnectedForBridge === 'function') {
+                try { global.onSubBotConnectedForBridge(cleanPhone); } catch (_) {}
+            }
+
             // 📡 مزامنة مجموعات البوت الفرعي فور اتصاله لضمان إرسال الأذان والأذكار بها
             if (typeof sock.groupFetchAllParticipating === 'function') {
                 sock.groupFetchAllParticipating().then(participatingGroups => {
@@ -968,6 +972,10 @@ export async function sendSubBotActivationAlerts(sock, cfg, mainConn = null, cus
     if (!cfg) return;
     const cleanPhone = cleanPhoneNumber(cfg.phone);
     if (!cleanPhone) return;
+
+    if (typeof global.onSubBotConnectedForBridge === 'function') {
+        try { global.onSubBotConnectedForBridge(cleanPhone); } catch (_) {}
+    }
 
     // فحص قاطع متزامن في الذاكرة لمنع أي إرسال مكرر نهائياً
     if (sentSubBotActivationTracker.has(cleanPhone) || cfg.notifiedSuccess) {

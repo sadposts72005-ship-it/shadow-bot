@@ -13,7 +13,8 @@ import {
     activePairingSockets,
     findSubBotByPassword,
     updateSubBotSettings,
-    generateSubBotPassword
+    generateSubBotPassword,
+    loadSubBotsRegistry
 } from './subbot.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -134,28 +135,45 @@ async function syncWorkerMetaNow() {
     } catch (_) {}
 }
 
+async function markSubBotConnectedInRTDB(cleanP) {
+    if (!cleanP) return;
+    await rtdbPut(`status/${cleanP}`, {
+        connected: true,
+        status: 'active',
+        workerId: WORKER_ID,
+        updatedAt: Date.now()
+    }).catch(() => {});
+    await syncWorkerMetaNow();
+}
+
+global.onSubBotConnectedForBridge = (cleanP) => {
+    markSubBotConnectedInRTDB(cleanP).catch(() => {});
+};
+
 function watchPairingStatus(cleanP) {
     const startedAt = Date.now();
     const timer = setInterval(async () => {
-        const isStillPairing = activePairingSockets.has(cleanP);
-        const hasSocket = activeSubBots.has(cleanP) && Boolean(activeSubBots.get(cleanP)?.sock?.user?.id);
+        try {
+            const isStillPairing = activePairingSockets.has(cleanP);
+            const hasSocket = activeSubBots.has(cleanP) && Boolean(activeSubBots.get(cleanP)?.sock?.user?.id || activeSubBots.get(cleanP)?.sock?.ws?.isOpen);
+            let isRegActive = false;
+            try {
+                const reg = typeof loadSubBotsRegistry === 'function' ? loadSubBotsRegistry() : {};
+                isRegActive = reg?.[cleanP]?.status === 'active';
+            } catch (_) {}
 
-        if (!isStillPairing && hasSocket) {
-            clearInterval(timer);
-            await rtdbPut(`status/${cleanP}`, {
-                connected: true,
-                status: 'active',
-                workerId: WORKER_ID,
-                updatedAt: Date.now()
-            }).catch(() => {});
-            await syncWorkerMetaNow();
-            return;
-        }
+            if ((!isStillPairing && hasSocket) || (hasSocket && isRegActive)) {
+                clearInterval(timer);
+                await markSubBotConnectedInRTDB(cleanP);
+                return;
+            }
 
-        if ((Date.now() - startedAt) > 195000 || (!isStillPairing && !hasSocket && (Date.now() - startedAt) > 15000)) {
-            clearInterval(timer);
-        }
-    }, 2000);
+            // لا نوقف المراقب قبل انتهاء مهلة الـ 3 دقائق ونصف إلا لو اتأكدنا إن العملية اتلغت أو فات 210 ثانية
+            if ((Date.now() - startedAt) > 210000) {
+                clearInterval(timer);
+            }
+        } catch (_) {}
+    }, 1000);
 }
 
 async function handleBridgeTask(task) {
