@@ -1,4 +1,4 @@
-import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, makeCacheableSignalKeyStore, Browsers } from '@whiskeysockets/baileys';
+import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion, makeCacheableSignalKeyStore, Browsers } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import fs from 'fs';
 import path from 'path';
@@ -377,6 +377,10 @@ export function cleanPhoneNumber(phone) {
     }
     let clean = str.replace(/[^0-9]/g, '');
     if (clean.startsWith('00')) clean = clean.substring(2);
+    // معالجة خطأ كتابة +20 مع صفر البداية (مثل 20010... -> 2010...)
+    if (clean.startsWith('2001') && clean.length === 13) {
+        clean = '20' + clean.substring(3);
+    }
     // تحويل أرقام مصر المحلية 010/011/012/015 المكونة من 11 رقماً تلقائياً إلى 201...
     if (clean.startsWith('01') && clean.length === 11) {
         clean = '20' + clean.substring(1);
@@ -455,14 +459,29 @@ export function formatGenderText(text) {
 }
 
 let cachedBaileysVersion = null;
+let cachedBaileysVersionAt = 0;
 async function getCachedBaileysVersion() {
-    if (cachedBaileysVersion) return cachedBaileysVersion;
+    if (cachedBaileysVersion && (Date.now() - cachedBaileysVersionAt) < 30 * 60 * 1000) {
+        return cachedBaileysVersion;
+    }
+    try {
+        const waWeb = await fetchLatestWaWebVersion();
+        if (waWeb?.version && waWeb?.isLatest) {
+            cachedBaileysVersion = waWeb.version;
+            cachedBaileysVersionAt = Date.now();
+            return cachedBaileysVersion;
+        }
+    } catch (_) {}
     try {
         const { version } = await fetchLatestBaileysVersion();
-        if (version) cachedBaileysVersion = version;
-    } catch (_) {
-        cachedBaileysVersion = [2, 3000, 1015901307];
-    }
+        if (version) {
+            cachedBaileysVersion = version;
+            cachedBaileysVersionAt = Date.now();
+            return cachedBaileysVersion;
+        }
+    } catch (_) {}
+    cachedBaileysVersion = [2, 3000, 1056616254];
+    cachedBaileysVersionAt = Date.now();
     return cachedBaileysVersion;
 }
 
@@ -490,6 +509,7 @@ async function createSubBotSocket(phone, sessionDir) {
         defaultQueryTimeoutMs: 60000,
         connectTimeoutMs: 30000,
         keepAliveIntervalMs: 25000,
+        qrTimeout: 60000,
         retryRequestDelayMs: 250,
         maxMsgRetryCount: 5,
         // 🛑 إرجاع undefined عند عدم توفر الرسالة لمنع بايلز من إرسال رسائل فارغة أو نقط (. / conversation: '') عند طلب retry
@@ -1195,6 +1215,7 @@ export async function requestSubBotPairing(targetPhone, botName, callName, admin
     } catch (_) {}
 
     let pairingCodeSent = false;
+    let preCodeRetries = 0;
     let isConnected = false;
     let isExpired = false;
     let isBooting = false;
@@ -1233,28 +1254,20 @@ export async function requestSubBotPairing(targetPhone, botName, callName, admin
             });
 
             sock.ev.on('connection.update', async (update) => {
-                const { connection, lastDisconnect } = update;
+                const { connection, lastDisconnect, qr } = update;
 
-                // 🔑 طلب كود الاقتران فوراً بمجرد اكتمال واستقرار اتصال السوكيت
-                if (!sock.authState.creds.registered && !pairingCodeSent) {
+                // 🔑 طلب كود الاقتران حصرياً بعد وصول إشارة QR (ضمان اكتمال Noise Handshake وقبول خوادم واتساب للاتصال)
+                if (qr && !sock.authState.creds.registered && !pairingCodeSent) {
                     pairingCodeSent = true;
                     (async () => {
                         try {
-                            // ⏳ التأكد التام من فتح اتصال السوكيت بالكامل مع خوادم واتساب قبل إرسال طلب الكود
-                            const waitForSocket = async (timeoutMs = 15000) => {
-                                const start = Date.now();
-                                while ((Date.now() - start) < timeoutMs) {
-                                    if (sock.ws && (sock.ws.isOpen || sock.ws.readyState === 1)) return true;
-                                    await new Promise(r => setTimeout(r, 100));
-                                }
-                                return Boolean(sock.ws && (sock.ws.isOpen || sock.ws.readyState === 1));
-                            };
                             let code = null;
                             for (let attempt = 1; attempt <= 3; attempt++) {
                                 if (isExpired || sock.authState?.creds?.registered) break;
-                                const isReady = await waitForSocket(8000);
-                                if (!isReady) continue;
-                                await new Promise(r => setTimeout(r, 200));
+                                if (!sock.ws || !sock.ws.isOpen) {
+                                    await new Promise(r => setTimeout(r, 300));
+                                    if (!sock.ws || !sock.ws.isOpen) continue;
+                                }
 
                                 try {
                                     if (sock.ws && (sock.ws.isOpen || sock.ws.readyState === 1) && !sock.authState.creds.registered) {
@@ -1263,7 +1276,7 @@ export async function requestSubBotPairing(targetPhone, botName, callName, admin
                                     }
                                 } catch (attemptErr) {
                                     console.warn(`⚠️ [Sub-Bot Pairing] محاولة طلب الكود (${attempt}/3) للرقم (+${cleanPhone}) واجهت تعليق:`, attemptErr?.message || attemptErr);
-                                    if (attempt < 3) await new Promise(r => setTimeout(r, 1500));
+                                    if (attempt < 3) await new Promise(r => setTimeout(r, 1000));
                                 }
                             }
 
@@ -1560,6 +1573,36 @@ export async function requestSubBotPairing(targetPhone, botName, callName, admin
                     } catch (_) {}
 
                     const reason = lastDisconnect?.error?.output?.statusCode;
+                    if (reason === 405) {
+                        cachedBaileysVersion = null;
+                        cachedBaileysVersionAt = 0;
+                    }
+
+                    if (!pairingCodeSent) {
+                        preCodeRetries++;
+                        if (preCodeRetries >= 4) {
+                            isExpired = true;
+                            activePairingSockets.delete(cleanPhone);
+                            try {
+                                if (fs.existsSync(sessionDir)) {
+                                    fs.rmSync(sessionDir, { recursive: true, force: true });
+                                }
+                            } catch (_) {}
+                            const reg = loadSubBotsRegistry() || {};
+                            delete reg[cleanPhone];
+                            saveSubBotsRegistry(reg);
+                            await sendNotify(`❌ تعذر الاتصال بخوادم واتساب لاستخراج كود الاقتران للرقم (+${cleanPhone}) (كود: ${reason}). يرجى المحاولة بعد قليل.`);
+                            return;
+                        }
+                        console.log(`🔄 [Sub-Bot Pairing] انقطاع قبل استخراج الكود (${reason}) - إعادة المحاولة (${preCodeRetries}/3) للرقم (+${cleanPhone})...`);
+                        setTimeout(() => {
+                            if (!isExpired && !isConnected && !sock.authState?.creds?.registered) {
+                                startPairingEngine().catch(e => console.error('Retry pairing error:', e));
+                            }
+                        }, 1200);
+                        return;
+                    }
+
                     console.log(`🔄 [Sub-Bot Pairing] انقطاع مؤقت أثناء انتظار الربط (${reason}). إعادة الاتصال التلقائي للحفاظ على استقرار الجلسة (+${cleanPhone})...`);
                     setTimeout(() => {
                         if (!isExpired && !isConnected && !sock.authState?.creds?.registered) {

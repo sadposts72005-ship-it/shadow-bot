@@ -1,4 +1,4 @@
-import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, makeCacheableSignalKeyStore, Browsers } from '@whiskeysockets/baileys';
+import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion, makeCacheableSignalKeyStore, Browsers } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import fs from 'fs';
 import path from 'path';
@@ -574,8 +574,17 @@ export async function startShadowBot() {
         return;
     }
     
-    // 🔄 جلب أحدث إصدار توافقي تلقائياً لتفادي خطأ 405
-    const { version } = await fetchLatestBaileysVersion();
+    // 🔄 جلب أحدث إصدار واتساب ويب فعلي تلقائياً لتفادي خطأ 405
+    let version = [2, 3000, 1056616254];
+    try {
+        const waWeb = await fetchLatestWaWebVersion();
+        if (waWeb?.version && waWeb?.isLatest) {
+            version = waWeb.version;
+        } else {
+            const bVer = await fetchLatestBaileysVersion();
+            if (bVer?.version) version = bVer.version;
+        }
+    } catch (_) {}
 
     const conn = makeWASocket({
         version,
@@ -594,6 +603,7 @@ export async function startShadowBot() {
         defaultQueryTimeoutMs: 60000,
         connectTimeoutMs: 30000,
         keepAliveIntervalMs: 25000,
+        qrTimeout: 60000,
         retryRequestDelayMs: 250,
         maxMsgRetryCount: 5,
         shouldIgnoreJid: () => false,
@@ -675,6 +685,7 @@ export async function startShadowBot() {
     if (!global.bakasa) global.bakasa = {};
 
     let isPairingRequested = false;
+    let isMainNoiseReady = false;
 
     // حفظ بيانات الجلسة عند التحديث تلقائياً (تجنباً لخروج البوت)
     conn.ev.on('creds.update', async () => {
@@ -683,10 +694,11 @@ export async function startShadowBot() {
 
     // مراقبة حالة الاتصال وإعادة الربط التلقائي عند الفصل
     conn.ev.on('connection.update', async (update) => {
-        const { connection, lastDisconnect } = update;
+        const { connection, lastDisconnect, qr } = update;
+        if (qr) isMainNoiseReady = true;
 
-        // 🔑 طلب كود الربط عند طلب الاقتران اليدوي فقط وبشكل غير متكرر
-        if (!conn.authState.creds.registered && global.manualPairingRequested && !isPairingRequested) {
+        // 🔑 طلب كود الربط عند طلب الاقتران اليدوي فقط وبعد اكتمال Noise Handshake (QR)
+        if (!conn.authState.creds.registered && global.manualPairingRequested && !isPairingRequested && (qr || isMainNoiseReady)) {
             isPairingRequested = true;
             setTimeout(async () => {
                 try {
@@ -746,7 +758,7 @@ export async function startShadowBot() {
                         } catch (_) {}
                     }
                 }
-            }, 3000);
+            }, 300);
         }
 
         if (connection === 'open') {
