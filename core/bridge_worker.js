@@ -13,21 +13,37 @@ import {
     activePairingSockets,
     findSubBotByPassword,
     updateSubBotSettings,
-    generateSubBotPassword,
-    loadSubBotsRegistry
+    generateSubBotPassword
 } from './subbot.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const BOT_ROOT = path.resolve(__dirname, '..');
 const SUB_BOTS_REGISTRY = path.join(BOT_ROOT, 'sessions', 'sub_bots_registry.json');
+const ISSUES_DB_FILE = path.join(BOT_ROOT, 'sessions', 'issues_db.json');
 
-const REMOTE_HUB_URL = process.env.REMOTE_HUB_URL || 'https://shadow-bot-server-two.vercel.app';
-const HUB_TOKEN = 'SHADOW_HAJJ_SECURE_TOKEN_2026_9999';
+const RTDB_URL = (process.env.FIREBASE_RTDB_URL || 'https://shadow-bott-default-rtdb.firebaseio.com').replace(/\/+$/, '');
 export const WORKER_ID = process.env.WORKER_ID || (process.env.NODE_ROLE === 'worker' ? ('worker_' + Math.random().toString(36).substring(2, 7)) : 'worker_main');
 
 let isBridgeStarted = false;
-let isPolling = false;
+const processedTaskIds = new Set();
+
+function loadIssuesDB() {
+    try {
+        if (fs.existsSync(ISSUES_DB_FILE)) {
+            return JSON.parse(fs.readFileSync(ISSUES_DB_FILE, 'utf8') || '[]');
+        }
+    } catch (_) {}
+    return [];
+}
+
+function saveIssuesDB(issues) {
+    try {
+        const dir = path.dirname(ISSUES_DB_FILE);
+        if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(ISSUES_DB_FILE, JSON.stringify(issues, null, 2), 'utf8');
+    } catch (_) {}
+}
 
 function getSubBotsDataForBridge() {
     try {
@@ -38,6 +54,7 @@ function getSubBotsDataForBridge() {
                 const isConn = activeSubBots.has(cleanP);
                 return {
                     ...b,
+                    workerId: WORKER_ID,
                     status: isConn ? 'active' : (b.status || 'stopped')
                 };
             });
@@ -55,6 +72,7 @@ function getSubBotsDataForBridge() {
                     const platform = data.installPlatform || (data.notifyJid?.startsWith('web:') ? 'web' : (data.notifyJid?.startsWith('tg:') ? 'telegram' : 'whatsapp'));
                     return {
                         phone: cleanP,
+                        workerId: WORKER_ID,
                         botName: data.botName || 'بوت فرعي',
                         callName: data.callName || 'فرعي',
                         gender: data.gender === 'female' ? 'أنثى' : 'ذكر',
@@ -74,29 +92,87 @@ function getSubBotsDataForBridge() {
     return [];
 }
 
-async function resolveBridgeTask(taskId, success, data = null, error = null) {
+async function rtdbPut(relPath, body) {
+    const res = await fetch(`${RTDB_URL}/${relPath}.json`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+    });
+    return res.ok;
+}
+
+async function rtdbDelete(relPath) {
     try {
-        await fetch(`${REMOTE_HUB_URL}/api/bridge/resolve`, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${HUB_TOKEN}`
-            },
-            body: JSON.stringify({ taskId, success, data, error })
+        await fetch(`${RTDB_URL}/${relPath}.json`, { method: 'DELETE' });
+    } catch (_) {}
+}
+
+async function resolveBridgeTask(task, success, data = null, error = null) {
+    const targetPath = task?.resultPath || `results/${task?.id}`;
+    try {
+        await rtdbPut(targetPath, {
+            success,
+            data,
+            error,
+            workerId: WORKER_ID,
+            resolvedAt: Date.now()
         });
     } catch (e) {
-        console.error(`❌ [Bridge Worker] فشل إرسال حل المهمة ${taskId}:`, e.message);
+        console.error(`❌ [Bridge Worker] فشل إرسال حل المهمة ${task?.id}:`, e.message);
     }
 }
 
+async function syncWorkerMetaNow() {
+    try {
+        const list = getSubBotsDataForBridge();
+        const activeCount = list.filter(b => b.status === 'active' || b.status === 'stopped' || activePairingSockets.has(b.phone)).length;
+        await rtdbPut(`workers/${encodeURIComponent(WORKER_ID)}/meta`, {
+            workerId: WORKER_ID,
+            lastHeartbeat: Date.now(),
+            botsCount: activeCount
+        });
+    } catch (_) {}
+}
+
+function watchPairingStatus(cleanP) {
+    const startedAt = Date.now();
+    const timer = setInterval(async () => {
+        const isStillPairing = activePairingSockets.has(cleanP);
+        const hasSocket = activeSubBots.has(cleanP) && Boolean(activeSubBots.get(cleanP)?.sock?.user?.id);
+
+        if (!isStillPairing && hasSocket) {
+            clearInterval(timer);
+            await rtdbPut(`status/${cleanP}`, {
+                connected: true,
+                status: 'active',
+                workerId: WORKER_ID,
+                updatedAt: Date.now()
+            }).catch(() => {});
+            await syncWorkerMetaNow();
+            return;
+        }
+
+        if ((Date.now() - startedAt) > 195000 || (!isStillPairing && !hasSocket && (Date.now() - startedAt) > 15000)) {
+            clearInterval(timer);
+        }
+    }, 2000);
+}
+
 async function handleBridgeTask(task) {
-    const { id, type, payload } = task;
-    console.log(`📥 [Bridge Worker] مهمة واردة من موقع الويب: [${type}] (ID: ${id})`);
+    const { id, type, payload = {} } = task;
+    console.log(`📥 [Bridge Worker: ${WORKER_ID}] مهمة واردة من الموقع: [${type}] (ID: ${id})`);
 
     try {
         if (type === 'install-subbot') {
             const { phone, botName, callName, adminPhone, gender, personality } = payload;
             const cleanP = cleanPhoneNumber ? cleanPhoneNumber(phone) : phone;
+
+            await rtdbPut(`status/${cleanP}`, {
+                connected: false,
+                status: 'waiting',
+                workerId: WORKER_ID,
+                updatedAt: Date.now()
+            }).catch(() => {});
 
             let pairResultSent = false;
             const codePromise = new Promise((resolve, reject) => {
@@ -150,20 +226,26 @@ async function handleBridgeTask(task) {
                 botPassword = typeof generateSubBotPassword === 'function' ? generateSubBotPassword() : ('SB-' + Math.random().toString(36).substring(2, 8).toUpperCase());
             }
 
-            await resolveBridgeTask(id, true, {
+            watchPairingStatus(cleanP);
+
+            await resolveBridgeTask(task, true, {
                 pairingCode: pairData.cleanCode,
                 formattedCode: pairData.formattedCode,
-                botPassword
+                botPassword,
+                workerId: WORKER_ID
             });
-            console.log(`✅ [Bridge Worker] تم تسليم كود الاقتران بنجاح: ${pairData.formattedCode}`);
+            console.log(`✅ [Bridge Worker: ${WORKER_ID}] تم تسليم كود الاقتران بنجاح: ${pairData.formattedCode}`);
 
         } else if (type === 'cancel-pairing') {
             const phone = payload.phone;
+            const cleanP = cleanPhoneNumber(phone) || phone;
             let cancelRes = { success: true, message: 'تم إلغاء التنصيب بنجاح ❌' };
             if (typeof cancelSubBotPairing === 'function') {
-                cancelRes = await cancelSubBotPairing(phone);
+                cancelRes = await cancelSubBotPairing(cleanP);
             }
-            await resolveBridgeTask(id, true, cancelRes);
+            await rtdbDelete(`status/${cleanP}`);
+            await syncWorkerMetaNow();
+            await resolveBridgeTask(task, true, cancelRes);
 
         } else if (type === 'find-subbot') {
             const pwd = (payload.password || '').trim().toUpperCase();
@@ -174,20 +256,21 @@ async function handleBridgeTask(task) {
             if (!found) {
                 found = getSubBotsDataForBridge().find(b => b.botPassword && b.botPassword.trim().toUpperCase() === pwd);
             }
-            await resolveBridgeTask(id, true, found);
+            if (found) found.workerId = WORKER_ID;
+            await resolveBridgeTask(task, true, found || null);
 
         } else if (type === 'user-update') {
             const { password, botName, callName, gender, personality } = payload;
             const pwd = password.trim().toUpperCase();
             const matched = getSubBotsDataForBridge().find(b => b.botPassword && b.botPassword.trim().toUpperCase() === pwd);
             if (!matched) {
-                return await resolveBridgeTask(id, false, null, 'الباسورد السري غير صحيح!');
+                return await resolveBridgeTask(task, false, null, 'NOT_ON_THIS_WORKER');
             }
             if (typeof updateSubBotSettings === 'function') {
                 const res = await updateSubBotSettings(matched.phone, { botName, callName, gender, personality });
-                await resolveBridgeTask(id, res.success, res, res.message);
+                await resolveBridgeTask(task, res.success, res, res.message);
             } else {
-                await resolveBridgeTask(id, false, null, 'محرك التعديل غير متوفر');
+                await resolveBridgeTask(task, false, null, 'محرك التعديل غير متوفر');
             }
 
         } else if (type === 'user-action') {
@@ -195,20 +278,23 @@ async function handleBridgeTask(task) {
             const pwd = password.trim().toUpperCase();
             const matched = getSubBotsDataForBridge().find(b => b.botPassword && b.botPassword.trim().toUpperCase() === pwd);
             if (!matched) {
-                return await resolveBridgeTask(id, false, null, 'الباسورد السري غير صحيح!');
+                return await resolveBridgeTask(task, false, null, 'NOT_ON_THIS_WORKER');
             }
             const phone = matched.phone;
             if (action === 'stop' && typeof stopSubBot === 'function') {
                 await stopSubBot(phone);
-                await resolveBridgeTask(id, true, { success: true, message: 'تم إيقاف البوت بنجاح ⏸️' });
+                await syncWorkerMetaNow();
+                await resolveBridgeTask(task, true, { success: true, message: 'تم إيقاف البوت بنجاح ⏸️' });
             } else if (action === 'start' && typeof startSubBotRemote === 'function') {
                 await startSubBotRemote(phone, global.conn || null);
-                await resolveBridgeTask(id, true, { success: true, message: 'تم تشغيل البوت بنجاح ▶️' });
+                await syncWorkerMetaNow();
+                await resolveBridgeTask(task, true, { success: true, message: 'تم تشغيل البوت بنجاح ▶️' });
             } else if (action === 'delete') {
                 if (typeof deleteSubBotRemote === 'function') await deleteSubBotRemote(phone, global.conn || null);
-                await resolveBridgeTask(id, true, { success: true, message: 'تم حذف البوت نهائياً 🗑️' });
+                await syncWorkerMetaNow();
+                await resolveBridgeTask(task, true, { success: true, message: 'تم حذف البوت نهائياً 🗑️' });
             } else {
-                await resolveBridgeTask(id, false, null, 'إجراء غير مدعوم');
+                await resolveBridgeTask(task, false, null, 'إجراء غير مدعوم');
             }
 
         } else if (type === 'admin-action') {
@@ -216,27 +302,70 @@ async function handleBridgeTask(task) {
             const cleanP = cleanPhoneNumber(phone) || phone;
             if (action === 'stop' && typeof stopSubBot === 'function') {
                 await stopSubBot(cleanP);
-                await resolveBridgeTask(id, true, { success: true, message: `تم إيقاف البوت (+${cleanP}) بنجاح.` });
+                await syncWorkerMetaNow();
+                await resolveBridgeTask(task, true, { success: true, message: `تم إيقاف البوت (+${cleanP}) بنجاح.` });
             } else if (action === 'start' && typeof startSubBotRemote === 'function') {
                 await startSubBotRemote(cleanP, global.conn || null);
-                await resolveBridgeTask(id, true, { success: true, message: `تم تشغيل البوت (+${cleanP}) بنجاح.` });
+                await syncWorkerMetaNow();
+                await resolveBridgeTask(task, true, { success: true, message: `تم تشغيل البوت (+${cleanP}) بنجاح.` });
             } else if (action === 'delete') {
                 if (typeof deleteSubBotRemote === 'function') await deleteSubBotRemote(cleanP, global.conn || null);
-                await resolveBridgeTask(id, true, { success: true, message: `تم حذف البوت (+${cleanP}) نهائياً بنجاح.` });
+                await syncWorkerMetaNow();
+                await resolveBridgeTask(task, true, { success: true, message: `تم حذف البوت (+${cleanP}) نهائياً بنجاح.` });
             } else {
-                await resolveBridgeTask(id, false, null, 'إجراء غير مدعوم');
+                await resolveBridgeTask(task, false, null, 'إجراء غير مدعوم');
             }
+
+        } else if (type === 'get-subbots') {
+            const list = getSubBotsDataForBridge();
+            await resolveBridgeTask(task, true, list);
+
+        } else if (type === 'report-issue') {
+            const { name, contact, issueText } = payload;
+            const issues = loadIssuesDB();
+            const newIssue = {
+                id: 'ISS_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6),
+                name: (name || 'مستخدم').trim(),
+                contact: (contact || 'غير مسجل').trim(),
+                text: String(issueText || '').trim(),
+                status: 'pending',
+                createdAt: new Date().toLocaleString('ar-EG', { timeZone: 'Africa/Cairo' })
+            };
+            issues.unshift(newIssue);
+            saveIssuesDB(issues);
+            await resolveBridgeTask(task, true, { success: true, message: 'تم استلام رسالتك وبلاغك بنجاح! سيقوم الحج شادو بمراجعته فوراً. 📩' });
+
+        } else if (type === 'get-issues') {
+            const issues = loadIssuesDB();
+            await resolveBridgeTask(task, true, issues);
+
+        } else if (type === 'update-issue') {
+            const { issueId, status, deleteIssue } = payload;
+            let issues = loadIssuesDB();
+            if (deleteIssue) {
+                issues = issues.filter(i => i.id !== issueId);
+                saveIssuesDB(issues);
+                return await resolveBridgeTask(task, true, { success: true, message: 'تم حذف البلاغ بنجاح.' });
+            }
+            const issue = issues.find(i => i.id === issueId);
+            if (issue) {
+                issue.status = status || 'resolved';
+                saveIssuesDB(issues);
+                return await resolveBridgeTask(task, true, { success: true, message: 'تم تحديث حالة البلاغ بنجاح.' });
+            }
+            await resolveBridgeTask(task, false, null, 'البلاغ غير موجود.');
 
         } else if (type === 'system-action' || type === 'update' || type === 'clear-all-subbots') {
             const { action } = payload || {};
             if (action === 'clear-all' || action === 'clear-all-subbots' || type === 'clear-all-subbots') {
                 const { clearAllSubBots } = await import('./subbot.js');
                 const clearRes = await clearAllSubBots();
-                await resolveBridgeTask(id, true, clearRes);
+                await syncWorkerMetaNow();
+                await resolveBridgeTask(task, true, clearRes);
                 return;
             }
             if (action === 'update' || action === 'git-pull' || type === 'update') {
-                await resolveBridgeTask(id, true, { success: true, message: `🚀 جاري تحديث الخادم (+${WORKER_ID}) وسحب أحدث كود...` });
+                await resolveBridgeTask(task, true, { success: true, message: `🚀 جاري تحديث الخادم (+${WORKER_ID}) وسحب أحدث كود...` });
                 try {
                     const { exec } = await import('child_process');
                     exec('git pull origin main', (err, stdout) => {
@@ -247,94 +376,127 @@ async function handleBridgeTask(task) {
                     setTimeout(() => { process.exit(0); }, 1500);
                 }
             } else {
-                await resolveBridgeTask(id, false, null, 'إجراء نظام غير مدعوم');
+                await resolveBridgeTask(task, false, null, 'إجراء نظام غير مدعوم');
             }
 
         } else if (type === 'subbot-status') {
             const phone = payload.phone;
             const cleanP = cleanPhoneNumber(phone) || phone;
-            
-            // إذا كان الرقم حالياً في مرحلة انتظار إدخال الكود، فليس متصلاً بعد
             const isStillPairing = activePairingSockets.has(cleanP);
-            
-            // يكون متصلاً فقط إذا اكتمل الاقتران وانتهى الربط وأصبح السوكيت متصلاً
             const hasSocket = activeSubBots.has(cleanP) && Boolean(activeSubBots.get(cleanP)?.sock?.user?.id);
-            
             const isConn = !isStillPairing && hasSocket;
-            await resolveBridgeTask(id, true, { connected: isConn });
+            await resolveBridgeTask(task, true, { connected: isConn });
         }
     } catch (err) {
-        console.error(`❌ [Bridge Worker] خطأ أثناء تنفيذ المهمة ${id}:`, err?.message || err);
-        await resolveBridgeTask(id, false, null, err?.message || 'خطأ غير معروف في تنفيذ المهمة');
+        console.error(`❌ [Bridge Worker: ${WORKER_ID}] خطأ أثناء تنفيذ المهمة ${id}:`, err?.message || err);
+        await resolveBridgeTask(task, false, null, err?.message || 'خطأ غير معروف في تنفيذ المهمة');
     }
+}
+
+function enqueueTask(taskId, taskObj) {
+    if (!taskObj || typeof taskObj !== 'object' || !taskObj.type) return;
+    const id = taskObj.id || taskId;
+    if (processedTaskIds.has(id)) return;
+    processedTaskIds.add(id);
+    if (processedTaskIds.size > 500) {
+        const first = processedTaskIds.values().next().value;
+        processedTaskIds.delete(first);
+    }
+
+    // حذف المهمة فوراً من الطابور لضمان عدم تكرار تنفيذها
+    rtdbDelete(`tasks/${encodeURIComponent(WORKER_ID)}/${encodeURIComponent(taskId)}`);
+    handleBridgeTask({ ...taskObj, id }).catch(e => {
+        console.error(`❌ [Bridge Worker: ${WORKER_ID}] خطأ في المهمة (${id}):`, e?.message || e);
+    });
 }
 
 export function startBridgeWorker() {
     if (isBridgeStarted) return;
     isBridgeStarted = true;
 
-    console.log(`\n🌉 [Bridge Worker] تم تشغيل جسر شادو بوت السحابي للربط مع Vercel (${REMOTE_HUB_URL})...`);
+    console.log(`\n🔥 [Bridge Worker: ${WORKER_ID}] تم تفعيل الجسر السحابي المباشر عبر Firebase Realtime (SSE Stream) بدون أي حدود طلبات!`);
 
-    // 1. نبضات القلب لمزامنة قائمة البوتات والإحصائيات كل 3 ثوانٍ
-    async function sendHeartbeat() {
-        try {
-            const list = getSubBotsDataForBridge();
-            let activeCount = 0;
-            let stoppedCount = 0;
-            let webCount = 0;
-            let telegramCount = 0;
-            let whatsappCount = 0;
-            list.forEach(bot => {
-                if (bot.status === 'active') activeCount++;
-                else stoppedCount++;
-                const p = (bot.platform || '').toLowerCase();
-                if (p === 'web') webCount++;
-                else if (p === 'telegram') telegramCount++;
-                else whatsappCount++;
-            });
-            const stats = {
-                total: list.length,
-                activeCount,
-                stoppedCount,
-                webCount,
-                telegramCount,
-                whatsappCount
-            };
-            await fetch(`${REMOTE_HUB_URL}/api/bridge/heartbeat`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${HUB_TOKEN}`
-                },
-                body: JSON.stringify({ workerId: WORKER_ID, subbots: list, stats })
-            });
-        } catch (_) {}
-    }
+    // 1. نبضة خفيفة كل 25 ثانية لتحديث حالة السيرفر وعدد البوتات فقط (استهلاك شبه صفري)
+    setTimeout(syncWorkerMetaNow, 800);
+    setInterval(syncWorkerMetaNow, 25000);
 
-    setTimeout(sendHeartbeat, 1000);
-    setInterval(sendHeartbeat, 3000);
-
-    // 2. سحب المهام المعلقة فوراً وبسرعة فائقة (كل 400ms) ومعالجتها بالتوازي لتحمل الضغط
-    async function pollTasks() {
-        if (isPolling) return;
-        isPolling = true;
-        try {
-            const res = await fetch(`${REMOTE_HUB_URL}/api/bridge/tasks?workerId=${encodeURIComponent(WORKER_ID)}`, {
-                headers: { 'Authorization': `Bearer ${HUB_TOKEN}` }
-            });
-            if (res.ok) {
-                const data = await res.json();
-                const tasks = data.tasks || [];
-                // 🚀 تنفيذ المهام بالتوازي الفوري لضمان سرعة الاستجابة وتحمل ضغط عدة مستخدمين في نفس اللحظة
-                for (const task of tasks) {
-                    handleBridgeTask(task).catch(e => console.error(`❌ [Bridge Worker] خطأ في المهمة (${task?.id}):`, e?.message || e));
+    // 2. اتصال بث مباشر (Server-Sent Events) لاستقبال المهام في جزء من الثانية بدون Polling
+    async function startSSEListener() {
+        while (true) {
+            const controller = new AbortController();
+            let lastEventAt = Date.now();
+            const watchdog = setInterval(() => {
+                if ((Date.now() - lastEventAt) > 75000) {
+                    controller.abort();
                 }
+            }, 15000);
+
+            try {
+                const res = await fetch(`${RTDB_URL}/tasks/${encodeURIComponent(WORKER_ID)}.json`, {
+                    headers: { 'Accept': 'text/event-stream' },
+                    signal: controller.signal
+                });
+
+                if (!res.ok || !res.body) {
+                    throw new Error(`SSE HTTP ${res.status}`);
+                }
+
+                const reader = res.body.getReader();
+                const decoder = new TextDecoder('utf-8');
+                let buffer = '';
+
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    lastEventAt = Date.now();
+                    buffer += decoder.decode(value, { stream: true });
+
+                    const blocks = buffer.split(/\r?\n\r?\n/);
+                    buffer = blocks.pop() || '';
+
+                    for (const block of blocks) {
+                        const lines = block.split(/\r?\n/);
+                        let eventName = '';
+                        const dataLines = [];
+                        for (const line of lines) {
+                            if (line.startsWith('event:')) eventName = line.slice(6).trim();
+                            else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+                        }
+                        if (!eventName || eventName === 'keep-alive') continue;
+                        if (eventName === 'cancel' || eventName === 'auth_revoked') {
+                            controller.abort();
+                            break;
+                        }
+                        if (eventName === 'put' || eventName === 'patch') {
+                            const rawData = dataLines.join('\n');
+                            if (!rawData || rawData === 'null') continue;
+                            try {
+                                const parsed = JSON.parse(rawData);
+                                const pPath = parsed?.path || '/';
+                                const pData = parsed?.data;
+                                if (!pData) continue;
+
+                                if (pPath === '/' && typeof pData === 'object') {
+                                    for (const [k, v] of Object.entries(pData)) {
+                                        enqueueTask(k, v);
+                                    }
+                                } else if (pPath.startsWith('/')) {
+                                    const taskId = pPath.slice(1).split('/')[0];
+                                    enqueueTask(taskId, pData);
+                                }
+                            } catch (_) {}
+                        }
+                    }
+                }
+            } catch (err) {
+                // إعادة الاتصال التلقائي بهدوء عند انقطاع الشبكة أو إعادة ضبط الـ Keep-Alive
+            } finally {
+                clearInterval(watchdog);
             }
-        } catch (_) {
-        } finally {
-            isPolling = false;
+
+            await new Promise(r => setTimeout(r, 1500));
         }
     }
 
-    setInterval(pollTasks, 400);
+    startSSEListener();
 }
