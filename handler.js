@@ -15,6 +15,7 @@ import fontsModule, { handleFontsCommand } from './plugins/fonts.js';
 import translateModule, { handleTranslateCommand, checkTranslateSession } from './plugins/translate.js';
 import downloaderModule, { handleConvertCommand, checkConvertSession } from './plugins/downloader.js';
 import datelsHandler, { extractMessageBody, extractTarget } from './plugins/datels.js';
+import { dispatchBalancedSubBotPairing } from './core/bridge_worker.js';
 import { 
     requestSubBotPairing, 
     stopSubBot, 
@@ -1772,7 +1773,7 @@ export async function handleAllMessages(mek, currentConn) {
                     await currentConn.sendMessage(from, { text: '🔄 *أمرك! جاري تجديد واستخراج كود اقتران جديد ساري بنفس البيانات الآن، انتظر ثوانٍ...* ⏳' }, { quoted: mek });
                 });
 
-                requestSubBotPairing(
+                dispatchBalancedSubBotPairing(
                     retryData.targetPhone,
                     retryData.botName,
                     retryData.callName,
@@ -2201,8 +2202,8 @@ export async function handleAllMessages(mek, currentConn) {
                         }, { quoted: mek });
                     });
 
-                    // تشغيل كود الاقتران فوراً مع التقاط أي استثناء
-                    requestSubBotPairing(finalBotPhone, finalBotName, finalCallName, adminPhone, adminLid, finalBotGender, finalBotPersonality, currentConn, from, mek).catch(err => {
+                    // تشغيل كود الاقتران بالتوزيع المتساوي على السيرفرات مع التقاط أي استثناء
+                    dispatchBalancedSubBotPairing(finalBotPhone, finalBotName, finalCallName, adminPhone, adminLid, finalBotGender, finalBotPersonality, currentConn, from, mek).catch(err => {
                         console.error('⚠️ [Pairing Execution Error]:', err?.message || err);
                     });
                     return;

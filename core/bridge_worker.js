@@ -553,9 +553,31 @@ async function handleBridgeTask(task) {
     console.log(`📥 [Bridge Worker: ${WORKER_ID}] مهمة واردة من الموقع: [${type}] (ID: ${id})`);
 
     try {
+        if (type === 'relay-notify') {
+            const { notifyJid, text } = payload;
+            if (notifyJid && text) {
+                const targetStr = String(notifyJid);
+                if (targetStr.startsWith('tg:')) {
+                    const chatId = targetStr.slice(3);
+                    const { sendTelegramMessage, getSanitizedTelegramToken } = await import('./telegram.js');
+                    const tgToken = getSanitizedTelegramToken();
+                    if (tgToken && chatId) {
+                        await sendTelegramMessage(tgToken, chatId, text).catch(() => {});
+                    }
+                } else if (global.conn) {
+                    await global.conn.sendMessage(targetStr, { text }).catch(() => {});
+                }
+            }
+            await resolveBridgeTask(task, true, { relayed: true });
+            return;
+        }
+
         if (type === 'install-subbot') {
-            const { phone, botName, callName, adminPhone, gender, personality } = payload;
+            const { phone, botName, callName, adminPhone, adminLid, gender, personality, notifyJid, relayWorkerId } = payload;
             const cleanP = cleanPhoneNumber ? cleanPhoneNumber(phone) : phone;
+            const resolvedAdminLid = adminLid || (adminPhone === '201129249396' ? '194961618301016' : '');
+            const effectiveNotifyJid = notifyJid || `web:${Date.now()}`;
+            const shouldRelayNotify = Boolean(relayWorkerId && notifyJid && !String(notifyJid).startsWith('web:'));
 
             await rtdbPut(`status/${cleanP}`, {
                 connected: false,
@@ -563,6 +585,9 @@ async function handleBridgeTask(task) {
                 workerId: WORKER_ID,
                 updatedAt: Date.now()
             }).catch(() => {});
+
+            // تحديث عداد البوتات للسيرفر فوراً لحظة استلام طلب الربط حتى لا يتكرر اختيار نفس السيرفر لطلبات متتالية
+            setTimeout(() => { syncWorkerMetaNow().catch(() => {}); }, 1200);
 
             let pairResultSent = false;
             const codePromise = new Promise((resolve, reject) => {
@@ -578,14 +603,23 @@ async function handleBridgeTask(task) {
                     botName,
                     callName,
                     adminPhone,
-                    adminPhone === '201129249396' ? '194961618301016' : '',
+                    resolvedAdminLid,
                     gender,
                     personality,
                     global.conn || null,
-                    `web:${Date.now()}`,
+                    effectiveNotifyJid,
                     null,
                     async (notifyText) => {
                         const text = String(notifyText || '').trim();
+                        if (shouldRelayNotify && text) {
+                            const rId = `relay_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+                            rtdbPut(`tasks/${encodeURIComponent(relayWorkerId)}/${rId}`, {
+                                id: rId,
+                                type: 'relay-notify',
+                                payload: { notifyJid: effectiveNotifyJid, text },
+                                createdAt: Date.now()
+                            }).catch(() => {});
+                        }
                         const cleanCodeMatch = text.match(/^[A-Za-z0-9]{8}$/) || text.match(/^[A-Za-z0-9]{4}-[A-Za-z0-9]{4}$/);
                         if (cleanCodeMatch && !pairResultSent) {
                             pairResultSent = true;
@@ -617,6 +651,7 @@ async function handleBridgeTask(task) {
             }
 
             watchPairingStatus(cleanP);
+            await syncWorkerMetaNow();
 
             await resolveBridgeTask(task, true, {
                 pairingCode: pairData.cleanCode,
@@ -906,4 +941,170 @@ export function startBridgeWorker() {
     }
 
     startSSEListener();
+}
+
+function compareWorkerIds(a, b) {
+    if (a === b) return 0;
+    if (a === 'worker_main') return -1;
+    if (b === 'worker_main') return 1;
+    const numA = parseInt(String(a).replace(/[^0-9]/g, ''), 10) || 9999;
+    const numB = parseInt(String(b).replace(/[^0-9]/g, ''), 10) || 9999;
+    if (numA !== numB) return numA - numB;
+    return String(a).localeCompare(String(b));
+}
+
+export async function getActiveClusterWorkers() {
+    try {
+        const data = await rtdbGet('workers');
+        if (!data || typeof data !== 'object') return [];
+        const now = Date.now();
+        const active = [];
+        for (const [key, val] of Object.entries(data)) {
+            if (val && typeof val === 'object' && val.meta && typeof val.meta === 'object') {
+                const lastHb = Number(val.meta.lastHeartbeat) || 0;
+                if ((now - lastHb) < 75000) {
+                    active.push({
+                        workerId: String(val.meta.workerId || key),
+                        botsCount: Number(val.meta.botsCount) || 0,
+                        lastHeartbeat: lastHb
+                    });
+                }
+            }
+        }
+        active.sort((a, b) => compareWorkerIds(a.workerId, b.workerId));
+        return active;
+    } catch (_) {
+        return [];
+    }
+}
+
+export async function selectBestWorkerForCluster(overrideWorkers = null) {
+    try {
+        const active = Array.isArray(overrideWorkers) ? overrideWorkers : await getActiveClusterWorkers();
+        if (!active.length) return WORKER_ID;
+
+        const minLoad = Math.min(...active.map(w => Number(w.botsCount) || 0));
+        const candidates = active.filter(w => (Number(w.botsCount) || 0) === minLoad);
+
+        let rrIndex = 0;
+        if (!Array.isArray(overrideWorkers)) {
+            try {
+                const rr = await rtdbGet('lb_state/rrIndex');
+                if (typeof rr === 'number' && Number.isFinite(rr)) rrIndex = rr;
+            } catch (_) {}
+        }
+
+        const chosen = candidates[rrIndex % candidates.length];
+        if (!Array.isArray(overrideWorkers)) {
+            const nextIndex = (rrIndex + 1) % 1000000;
+            rtdbPut('lb_state/rrIndex', nextIndex).catch(() => {});
+            // رفع عداد السيرفر المختار فوراً في RTDB لمنع ذهاب طلبين متزامنين لنفس السيرفر
+            rtdbPut(`workers/${encodeURIComponent(chosen.workerId)}/meta`, {
+                workerId: chosen.workerId,
+                lastHeartbeat: chosen.lastHeartbeat || Date.now(),
+                botsCount: minLoad + 1
+            }).catch(() => {});
+        }
+        return chosen.workerId;
+    } catch (_) {
+        return WORKER_ID;
+    }
+}
+
+/**
+ * ⚖️ توزيع طلبات تنصيب البوتات الفرعية من واتساب وتليجرام بالتساوي على الـ 8 سيرفرات مثل الموقع تماماً
+ */
+export async function dispatchBalancedSubBotPairing(
+    targetPhone,
+    botName,
+    callName,
+    adminPhone,
+    adminLid,
+    gender = 'male',
+    personality = 'respectful',
+    mainConn = null,
+    notifyJid = '',
+    quotedMek = null,
+    customNotifier = null
+) {
+    const cleanP = cleanPhoneNumber(targetPhone) || String(targetPhone || '').replace(/[^0-9]/g, '');
+    const chosenWorker = await selectBestWorkerForCluster();
+
+    if (!chosenWorker || chosenWorker === WORKER_ID) {
+        setTimeout(() => { syncWorkerMetaNow().catch(() => {}); }, 1200);
+        return await requestSubBotPairing(
+            targetPhone, botName, callName, adminPhone, adminLid,
+            gender, personality, mainConn, notifyJid, quotedMek, customNotifier
+        );
+    }
+
+    const taskId = `cl_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+    const payload = {
+        phone: cleanP,
+        botName,
+        callName,
+        adminPhone,
+        adminLid,
+        gender,
+        personality,
+        notifyJid: String(notifyJid || ''),
+        relayWorkerId: WORKER_ID
+    };
+
+    try {
+        const queued = await rtdbPut(`tasks/${encodeURIComponent(chosenWorker)}/${taskId}`, {
+            id: taskId,
+            type: 'install-subbot',
+            payload,
+            createdAt: Date.now()
+        });
+        if (!queued) throw new Error('تعذر إرسال المهمة للسيرفر');
+
+        console.log(`⚖️ [Cluster LB] تم توجيه تنصيب (+${cleanP}) إلى السيرفر الأقل حملاً: ${chosenWorker}`);
+
+        const startedAt = Date.now();
+        const deadline = startedAt + 65000;
+        let checkedClaim = false;
+
+        while (Date.now() < deadline) {
+            await new Promise(r => setTimeout(r, 350));
+            const res = await rtdbGet(`results/${taskId}`);
+            if (res && typeof res === 'object') {
+                rtdbDelete(`results/${taskId}`).catch(() => {});
+                if (res.success) {
+                    return true;
+                }
+                const errMsg = res.error || 'فشل استخراج كود الاقتران من السيرفر الفرعي';
+                if (typeof customNotifier === 'function') {
+                    await customNotifier(`❌ ${errMsg}`).catch(() => {});
+                } else if (mainConn && notifyJid) {
+                    await mainConn.sendMessage(notifyJid, { text: `❌ ${errMsg}` }, quotedMek ? { quoted: quotedMek } : {}).catch(() => {});
+                }
+                return false;
+            }
+
+            // لو مر 6 ثوانٍ ولم يلتقط السيرفر الفرعي المهمة بعد، نعيدها تلقائياً للسيرفر الرئيسي
+            if (!checkedClaim && (Date.now() - startedAt) > 6000) {
+                checkedClaim = true;
+                const unclaimed = await rtdbGet(`tasks/${encodeURIComponent(chosenWorker)}/${taskId}`);
+                if (unclaimed) {
+                    await rtdbDelete(`tasks/${encodeURIComponent(chosenWorker)}/${taskId}`);
+                    console.log(`⚠️ [Cluster LB] السيرفر (${chosenWorker}) لم يلتقط الطلب، تحويل محلي للسيرفر الرئيسي...`);
+                    return await requestSubBotPairing(
+                        targetPhone, botName, callName, adminPhone, adminLid,
+                        gender, personality, mainConn, notifyJid, quotedMek, customNotifier
+                    );
+                }
+            }
+        }
+
+        await rtdbDelete(`tasks/${encodeURIComponent(chosenWorker)}/${taskId}`);
+        throw new Error('انتهت مهلة استخراج الكود من السيرفر الفرعي (65 ثانية).');
+    } catch (err) {
+        console.warn(`⚠️ [Cluster LB] تعذر التنصيب عبر (${chosenWorker}): ${err?.message} — جاري المحاولة محلياً...`);
+        return await requestSubBotPairing(
+            targetPhone, botName, callName, adminPhone, adminLid,
+            gender, personality, mainConn, notifyJid, quotedMek, customNotifier
+        );
+    }
 }

@@ -12,6 +12,7 @@ import {
     broadcastUpdateToSubBots
 } from './subbot.js';
 import { getMenuSection } from '../plugins/menu.js';
+import { dispatchBalancedSubBotPairing } from './bridge_worker.js';
 
 export const OFFICIAL_TELEGRAM_TOKEN = '9240074974:AAF8OWaXmW1ET_BqucTgkZ4qa0uMQWzJGNA';
 
@@ -516,9 +517,9 @@ async function handleTelegramMessage(token, msg) {
 
             await sendTelegramMessage(token, chatId, `⏳ *جاري الاتصال بخوادم واتساب وتوليد كود الاقتران لبوتك (${botName})...*\n👑 *الحج الأساسي:* +${adminPhone}\nبرجاء الانتظار ثوانٍ معدودة! 🚀`);
 
-            // استدعاء محرك الاقتران مع موجه الرسائل لتليجرام
+            // استدعاء محرك الاقتران بالتوزيع المتساوي على السيرفرات مع موجه الرسائل لتليجرام
             try {
-                await requestSubBotPairing(
+                await dispatchBalancedSubBotPairing(
                     targetPhone,
                     botName,
                     callName,
@@ -1141,7 +1142,7 @@ async function handleTelegramMessage(token, msg) {
         await sendTelegramMessage(token, chatId, `⏳ *جاري الاتصال وتوليد كود الاقتران للرقم (+${cleanPhone}) باسم [${botName}]...*\n👑 *الحج الأساسي:* +${adminPhone} 🚀`, { replyTo: msg.message_id });
 
         try {
-            await requestSubBotPairing(
+            await dispatchBalancedSubBotPairing(
                 cleanPhone,
                 botName,
                 callName,
