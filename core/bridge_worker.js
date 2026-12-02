@@ -55,7 +55,7 @@ export const WORKER_ID = resolveStableWorkerId();
 const WORKER_STARTED_AT = Date.now();
 const CLUSTER_BACKUP_KEY = crypto.createHash('sha256').update('ShadowBot_Cluster_Session_Vault_2026_v1').digest();
 const lastCloudBackupAt = new Map();
-const BACKUP_DEBOUNCE_MS = 4 * 60 * 1000;
+const BACKUP_DEBOUNCE_MS = 2 * 60 * 60 * 1000; // كل ساعتين للنسخ الاحتياطي التلقائي لتوفير الباندويث مع حفظ فوري عند أي ربط أو تعديل
 
 let isBridgeStarted = false;
 const processedTaskIds = new Set();
@@ -164,7 +164,7 @@ async function rtdbGet(relPath) {
 }
 
 async function rtdbPut(relPath, body) {
-    const res = await fetch(`${RTDB_URL}/${relPath}.json`, {
+    const res = await fetch(`${RTDB_URL}/${relPath}.json?print=silent`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body)
@@ -846,11 +846,11 @@ export function startBridgeWorker() {
 
     console.log(`\n🔥 [Bridge Worker: ${WORKER_ID}] تم تفعيل الجسر السحابي المباشر عبر Firebase Realtime (SSE Stream) بدون أي حدود طلبات!`);
 
-    // 1. نبضة خفيفة كل 25 ثانية لتحديث حالة السيرفر وعدد البوتات فقط (استهلاك شبه صفري)
+    // 1. نبضة خفيفة كل 50 ثانية لتحديث حالة السيرفر وعدد البوتات فقط (توفير نصف استهلاك النبضات)
     setTimeout(syncWorkerMetaNow, 800);
-    setInterval(syncWorkerMetaNow, 25000);
+    setInterval(syncWorkerMetaNow, 50000);
 
-    // 1b. مزامنة البوتات الشغالة وتنظيف البوتات الميتة تلقائياً من السحابة ولوحة الأدمن
+    // 1b. مزامنة البوتات الشغالة وتنظيف البوتات الميتة تلقائياً كل 15 دقيقة
     setTimeout(() => {
         if (typeof global.reconcileSubBotsWithCloud === 'function') {
             global.reconcileSubBotsWithCloud().catch(() => {});
@@ -860,7 +860,7 @@ export function startBridgeWorker() {
         if (typeof global.reconcileSubBotsWithCloud === 'function') {
             global.reconcileSubBotsWithCloud().catch(() => {});
         }
-    }, 3 * 60 * 1000);
+    }, 15 * 60 * 1000);
 
     // 2. اتصال بث مباشر (Server-Sent Events) لاستقبال المهام في جزء من الثانية بدون Polling
     async function startSSEListener() {
@@ -962,7 +962,7 @@ export async function getActiveClusterWorkers() {
         for (const [key, val] of Object.entries(data)) {
             if (val && typeof val === 'object' && val.meta && typeof val.meta === 'object') {
                 const lastHb = Number(val.meta.lastHeartbeat) || 0;
-                if ((now - lastHb) < 75000) {
+                if ((now - lastHb) < 130000) {
                     active.push({
                         workerId: String(val.meta.workerId || key),
                         botsCount: Number(val.meta.botsCount) || 0,
