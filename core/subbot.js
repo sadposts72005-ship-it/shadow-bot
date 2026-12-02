@@ -1,6 +1,7 @@
 import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion, makeCacheableSignalKeyStore, Browsers } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import fs from 'fs';
+import dns from 'dns';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { handleAllMessages } from '../handler.js';
@@ -66,53 +67,39 @@ const subBot401Attempts = new Map();
 const subBotFailures = new Map();
 
 /**
- * 🧹 مسح وتصفير كافة التنصيبات والجلسات القديمة بطلب الحج شادو لضمان بيئة بيور 100%
+ * 🧹 (معطّل تلقائياً) كانت تُستخدم لمرة واحدة فقط في ديسمبر 2026؛ الآن محمية حتى لا تمسح البوتات الشغالة بعد أي تحديث
  */
 export function applyGlobalCleanSlate() {
+    return;
+}
+
+/**
+ * 🗑️ حذف بوت ميت أو مسجل خروج نهائياً من السيرفر والسحابة ولوحة الأدمن
+ */
+export function purgeDeadSubBot(cleanPhone, sessionDirOverride = null) {
+    const clean = cleanPhoneNumber(cleanPhone) || cleanPhone;
+    if (!clean) return;
+    bootingPhones.delete(clean);
+    activeSubBots.delete(clean);
+    subBotFailures.delete(clean);
+    subBot401Attempts.delete(clean);
     try {
-        const token = 'RESET_ALL_SUBBOTS_2026_12_01_CLEAN_SLATE_V1';
-        const doneFile = path.join(BOT_ROOT, 'sessions', 'last_subbots_clean_token.txt');
-        let doneToken = '';
-        if (fs.existsSync(doneFile)) {
-            try { doneToken = fs.readFileSync(doneFile, 'utf8').trim(); } catch (_) {}
+        const reg = loadSubBotsRegistry() || {};
+        if (reg[clean]) {
+            delete reg[clean];
+            saveSubBotsRegistry(reg);
         }
-        if (doneToken !== token) {
-            console.log('🧹 [Global Clean Slate] جاري مسح كافة التنصيبات والجلسات القديمة لتنظيف السيرفر بالكامل...');
-            for (const [phone, item] of activeSubBots.entries()) {
-                if (item?.sock) {
-                    try { item.sock.end(new Error('Resetting clean slate')); } catch (_) {}
-                }
-            }
-            activeSubBots.clear();
-            activePairingSockets.clear();
-            bootingPhones.clear();
-            subBotFailures.clear();
-
-            if (fs.existsSync(SUB_BOTS_DIR)) {
-                try { fs.rmSync(SUB_BOTS_DIR, { recursive: true, force: true }); } catch (_) {}
-                try { fs.mkdirSync(SUB_BOTS_DIR, { recursive: true }); } catch (_) {}
-            }
-
-            const regFile = path.join(BOT_ROOT, 'sessions', 'sub_bots_registry.json');
-            const regBackup = path.join(BOT_ROOT, 'sessions', 'sub_bots_registry_backup.json');
-            const deletedFile = path.join(BOT_ROOT, 'sessions', 'deleted_sub_bots.json');
-            const rootSubBotsJson = path.join(BOT_ROOT, 'sub_bots.json');
-            const rootSubBotsSavedJson = path.join(BOT_ROOT, 'sub_bots_saved.json');
-
-            try { fs.writeFileSync(regFile, '{}', 'utf8'); } catch (_) {}
-            try { fs.writeFileSync(regBackup, '{}', 'utf8'); } catch (_) {}
-            try { fs.writeFileSync(deletedFile, '[]', 'utf8'); } catch (_) {}
-            try { fs.writeFileSync(rootSubBotsJson, '{}', 'utf8'); } catch (_) {}
-            try { fs.writeFileSync(rootSubBotsSavedJson, '{}', 'utf8'); } catch (_) {}
-
-            try { fs.writeFileSync(doneFile, token, 'utf8'); } catch (_) {}
-            console.log('✅ [Global Clean Slate] تم تنظيف السيرفر بنجاح! جميع البوتات القديمة حُذفت والسيرفر بيور 100%.');
+    } catch (_) {}
+    try {
+        const sDir = sessionDirOverride || path.join(SUB_BOTS_DIR, clean);
+        if (fs.existsSync(sDir)) {
+            fs.rmSync(sDir, { recursive: true, force: true });
         }
-    } catch (e) {
-        console.error('❌ خطأ في مسح التنصيبات القديمة:', e);
+    } catch (_) {}
+    if (typeof global.onSubBotRemovedForBridge === 'function') {
+        try { global.onSubBotRemovedForBridge(clean); } catch (_) {}
     }
 }
-applyGlobalCleanSlate();
 
 /**
  * تحميل قائمة أرقام البوتات المحذوفة نهائياً لمنع استرجاعها بعد التحديثات
@@ -774,8 +761,21 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
 
             activeSubBots.set(cleanPhone, { sock, cfg, startTime: subBotStartTime });
 
+            if (cfg && cfg.status !== 'active') {
+                cfg.status = 'active';
+                try {
+                    const reg = loadSubBotsRegistry() || {};
+                    if (reg[cleanPhone]) {
+                        reg[cleanPhone].status = 'active';
+                        saveSubBotsRegistry(reg);
+                    }
+                    const cfgFile = path.join(sessionDir, 'config.json');
+                    if (fs.existsSync(cfgFile)) fs.writeFileSync(cfgFile, JSON.stringify(cfg, null, 2), 'utf8');
+                } catch (_) {}
+            }
+
             if (typeof global.onSubBotConnectedForBridge === 'function') {
-                try { global.onSubBotConnectedForBridge(cleanPhone); } catch (_) {}
+                try { global.onSubBotConnectedForBridge(cleanPhone, cfg, sessionDir); } catch (_) {}
             }
 
             // 📡 مزامنة مجموعات البوت الفرعي فور اتصاله لضمان إرسال الأذان والأذكار بها
@@ -836,15 +836,8 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
             } catch (_) {}
 
             if (!sock.authState?.creds?.registered && !isRegisteredOnDisk) {
-                console.log(`🗑️ [Sub-Bot Cleanup] تم اكتشاف تنصيب فاشل أو غير مسجل (+${cleanPhone}). جاري حذفه فوراً من السيرفر.`);
-                try {
-                    const reg = loadSubBotsRegistry() || {};
-                    delete reg[cleanPhone];
-                    saveSubBotsRegistry(reg);
-                    const sDir = path.join(SUB_BOTS_DIR, cleanPhone);
-                    if (fs.existsSync(sDir)) fs.rmSync(sDir, { recursive: true, force: true });
-                } catch (_) {}
-                subBotFailures.delete(cleanPhone);
+                console.log(`🗑️ [Sub-Bot Cleanup] تم اكتشاف تنصيب فاشل أو غير مسجل (+${cleanPhone}). جاري حذفه فوراً من السيرفر والسحابة.`);
+                purgeDeadSubBot(cleanPhone, path.join(SUB_BOTS_DIR, cleanPhone));
                 return;
             }
 
@@ -852,45 +845,49 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
             const isTerminal = statusCode === 403 || statusCode === 401 || statusCode === DisconnectReason.loggedOut;
             if (isTerminal) {
                 console.log(`🗑️ [Sub-Bot Cleanup] تم تسجيل خروج أو حظر رقم البوت الفرعي (+${cleanPhone}) بكود: ${statusCode}. جاري مسحه وحذفه نهائياً...`);
-                try {
-                    const registry = loadSubBotsRegistry() || {};
-                    delete registry[cleanPhone];
-                    saveSubBotsRegistry(registry);
-
-                    const sDir = path.join(SUB_BOTS_DIR, cleanPhone);
-                    if (fs.existsSync(sDir)) {
-                        fs.rmSync(sDir, { recursive: true, force: true });
-                    }
-                } catch (_) {}
-                subBotFailures.delete(cleanPhone);
+                purgeDeadSubBot(cleanPhone, path.join(SUB_BOTS_DIR, cleanPhone));
                 return;
             }
 
-            // 3. مراقبة محاولات الفشل المتتالية لمنع تكرار الخطأ (الرمز: undefined) في حلقة مفرغة
-            const currentFailures = (subBotFailures.get(cleanPhone) || 0) + 1;
-            subBotFailures.set(cleanPhone, currentFailures);
-            if (currentFailures >= 3) {
-                console.log(`🗑️ [Sub-Bot Cleanup] فشل اتصال البوت الفرعي (+${cleanPhone}) 3 مرات متتالية (الرمز: ${statusCode}). تم حذفه وتنظيف السيرفر نهائياً.`);
-                try {
-                    const registry = loadSubBotsRegistry() || {};
-                    delete registry[cleanPhone];
-                    saveSubBotsRegistry(registry);
-                    const sDir = path.join(SUB_BOTS_DIR, cleanPhone);
-                    if (fs.existsSync(sDir)) fs.rmSync(sDir, { recursive: true, force: true });
-                } catch (_) {}
-                subBotFailures.delete(cleanPhone);
-                return;
+            // 3. تحديث النسخة عند 405 وعدم حذف أي جلسة شغالة بسبب انقطاعات مؤقتة أثناء التحديثات أو إعادة التشغيل
+            if (statusCode === 405) {
+                cachedBaileysVersion = null;
+                cachedBaileysVersionAt = 0;
             }
 
-            // 4. إعادة تشغيل البوت فقط للجلسات السليمة المسجلة فعلياً
+            const prevFail = subBotFailures.get(cleanPhone);
+            const failInfo = (prevFail && typeof prevFail === 'object')
+                ? { count: prevFail.count + 1, firstFailAt: prevFail.firstFailAt }
+                : { count: 1, firstFailAt: Date.now() };
+            subBotFailures.set(cleanPhone, failInfo);
+
+            // الحذف التلقائي للجلسة الميتة تماماً فقط لو فشلت بشكل متواصل لأكثر من ساعتين (40 محاولة فاشلة) مع تأكيد أن الإنترنت شغال
+            if (failInfo.count >= 40 && (Date.now() - failInfo.firstFailAt) >= 2 * 60 * 60 * 1000) {
+                let netOk = false;
+                try {
+                    await dns.promises.lookup('web.whatsapp.com');
+                    netOk = true;
+                } catch (_) {}
+                if (netOk) {
+                    console.log(`🗑️ [Sub-Bot Cleanup] البوت الفرعي (+${cleanPhone}) غير متاح تماماً منذ أكثر من ساعتين (${failInfo.count} محاولة). جاري حذفه تلقائياً.`);
+                    purgeDeadSubBot(cleanPhone, path.join(SUB_BOTS_DIR, cleanPhone));
+                    return;
+                }
+            }
+
+            // 4. إعادة تشغيل البوت للجلسات السليمة المسجلة بتأخير متدرج آمن
             const isManuallyStopped = cfg.status === 'stopped' || cfg.status === 'banned';
             if (!isManuallyStopped) {
-                const delayMs = statusCode === 515 ? 300 : 3000;
-                console.log(`🔄 [Sub-Bot] إعادة تشغيل البوت الفرعي تلقائياً (+${cleanPhone}) (محاولة ${currentFailures}/3) بعد ${delayMs / 1000} ثوانٍ...`);
+                const delayMs = statusCode === 515
+                    ? 500
+                    : (statusCode === 440
+                        ? 12000
+                        : Math.min(60000, Math.round(3000 * Math.pow(1.5, Math.min(failInfo.count - 1, 6)))));
+                console.log(`🔄 [Sub-Bot] إعادة تشغيل البوت الفرعي تلقائياً (+${cleanPhone}) (محاولة ${failInfo.count}, كود: ${statusCode}) بعد ${delayMs / 1000} ثوانٍ...`);
                 setTimeout(() => {
                     const reg = loadSubBotsRegistry() || {};
                     const latestCfg = reg[cleanPhone] || cfg;
-                    if (latestCfg.status !== 'stopped' && latestCfg.status !== 'banned') {
+                    if (latestCfg && latestCfg.status !== 'stopped' && latestCfg.status !== 'banned') {
                         bootSubBot(cleanPhone, latestCfg, mainConn || global.conn).catch(e => console.error(e));
                     }
                 }, delayMs);
@@ -904,7 +901,7 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
 /**
  * تشغيل البوت الفرعي المسجل عبر محرك Baileys
  */
-export async function bootSubBot(cleanPhone, cfg, mainConn = null) {
+export async function bootSubBot(cleanPhone, cfg, mainConn = null, fromPairing = false) {
     if (!cleanPhone) return false;
     const deletedList = loadDeletedSubBots();
     if (deletedList.has(cleanPhone)) {
@@ -922,37 +919,43 @@ export async function bootSubBot(cleanPhone, cfg, mainConn = null) {
 
     const sessionDir = path.join(SUB_BOTS_DIR, cleanPhone);
     const credsPath = path.join(sessionDir, 'creds.json');
-    if (!fs.existsSync(credsPath)) {
-        console.log(`⚠️ جلسة البوت الفرعي (+${cleanPhone}) غير مكتملة، جاري حذفها فوراً.`);
-        try { fs.rmSync(sessionDir, { recursive: true, force: true }); } catch (_) {}
-        const reg = loadSubBotsRegistry() || {};
-        delete reg[cleanPhone];
-        saveSubBotsRegistry(reg);
-        bootingPhones.delete(cleanPhone);
-        return false;
+
+    // عند الانتقال الفوري من 515 بعد الربط، ننتظر لحظات لاكتمال حفظ creds.json على القرص قبل الحكم على الجلسة
+    let isValidCreds = false;
+    const maxFlushChecks = fromPairing ? 8 : 1;
+    for (let check = 0; check < maxFlushChecks; check++) {
+        if (fs.existsSync(credsPath)) {
+            try {
+                const diskCreds = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+                if (diskCreds.registered && (diskCreds.me?.id || diskCreds.me?.jid)) {
+                    isValidCreds = true;
+                    break;
+                }
+            } catch (_) {}
+        }
+        if (fromPairing && check < maxFlushChecks - 1) {
+            await new Promise(r => setTimeout(r, 400));
+        }
     }
 
-    // 🔒 فحص التسجيل الفعلي: إذا لم تكن مسجلة بالكامل بالواتساب نقوم بحذفها فوراً لتجنب كراش السيرفر والرمز undefined
-    try {
-        const diskCreds = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
-        if (!diskCreds.registered || (!diskCreds.me?.id && !diskCreds.me?.jid)) {
-            console.log(`🗑️ [Sub-Bot Cleanup] جلسة البوت الفرعي (+${cleanPhone}) غير مسجلة (فشلت أو لم تكتمل). جاري مسحها فوراً لمنع تعليق السيرفر...`);
-            try { fs.rmSync(sessionDir, { recursive: true, force: true }); } catch (_) {}
-            const reg = loadSubBotsRegistry() || {};
-            delete reg[cleanPhone];
-            saveSubBotsRegistry(reg);
+    if (!isValidCreds) {
+        if (!fromPairing && !activePairingSockets.has(cleanPhone)) {
+            console.log(`🗑️ [Sub-Bot Cleanup] جلسة البوت الفرعي (+${cleanPhone}) غير مسجلة أو ناقصة. جاري مسحها فوراً لتنظيف السيرفر.`);
+            purgeDeadSubBot(cleanPhone, sessionDir);
+        } else {
             bootingPhones.delete(cleanPhone);
-            return false;
         }
-    } catch (_) {
-        try { fs.rmSync(sessionDir, { recursive: true, force: true }); } catch (_) {}
-        bootingPhones.delete(cleanPhone);
         return false;
     }
 
     try {
         const { sock, saveCreds } = await createSubBotSocket(cleanPhone, sessionDir);
-        sock.ev.on('creds.update', saveCreds);
+        sock.ev.on('creds.update', async () => {
+            try { await saveCreds(); } catch (_) {}
+            if (typeof global.onSubBotCredsUpdatedForBridge === 'function') {
+                try { global.onSubBotCredsUpdatedForBridge(cleanPhone, cfg, sessionDir); } catch (_) {}
+            }
+        });
         attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, mainConn);
         return true;
     } catch (err) {
@@ -1359,20 +1362,7 @@ export async function requestSubBotPairing(targetPhone, botName, callName, admin
                                         } catch (_) {}
 
                                         activePairingSockets.delete(cleanPhone);
-
-                                        try {
-                                            if (fs.existsSync(sessionDir)) {
-                                                fs.rmSync(sessionDir, { recursive: true, force: true });
-                                            }
-                                        } catch (_) {}
-
-                                        try {
-                                            const reg = loadSubBotsRegistry() || {};
-                                            if (reg[cleanPhone] && reg[cleanPhone].status !== 'active') {
-                                                delete reg[cleanPhone];
-                                                saveSubBotsRegistry(reg);
-                                            }
-                                        } catch (_) {}
+                                        purgeDeadSubBot(cleanPhone, sessionDir);
 
                                         await sendNotify(`⌛ *انتهت مهلة الـ 3 دقائق المخصصة للاقتران!* ❌\nتم إلغاء التنصيب ومسح الجلسة بالكامل لحماية الخصوصية وموارد السيرفر. يمكنك طلب كود جديد في أي وقت.`);
                                     }
@@ -1451,6 +1441,7 @@ export async function requestSubBotPairing(targetPhone, botName, callName, admin
                         const initialSubHajjs = [cleanAdmin, adminLocal, cleanLid].filter(Boolean);
 
                         const isTelegramInstallNow = String(notifyJid).startsWith('tg:') || Boolean(cfgData.telegramChatId);
+                        const isWebInstallNow = String(notifyJid).startsWith('web:') || cfgData.installPlatform === 'web';
                         const telegramChatIdNow = String(notifyJid).startsWith('tg:') ? String(notifyJid).replace('tg:', '') : (cfgData.telegramChatId || '');
 
                         cfgData = {
@@ -1467,20 +1458,26 @@ export async function requestSubBotPairing(targetPhone, botName, callName, admin
                             bannedUsers: [],
                             notifyJid: notifyJid || cfgData.notifyJid || '',
                             telegramChatId: telegramChatIdNow,
-                            installPlatform: isTelegramInstallNow ? 'telegram' : 'whatsapp',
-                            installedAt: new Date().toISOString(),
+                            installPlatform: isWebInstallNow ? 'web' : (isTelegramInstallNow ? 'telegram' : 'whatsapp'),
+                            installedAt: cfgData.installedAt || new Date().toISOString(),
                             status: 'active',
                             sleep: false,
-                            muted: false
+                            muted: false,
+                            botPassword: botPassword
                         };
 
                         sock.subBotConfig = cfgData;
 
+                        try { await saveCreds(); } catch (_) {}
                         fs.writeFileSync(path.join(sessionDir, 'config.json'), JSON.stringify(cfgData, null, 2), 'utf8');
 
                         const registry = loadSubBotsRegistry();
                         registry[cleanPhone] = cfgData;
                         saveSubBotsRegistry(registry);
+
+                        if (typeof global.onSubBotConnectedForBridge === 'function') {
+                            try { global.onSubBotConnectedForBridge(cleanPhone, cfgData, sessionDir); } catch (_) {}
+                        }
 
                         // توثيق الـ LID في scramble_db.json
                         if (cleanAdmin && cleanLid) {
@@ -1518,15 +1515,8 @@ export async function requestSubBotPairing(targetPhone, botName, callName, admin
                     const isTerminal = statusCode === DisconnectReason.loggedOut || statusCode === 403 || statusCode === 401;
                     if (isTerminal) {
                         console.log(`❌ [Sub-Bot Pairing] تم ${statusCode === 403 ? 'حظر الرقم من واتساب' : 'تسجيل الخروج'} (+${cleanPhone}) بكود ${statusCode}. جاري الحذف النهائي...`);
-                        const reg = loadSubBotsRegistry() || {};
-                        delete reg[cleanPhone];
-                        saveSubBotsRegistry(reg);
                         recordDeletedSubBot(cleanPhone);
-                        try {
-                            if (fs.existsSync(sessionDir)) {
-                                fs.rmSync(sessionDir, { recursive: true, force: true });
-                            }
-                        } catch (_) {}
+                        purgeDeadSubBot(cleanPhone, sessionDir);
                         await sendNotify(`❌ تعذر إكمال اقتران البوت الفرعي (+${cleanPhone}) لأن الرقم ${statusCode === 403 ? 'محظور من واتساب (403)' : 'تم تسجيل خروجه'}. تم مسح الجلسة نهائياً.`);
                         return;
                     }
@@ -1559,11 +1549,13 @@ export async function requestSubBotPairing(targetPhone, botName, callName, admin
                         if (warnTimer) clearTimeout(warnTimer);
                         if (expireTimer) clearTimeout(expireTimer);
                         console.log(`🎉 [Sub-Bot Pairing] تم تأكيد اقتران وتسجيل البوت الفرعي (+${cleanPhone})! جاري تشغيله بالنظام الكامل...`);
+                        try { await saveCreds(); } catch (_) {}
                         const reg = loadSubBotsRegistry() || {};
                         const existing = reg[cleanPhone] || {};
                         const currentCfg = {
                             ...existing,
                             ...cfgData,
+                            botPassword: existing.botPassword || cfgData.botPassword || botPassword,
                             notifiedSuccess: Boolean(cfgData.notifiedSuccess || existing.notifiedSuccess || sentSubBotActivationPhones.has(cleanPhone)),
                             botName: cfgData.botName || existing.botName || 'بوت فرعي',
                             callName: cfgData.callName || existing.callName || 'فرعي',
@@ -1575,10 +1567,14 @@ export async function requestSubBotPairing(targetPhone, botName, callName, admin
                             fs.writeFileSync(path.join(sessionDir, 'config.json'), JSON.stringify(currentCfg, null, 2), 'utf8');
                         } catch (_) {}
 
+                        if (typeof global.onSubBotConfigUpdatedForBridge === 'function') {
+                            try { global.onSubBotConfigUpdatedForBridge(cleanPhone, currentCfg, sessionDir); } catch (_) {}
+                        }
+
                         // 🚀 إرسال إشعار التفعيل والتهنئة للمنصّب وللحج شادو فوراً
                         sendSubBotActivationAlerts(sock, currentCfg, mainConn || global.conn, customNotifier).catch(() => {});
 
-                        bootSubBot(cleanPhone, currentCfg, mainConn || global.conn).catch(e => console.error(e));
+                        bootSubBot(cleanPhone, currentCfg, mainConn || global.conn, true).catch(e => console.error(e));
                         return;
                     }
 
@@ -1602,14 +1598,7 @@ export async function requestSubBotPairing(targetPhone, botName, callName, admin
                         if (preCodeRetries >= 4) {
                             isExpired = true;
                             activePairingSockets.delete(cleanPhone);
-                            try {
-                                if (fs.existsSync(sessionDir)) {
-                                    fs.rmSync(sessionDir, { recursive: true, force: true });
-                                }
-                            } catch (_) {}
-                            const reg = loadSubBotsRegistry() || {};
-                            delete reg[cleanPhone];
-                            saveSubBotsRegistry(reg);
+                            purgeDeadSubBot(cleanPhone, sessionDir);
                             await sendNotify(`❌ تعذر الاتصال بخوادم واتساب لاستخراج كود الاقتران للرقم (+${cleanPhone}) (كود: ${reason}). يرجى المحاولة بعد قليل.`);
                             return;
                         }
@@ -1699,6 +1688,13 @@ export function startSubBotWatchdog(mainConn) {
  * يتم استرجاعها تلقائياً من السجل ومجلد الجلسات لمنع مسح أي بوت بعد أي تحديث
  */
 export async function initAllSubBots(mainConn) {
+    // ☁️ استرجاع الجلسات المحفوظة من Firebase أولاً قبل أي فحص حتى لا تضيع أي بوتات شغالة مع إعادة نشر أو تحديث سيرفرات Bot-Hosting
+    if (typeof global.restoreSubBotsFromCloudForWorker === 'function') {
+        try {
+            await global.restoreSubBotsFromCloudForWorker();
+        } catch (_) {}
+    }
+
     try {
         cleanUnlinkedSubBots();
     } catch (_) {}
@@ -1859,7 +1855,7 @@ export async function cancelSubBotPairing(phone) {
                 } catch (_) {}
             }
             if (!isRegistered) {
-                fs.rmSync(sessionDir, { recursive: true, force: true });
+                purgeDeadSubBot(cleanPhone, sessionDir);
                 console.log(`🧹 [Sub-Bot Pairing] تم تنظيف وحذف مجلد الجلسة غير المكتملة (+${cleanPhone})`);
             }
         }
@@ -1890,6 +1886,10 @@ export async function stopSubBot(phone) {
     registry[cleanPhone].status = 'stopped';
     saveSubBotsRegistry(registry);
 
+    if (typeof global.onSubBotConfigUpdatedForBridge === 'function') {
+        try { global.onSubBotConfigUpdatedForBridge(cleanPhone, registry[cleanPhone]); } catch (_) {}
+    }
+
     return { success: true, message: `🛑 تم إيقاف البوت الفرعي (+${cleanPhone}) بنجاح!` };
 }
 
@@ -1907,6 +1907,10 @@ export async function startSubBotRemote(phone, mainConn) {
 
     registry[cleanPhone].status = 'active';
     saveSubBotsRegistry(registry);
+
+    if (typeof global.onSubBotConfigUpdatedForBridge === 'function') {
+        try { global.onSubBotConfigUpdatedForBridge(cleanPhone, registry[cleanPhone]); } catch (_) {}
+    }
 
     const started = await bootSubBot(cleanPhone, registry[cleanPhone], mainConn);
     if (started) {
@@ -1964,7 +1968,7 @@ export async function deleteSubBotRemote(phone, mainConn = null, notifyOwner = f
     saveSubBotsRegistry(registry);
     removeSavedBotProfile(cleanPhone);
 
-    // 4. مسح ملفات الجلسة من القرص نهائياً مع إزالة المفاتيح والتهيئة أولاً لمنع القفل
+    // 4. مسح ملفات الجلسة من القرص نهائياً ومن السحابة ولوحة الأدمن
     const sessionDir = path.join(SUB_BOTS_DIR, cleanPhone);
     try {
         if (fs.existsSync(sessionDir)) {
@@ -1976,6 +1980,10 @@ export async function deleteSubBotRemote(phone, mainConn = null, notifyOwner = f
         }
     } catch (_) {}
 
+    if (typeof global.onSubBotRemovedForBridge === 'function') {
+        try { global.onSubBotRemovedForBridge(cleanPhone); } catch (_) {}
+    }
+
     return { 
         success: true, 
         message: notifyOwner 
@@ -1985,14 +1993,14 @@ export async function deleteSubBotRemote(phone, mainConn = null, notifyOwner = f
 }
 
 /**
- * 🧹 تنظيف البوتات التي لم يكتمل ربطها تلقائياً (Zombies / Unlinked Sessions)
- * يفحص مجلدات الجلسات وسجل البوتات ويحذف أي جلسة لم يكتمل ربطها أو مهجورة تلقائياً
+ * 🧹 تنظيف البوتات الميتة أو التي لم يكتمل ربطها تلقائياً (Zombies / Unlinked / Dead Sessions)
  */
 export function cleanUnlinkedSubBots() {
     try {
         const deletedList = loadDeletedSubBots();
         const registry = loadSubBotsRegistry() || {};
         let regModified = false;
+        const removedPhones = [];
         const now = Date.now();
 
         // 1. فحص مجلد sessions/sub_bots
@@ -2005,10 +2013,7 @@ export function cleanUnlinkedSubBots() {
                     const stats = fs.statSync(sessionPath);
                     if (!stats.isDirectory()) continue;
 
-                    // تخطي البوتات التي يتم تنصيبها الآن وما زالت في فترة الكود
-                    if (activePairingSockets.has(phone)) continue;
-
-                    // تخطي البوتات النشطة والمتصلة حالياً
+                    if (activePairingSockets.has(phone) || bootingPhones.has(phone)) continue;
                     if (activeSubBots.has(phone) && activeSubBots.get(phone)?.sock?.user?.id) continue;
 
                     const credsPath = path.join(sessionPath, 'creds.json');
@@ -2023,45 +2028,72 @@ export function cleanUnlinkedSubBots() {
                         } catch (_) {}
                     }
 
-                    // إذا لم يكن البوت مسجلاً ومر على إنشاء الجلسة أكثر من 3 دقائق (كود انتهى أو لم يكتمل)
+                    const regEntry = registry[phone];
+                    const isDeadStatus = regEntry?.status === 'loggedOut' || regEntry?.status === 'banned';
+
+                    // إذا كان البوت مسجل خروج/محظور أو غير مسجل ومر على إنشائه أكثر من 4 دقائق
                     const ageMs = now - stats.mtimeMs;
-                    if (!isRegistered && ageMs > 180000) {
-                        console.log(`🧹 [Auto-Cleanup] مسح جلسة بوت غير مربوط (+${phone}) تلقائياً لتنظيف السيرفر...`);
+                    if (isDeadStatus || (!isRegistered && ageMs > 240000)) {
+                        console.log(`🧹 [Auto-Cleanup] مسح جلسة بوت غير شغال/غير مربوط (+${phone}) تلقائياً لتنظيف السيرفر...`);
                         try {
                             fs.rmSync(sessionPath, { recursive: true, force: true });
                         } catch (_) {}
-                        if (registry[phone] && registry[phone].status !== 'active') {
+                        if (registry[phone]) {
                             delete registry[phone];
                             regModified = true;
                         }
+                        removedPhones.push(phone);
                     }
                 } catch (_) {}
             }
         }
 
-        // 2. فحص السجل وحذف أي بوت فرعي معلق لم يكتمل تسجيله
+        // 2. فحص السجل وحذف أي بوت ميت أو معلق لم يكتمل تسجيله أو فقد ملف الجلسة
         for (const [phone, data] of Object.entries(registry)) {
-            if (deletedList.has(phone)) continue;
-            if (data.status === 'pairing' || data.status === 'pending') {
-                const sessionPath = path.join(SUB_BOTS_DIR, phone);
-                const credsPath = path.join(sessionPath, 'creds.json');
-                let isRegistered = false;
-                if (fs.existsSync(credsPath)) {
-                    try {
-                        const credsData = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
-                        if (credsData.registered === true) isRegistered = true;
-                    } catch (_) {}
-                }
-                if (!isRegistered && !activePairingSockets.has(phone)) {
-                    delete registry[phone];
-                    regModified = true;
-                }
+            const cleanP = cleanPhoneNumber(phone) || phone;
+            if (deletedList.has(cleanP)) {
+                delete registry[phone];
+                regModified = true;
+                removedPhones.push(cleanP);
+                continue;
+            }
+            if (activePairingSockets.has(cleanP) || bootingPhones.has(cleanP) || activeSubBots.has(cleanP)) continue;
+
+            const sessionPath = path.join(SUB_BOTS_DIR, cleanP);
+            const credsPath = path.join(sessionPath, 'creds.json');
+            let isRegistered = false;
+            if (fs.existsSync(credsPath)) {
+                try {
+                    const credsData = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+                    if (credsData.registered === true && (credsData.me?.id || credsData.me?.jid)) isRegistered = true;
+                } catch (_) {}
+            }
+
+            const isDead = data?.status === 'loggedOut' || data?.status === 'banned';
+            const isStalePairing = data?.status === 'pairing' || data?.status === 'pending';
+            const installedAtMs = data?.installedAt ? new Date(data.installedAt).getTime() : 0;
+            const pastPairingGrace = !installedAtMs || (now - installedAtMs) > 240000;
+
+            if (isDead || ((isStalePairing || !isRegistered) && pastPairingGrace)) {
+                console.log(`🧹 [Auto-Cleanup] إزالة سجل بوت غير شغال (+${cleanP}) تلقائياً من السجل ولوحة الأدمن.`);
+                try {
+                    if (fs.existsSync(sessionPath)) fs.rmSync(sessionPath, { recursive: true, force: true });
+                } catch (_) {}
+                delete registry[phone];
+                regModified = true;
+                removedPhones.push(cleanP);
             }
         }
 
         if (regModified) {
             saveSubBotsRegistry(registry);
-            console.log('✨ [Auto-Cleanup] تم تحديث السجل وتنظيف البوتات غير المربوطة بنجاح.');
+            console.log('✨ [Auto-Cleanup] تم تحديث السجل وتنظيف البوتات غير الشغالة بنجاح.');
+        }
+
+        if (typeof global.onSubBotRemovedForBridge === 'function') {
+            for (const p of removedPhones) {
+                try { global.onSubBotRemovedForBridge(p); } catch (_) {}
+            }
         }
     } catch (err) {
         console.error('❌ خطأ في تنظيف البوتات غير المربوطة:', err?.message || err);
@@ -2073,11 +2105,14 @@ export function cleanUnlinkedSubBots() {
  */
 export async function clearAllSubBots() {
     const registry = loadSubBotsRegistry();
+    const removedPhones = new Set();
     for (const p of Object.keys(registry)) {
         recordDeletedSubBot(p);
+        removedPhones.add(cleanPhoneNumber(p) || p);
     }
     for (const [phone, item] of activeSubBots.entries()) {
         recordDeletedSubBot(phone);
+        removedPhones.add(cleanPhoneNumber(phone) || phone);
         if (item && item.sock) {
             try {
                 item.sock.end(new Error('All sub-bots cleared by master owner'));
@@ -2092,6 +2127,12 @@ export async function clearAllSubBots() {
             fs.rmSync(SUB_BOTS_DIR, { recursive: true, force: true });
         }
     } catch (_) {}
+
+    if (typeof global.onSubBotRemovedForBridge === 'function') {
+        for (const p of removedPhones) {
+            try { global.onSubBotRemovedForBridge(p); } catch (_) {}
+        }
+    }
 
     return { success: true, message: '🗑️ تم إيقاف وحذف جميع البوتات الفرعية وملفاتها وسجلاتها بالكامل نهائياً بنجاح!' };
 }
@@ -2616,6 +2657,10 @@ export async function updateSubBotSettings(phone, { botName, callName, gender, p
     const active = activeSubBots.get(cleanPhone);
     if (active && active.sock) {
         active.sock.subBotConfig = cfg;
+    }
+
+    if (typeof global.onSubBotConfigUpdatedForBridge === 'function') {
+        try { global.onSubBotConfigUpdatedForBridge(cleanPhone, cfg); } catch (_) {}
     }
 
     return { success: true, message: 'تم حفظ وتحديث إعدادات البوت بنجاح! 🚀', bot: cfg };

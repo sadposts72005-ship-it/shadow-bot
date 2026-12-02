@@ -1,5 +1,7 @@
 import fs from 'fs';
 import path from 'path';
+import zlib from 'zlib';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import {
     requestSubBotPairing,
@@ -14,17 +16,46 @@ import {
     findSubBotByPassword,
     updateSubBotSettings,
     generateSubBotPassword,
-    loadSubBotsRegistry
+    loadSubBotsRegistry,
+    saveSubBotsRegistry,
+    loadDeletedSubBots
 } from './subbot.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const BOT_ROOT = path.resolve(__dirname, '..');
 const SUB_BOTS_REGISTRY = path.join(BOT_ROOT, 'sessions', 'sub_bots_registry.json');
+const SUB_BOTS_DIR = path.join(BOT_ROOT, 'sessions', 'sub_bots');
 const ISSUES_DB_FILE = path.join(BOT_ROOT, 'sessions', 'issues_db.json');
 
 const RTDB_URL = (process.env.FIREBASE_RTDB_URL || 'https://shadow-bott-default-rtdb.firebaseio.com').replace(/\/+$/, '');
-export const WORKER_ID = process.env.WORKER_ID || (process.env.NODE_ROLE === 'worker' ? ('worker_' + Math.random().toString(36).substring(2, 7)) : 'worker_main');
+
+function resolveStableWorkerId() {
+    if (process.env.WORKER_ID && process.env.WORKER_ID.trim()) {
+        return process.env.WORKER_ID.trim();
+    }
+    const isCluster = Boolean(process.env.NODE_ROLE === 'worker' || process.env.WORKER_ROLE === 'worker');
+    if (!isCluster) return 'worker_main';
+    const idFile = path.join(BOT_ROOT, 'sessions', '.worker_id');
+    try {
+        if (fs.existsSync(idFile)) {
+            const saved = fs.readFileSync(idFile, 'utf8').trim();
+            if (saved) return saved;
+        }
+        const generated = 'worker_' + Math.random().toString(36).substring(2, 7);
+        fs.mkdirSync(path.dirname(idFile), { recursive: true });
+        fs.writeFileSync(idFile, generated, 'utf8');
+        return generated;
+    } catch (_) {
+        return 'worker_' + Math.random().toString(36).substring(2, 7);
+    }
+}
+
+export const WORKER_ID = resolveStableWorkerId();
+const WORKER_STARTED_AT = Date.now();
+const CLUSTER_BACKUP_KEY = crypto.createHash('sha256').update('ShadowBot_Cluster_Session_Vault_2026_v1').digest();
+const lastCloudBackupAt = new Map();
+const BACKUP_DEBOUNCE_MS = 4 * 60 * 1000;
 
 let isBridgeStarted = false;
 const processedTaskIds = new Set();
@@ -46,19 +77,62 @@ function saveIssuesDB(issues) {
     } catch (_) {}
 }
 
+function buildSubBotMetaRecord(phone, data = {}, isConnOverride = null) {
+    const cleanP = cleanPhoneNumber(phone) || phone;
+    const isConn = isConnOverride !== null ? isConnOverride : activeSubBots.has(cleanP);
+    const platform = data.platform || data.installPlatform || (data.notifyJid?.startsWith('web:') ? 'web' : (data.notifyJid?.startsWith('tg:') ? 'telegram' : 'whatsapp'));
+    const genderText = (data.gender === 'female' || data.gender === 'أنثى') ? 'أنثى' : 'ذكر';
+    const personalityText = (data.personality === 'bad' || data.personality === 'toxic' || String(data.personality || '').includes('قليل'))
+        ? 'قليل الأدب ومشاكس 😈🔥'
+        : 'محترم ومؤدب 😇🤍';
+    let installedAtStr = 'غير مسجل';
+    if (data.installedAt) {
+        if (typeof data.installedAt === 'string' && !/^\d{4}-\d{2}-\d{2}T/.test(data.installedAt)) {
+            installedAtStr = data.installedAt;
+        } else {
+            try {
+                installedAtStr = new Date(data.installedAt).toLocaleString('ar-EG', { timeZone: 'Africa/Cairo' });
+            } catch (_) {
+                installedAtStr = String(data.installedAt);
+            }
+        }
+    }
+    return {
+        phone: cleanP,
+        workerId: WORKER_ID,
+        botName: data.botName || 'بوت فرعي',
+        callName: data.callName || 'فرعي',
+        gender: genderText,
+        personality: personalityText,
+        adminPhone: data.adminPhone || '201129249396',
+        adminLid: data.adminLid || '',
+        platform,
+        status: isConn ? 'active' : (data.status || 'stopped'),
+        installedAt: installedAtStr,
+        botPassword: data.botPassword || '',
+        connected: Boolean(isConn),
+        updatedAt: Date.now()
+    };
+}
+
+function isLocalSessionRegistered(cleanP) {
+    try {
+        const credsPath = path.join(SUB_BOTS_DIR, cleanP, 'creds.json');
+        if (!fs.existsSync(credsPath)) return false;
+        const c = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+        return Boolean(c?.registered && (c?.me?.id || c?.me?.jid));
+    } catch (_) {
+        return false;
+    }
+}
+
 function getSubBotsDataForBridge() {
     try {
         const list = getSubBotsList();
         if (Array.isArray(list) && list.length > 0) {
-            return list.map(b => {
-                const cleanP = cleanPhoneNumber(b.phone) || b.phone;
-                const isConn = activeSubBots.has(cleanP);
-                return {
-                    ...b,
-                    workerId: WORKER_ID,
-                    status: isConn ? 'active' : (b.status || 'stopped')
-                };
-            });
+            return list
+                .filter(b => b.status !== 'loggedOut' && b.status !== 'banned')
+                .map(b => buildSubBotMetaRecord(b.phone, b));
         }
     } catch (_) {}
 
@@ -67,30 +141,26 @@ function getSubBotsDataForBridge() {
             const raw = fs.readFileSync(SUB_BOTS_REGISTRY, 'utf8').trim();
             if (raw && raw !== '{}') {
                 const reg = JSON.parse(raw);
-                return Object.entries(reg).map(([phone, data]) => {
-                    const cleanP = cleanPhoneNumber(phone) || phone;
-                    const isConn = activeSubBots.has(cleanP);
-                    const platform = data.installPlatform || (data.notifyJid?.startsWith('web:') ? 'web' : (data.notifyJid?.startsWith('tg:') ? 'telegram' : 'whatsapp'));
-                    return {
-                        phone: cleanP,
-                        workerId: WORKER_ID,
-                        botName: data.botName || 'بوت فرعي',
-                        callName: data.callName || 'فرعي',
-                        gender: data.gender === 'female' ? 'أنثى' : 'ذكر',
-                        personality: data.personality === 'bad' ? 'قليل الأدب ومشاكس 😈🔥' : 'محترم ومؤدب 😇🤍',
-                        adminPhone: data.adminPhone || '201129249396',
-                        adminLid: data.adminLid || '',
-                        platform: platform,
-                        status: isConn ? 'active' : (data.status || 'stopped'),
-                        installedAt: data.installedAt ? new Date(data.installedAt).toLocaleString('ar-EG', { timeZone: 'Africa/Cairo' }) : 'غير مسجل',
-                        botPassword: data.botPassword || ''
-                    };
-                });
+                return Object.entries(reg)
+                    .filter(([, data]) => data && data.status !== 'loggedOut' && data.status !== 'banned')
+                    .map(([phone, data]) => buildSubBotMetaRecord(phone, data));
             }
         }
     } catch (_) {}
 
     return [];
+}
+
+async function rtdbGet(relPath) {
+    try {
+        const res = await fetch(`${RTDB_URL}/${relPath}.json`);
+        if (!res.ok) return null;
+        const text = await res.text();
+        if (!text || text === 'null') return null;
+        return JSON.parse(text);
+    } catch (_) {
+        return null;
+    }
 }
 
 async function rtdbPut(relPath, body) {
@@ -106,6 +176,113 @@ async function rtdbDelete(relPath) {
     try {
         await fetch(`${RTDB_URL}/${relPath}.json`, { method: 'DELETE' });
     } catch (_) {}
+}
+
+/**
+ * ضغط وتشفير ملفات جلسة البوت الفرعي للنسخ الاحتياطي السحابي في Firebase RTDB
+ */
+export function packSubBotSessionBundle(sessionDir, cfgOverride = null) {
+    if (!sessionDir || !fs.existsSync(sessionDir)) return null;
+    const credsFile = path.join(sessionDir, 'creds.json');
+    if (!fs.existsSync(credsFile)) return null;
+
+    let credsParsed = null;
+    try {
+        credsParsed = JSON.parse(fs.readFileSync(credsFile, 'utf8'));
+    } catch (_) {
+        return null;
+    }
+    if (!credsParsed?.registered || (!credsParsed?.me?.id && !credsParsed?.me?.jid)) {
+        return null;
+    }
+
+    const files = {};
+    files['creds.json'] = fs.readFileSync(credsFile, 'utf8');
+
+    const cfgFile = path.join(sessionDir, 'config.json');
+    if (fs.existsSync(cfgFile)) {
+        try {
+            files['config.json'] = fs.readFileSync(cfgFile, 'utf8');
+        } catch (_) {}
+    } else if (cfgOverride && typeof cfgOverride === 'object') {
+        files['config.json'] = JSON.stringify(cfgOverride, null, 2);
+    }
+
+    // تضمين المفاتيح الضرورية والحديثة مع حد آمن للحجم
+    try {
+        const entries = fs.readdirSync(sessionDir)
+            .filter(name => name !== 'creds.json' && name !== 'config.json' && name.endsWith('.json'));
+
+        const critical = [];
+        const dynamicKeys = [];
+        for (const name of entries) {
+            if (name.startsWith('app-state-sync-') || name.startsWith('lid-mapping-') || name.startsWith('device-list-')) {
+                critical.push(name);
+            } else if (name.startsWith('pre-key-') || name.startsWith('session-') || name.startsWith('sender-key-')) {
+                try {
+                    const st = fs.statSync(path.join(sessionDir, name));
+                    dynamicKeys.push({ name, mtimeMs: st.mtimeMs });
+                } catch (_) {}
+            }
+        }
+
+        for (const name of critical.slice(0, 200)) {
+            try {
+                files[name] = fs.readFileSync(path.join(sessionDir, name), 'utf8');
+            } catch (_) {}
+        }
+
+        dynamicKeys.sort((a, b) => b.mtimeMs - a.mtimeMs);
+        for (const item of dynamicKeys.slice(0, 120)) {
+            try {
+                files[item.name] = fs.readFileSync(path.join(sessionDir, item.name), 'utf8');
+            } catch (_) {}
+        }
+    } catch (_) {}
+
+    const jsonBuf = Buffer.from(JSON.stringify({ v: 1, files }), 'utf8');
+    const compressed = zlib.gzipSync(jsonBuf);
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', CLUSTER_BACKUP_KEY, iv);
+    const encrypted = Buffer.concat([cipher.update(compressed), cipher.final()]);
+    const tag = cipher.getAuthTag();
+
+    return {
+        v: 1,
+        iv: iv.toString('base64'),
+        tag: tag.toString('base64'),
+        payload: encrypted.toString('base64'),
+        updatedAt: Date.now()
+    };
+}
+
+/**
+ * فك تشفير واسترجاع ملفات جلسة البوت الفرعي من النسخة السحابية
+ */
+export function unpackSubBotSessionBundle(bundleObj) {
+    if (!bundleObj || typeof bundleObj !== 'object' || !bundleObj.payload || !bundleObj.iv || !bundleObj.tag) {
+        return null;
+    }
+    try {
+        const iv = Buffer.from(bundleObj.iv, 'base64');
+        const tag = Buffer.from(bundleObj.tag, 'base64');
+        const encrypted = Buffer.from(bundleObj.payload, 'base64');
+        const decipher = crypto.createDecipheriv('aes-256-gcm', CLUSTER_BACKUP_KEY, iv);
+        decipher.setAuthTag(tag);
+        const compressed = Buffer.concat([decipher.update(encrypted), decipher.final()]);
+        const raw = zlib.gunzipSync(compressed).toString('utf8');
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed.files !== 'object' || !parsed.files['creds.json']) {
+            return null;
+        }
+        const creds = JSON.parse(parsed.files['creds.json']);
+        if (!creds?.registered || (!creds?.me?.id && !creds?.me?.jid)) {
+            return null;
+        }
+        return parsed.files;
+    } catch (_) {
+        return null;
+    }
 }
 
 async function resolveBridgeTask(task, success, data = null, error = null) {
@@ -135,7 +312,42 @@ async function syncWorkerMetaNow() {
     } catch (_) {}
 }
 
-async function markSubBotConnectedInRTDB(cleanP) {
+async function syncSubBotLiveAndBackup(cleanP, cfgOverride = null, sessionDirOverride = null, options = {}) {
+    if (!cleanP) return;
+    const { backup = true, forceBackup = false, isConnected = null } = options;
+    try {
+        const reg = typeof loadSubBotsRegistry === 'function' ? (loadSubBotsRegistry() || {}) : {};
+        const cfg = cfgOverride || reg[cleanP] || null;
+        if (!cfg || cfg.status === 'loggedOut' || cfg.status === 'banned') return;
+
+        const connFlag = isConnected !== null ? isConnected : activeSubBots.has(cleanP);
+        const liveMeta = buildSubBotMetaRecord(cleanP, cfg, connFlag);
+        await rtdbPut(`subbots_live/${cleanP}`, liveMeta).catch(() => {});
+
+        if (backup) {
+            const now = Date.now();
+            const prevAt = lastCloudBackupAt.get(cleanP) || 0;
+            if (forceBackup || (now - prevAt) >= BACKUP_DEBOUNCE_MS) {
+                const sessionDir = sessionDirOverride || path.join(SUB_BOTS_DIR, cleanP);
+                const bundle = packSubBotSessionBundle(sessionDir, cfg);
+                if (bundle) {
+                    const ok = await rtdbPut(`subbot_backups/${encodeURIComponent(WORKER_ID)}/${cleanP}`, {
+                        ...bundle,
+                        phone: cleanP,
+                        workerId: WORKER_ID,
+                        botName: cfg.botName || 'بوت فرعي',
+                        status: cfg.status || 'active'
+                    }).catch(() => false);
+                    if (ok) {
+                        lastCloudBackupAt.set(cleanP, now);
+                    }
+                }
+            }
+        }
+    } catch (_) {}
+}
+
+async function markSubBotConnectedInRTDB(cleanP, cfgOverride = null, sessionDirOverride = null) {
     if (!cleanP) return;
     await rtdbPut(`status/${cleanP}`, {
         connected: true,
@@ -143,11 +355,171 @@ async function markSubBotConnectedInRTDB(cleanP) {
         workerId: WORKER_ID,
         updatedAt: Date.now()
     }).catch(() => {});
+    await syncSubBotLiveAndBackup(cleanP, cfgOverride, sessionDirOverride, {
+        backup: true,
+        forceBackup: true,
+        isConnected: true
+    });
     await syncWorkerMetaNow();
 }
 
-global.onSubBotConnectedForBridge = (cleanP) => {
-    markSubBotConnectedInRTDB(cleanP).catch(() => {});
+async function removeSubBotFromCloud(cleanP) {
+    if (!cleanP) return;
+    lastCloudBackupAt.delete(cleanP);
+    await rtdbDelete(`subbot_backups/${encodeURIComponent(WORKER_ID)}/${cleanP}`);
+    const liveEntry = await rtdbGet(`subbots_live/${cleanP}`);
+    if (!liveEntry || !liveEntry.workerId || liveEntry.workerId === WORKER_ID) {
+        await rtdbDelete(`subbots_live/${cleanP}`);
+        await rtdbDelete(`status/${cleanP}`);
+    }
+    await syncWorkerMetaNow();
+}
+
+global.onSubBotConnectedForBridge = (cleanP, cfgOverride = null, sessionDirOverride = null) => {
+    markSubBotConnectedInRTDB(cleanP, cfgOverride, sessionDirOverride).catch(() => {});
+};
+
+global.onSubBotCredsUpdatedForBridge = (cleanP, cfgOverride = null, sessionDirOverride = null) => {
+    syncSubBotLiveAndBackup(cleanP, cfgOverride, sessionDirOverride, {
+        backup: true,
+        forceBackup: false
+    }).catch(() => {});
+};
+
+global.onSubBotConfigUpdatedForBridge = (cleanP, cfgOverride = null, sessionDirOverride = null) => {
+    syncSubBotLiveAndBackup(cleanP, cfgOverride, sessionDirOverride, {
+        backup: true,
+        forceBackup: true
+    }).then(() => syncWorkerMetaNow()).catch(() => {});
+};
+
+global.onSubBotRemovedForBridge = (cleanP) => {
+    removeSubBotFromCloud(cleanP).catch(() => {});
+};
+
+/**
+ * استرجاع جلسات البوتات الفرعية المسجلة من Firebase عند إقلاع السيرفر (لحمايتها من الضياع مع أي تحديث أو إعادة نشر)
+ */
+global.restoreSubBotsFromCloudForWorker = async () => {
+    try {
+        const [backups, liveMap] = await Promise.all([
+            rtdbGet(`subbot_backups/${encodeURIComponent(WORKER_ID)}`),
+            rtdbGet('subbots_live')
+        ]);
+        if (!backups || typeof backups !== 'object') return 0;
+
+        const deletedList = typeof loadDeletedSubBots === 'function' ? loadDeletedSubBots() : new Set();
+        const registry = typeof loadSubBotsRegistry === 'function' ? (loadSubBotsRegistry() || {}) : {};
+        let restoredCount = 0;
+        let regModified = false;
+
+        for (const [phoneKey, backupObj] of Object.entries(backups)) {
+            const cleanP = cleanPhoneNumber(phoneKey) || phoneKey;
+            if (!cleanP) continue;
+
+            if (deletedList.has(cleanP)) {
+                await rtdbDelete(`subbot_backups/${encodeURIComponent(WORKER_ID)}/${cleanP}`);
+                continue;
+            }
+
+            // إذا انتقل البوت لسيرفر آخر أحدث، ننظف النسخة القديمة هنا لتجنب التعارض (440)
+            const liveOwner = liveMap && typeof liveMap === 'object' ? liveMap[cleanP]?.workerId : null;
+            if (liveOwner && liveOwner !== WORKER_ID) {
+                await rtdbDelete(`subbot_backups/${encodeURIComponent(WORKER_ID)}/${cleanP}`);
+                continue;
+            }
+
+            if (isLocalSessionRegistered(cleanP)) {
+                continue;
+            }
+
+            const files = unpackSubBotSessionBundle(backupObj);
+            if (!files) continue;
+
+            const sessionDir = path.join(SUB_BOTS_DIR, cleanP);
+            fs.mkdirSync(sessionDir, { recursive: true });
+            for (const [fname, fcontent] of Object.entries(files)) {
+                if (!fname || fname.includes('..') || fname.includes('/') || fname.includes('\\')) continue;
+                try {
+                    fs.writeFileSync(path.join(sessionDir, fname), String(fcontent), 'utf8');
+                } catch (_) {}
+            }
+
+            let cfg = null;
+            if (files['config.json']) {
+                try { cfg = JSON.parse(files['config.json']); } catch (_) {}
+            }
+            if (!cfg || typeof cfg !== 'object') {
+                cfg = {
+                    phone: cleanP,
+                    botName: backupObj.botName || 'بوت فرعي',
+                    callName: 'فرعي',
+                    gender: 'male',
+                    personality: 'respectful',
+                    adminPhone: '201129249396',
+                    status: backupObj.status === 'stopped' ? 'stopped' : 'active',
+                    installedAt: new Date().toISOString()
+                };
+            } else if (cfg.status === 'loggedOut' || cfg.status === 'banned' || cfg.status === 'pairing') {
+                cfg.status = 'active';
+                try { fs.writeFileSync(path.join(sessionDir, 'config.json'), JSON.stringify(cfg, null, 2), 'utf8'); } catch (_) {}
+            }
+
+            registry[cleanP] = cfg;
+            regModified = true;
+            restoredCount++;
+            console.log(`☁️♻️ [Cloud Restore: ${WORKER_ID}] تم استرجاع البوت الفرعي (+${cleanP}) وحفظ جلسته بنجاح بعد التحديث!`);
+        }
+
+        if (regModified && typeof saveSubBotsRegistry === 'function') {
+            saveSubBotsRegistry(registry);
+        }
+        global._cloudRestoreCompleted = true;
+        return restoredCount;
+    } catch (e) {
+        console.error(`⚠️ [Cloud Restore: ${WORKER_ID}] تعذر الاسترجاع السحابي:`, e?.message || e);
+        global._cloudRestoreCompleted = true;
+        return 0;
+    }
+};
+
+/**
+ * مزامنة البوتات الشغالة وتنظيف أي بوتات ميتة أو منتهية من لوحة الأدمن والنسخة السحابية
+ */
+global.reconcileSubBotsWithCloud = async () => {
+    try {
+        if (!global._cloudRestoreCompleted) return;
+        const registry = typeof loadSubBotsRegistry === 'function' ? (loadSubBotsRegistry() || {}) : {};
+        const deletedList = typeof loadDeletedSubBots === 'function' ? loadDeletedSubBots() : new Set();
+        const liveMap = await rtdbGet('subbots_live');
+
+        const validLocalPhones = new Set();
+        for (const [phoneKey, cfg] of Object.entries(registry)) {
+            const cleanP = cleanPhoneNumber(phoneKey) || phoneKey;
+            if (!cleanP || deletedList.has(cleanP)) continue;
+            if (!cfg || cfg.status === 'loggedOut' || cfg.status === 'banned') continue;
+            if (!isLocalSessionRegistered(cleanP)) continue;
+            validLocalPhones.add(cleanP);
+
+            await syncSubBotLiveAndBackup(cleanP, cfg, path.join(SUB_BOTS_DIR, cleanP), {
+                backup: true,
+                forceBackup: !lastCloudBackupAt.has(cleanP)
+            });
+        }
+
+        if (liveMap && typeof liveMap === 'object' && (Date.now() - WORKER_STARTED_AT) > 45000) {
+            for (const [phoneKey, liveItem] of Object.entries(liveMap)) {
+                const cleanP = cleanPhoneNumber(phoneKey) || phoneKey;
+                if (!cleanP) continue;
+                if (liveItem?.workerId !== WORKER_ID) continue;
+                if (validLocalPhones.has(cleanP) || activePairingSockets.has(cleanP) || activeSubBots.has(cleanP)) continue;
+                if ((Date.now() - (Number(liveItem?.updatedAt) || 0)) < 30000) continue;
+
+                await removeSubBotFromCloud(cleanP);
+            }
+        }
+        await syncWorkerMetaNow();
+    } catch (_) {}
 };
 
 function watchPairingStatus(cleanP) {
@@ -378,7 +750,12 @@ async function handleBridgeTask(task) {
             if (action === 'clear-all' || action === 'clear-all-subbots' || type === 'clear-all-subbots') {
                 const { clearAllSubBots } = await import('./subbot.js');
                 const clearRes = await clearAllSubBots();
-                await syncWorkerMetaNow();
+                await rtdbDelete(`subbot_backups/${encodeURIComponent(WORKER_ID)}`);
+                if (typeof global.reconcileSubBotsWithCloud === 'function') {
+                    await global.reconcileSubBotsWithCloud();
+                } else {
+                    await syncWorkerMetaNow();
+                }
                 await resolveBridgeTask(task, true, clearRes);
                 return;
             }
@@ -437,6 +814,18 @@ export function startBridgeWorker() {
     // 1. نبضة خفيفة كل 25 ثانية لتحديث حالة السيرفر وعدد البوتات فقط (استهلاك شبه صفري)
     setTimeout(syncWorkerMetaNow, 800);
     setInterval(syncWorkerMetaNow, 25000);
+
+    // 1b. مزامنة البوتات الشغالة وتنظيف البوتات الميتة تلقائياً من السحابة ولوحة الأدمن
+    setTimeout(() => {
+        if (typeof global.reconcileSubBotsWithCloud === 'function') {
+            global.reconcileSubBotsWithCloud().catch(() => {});
+        }
+    }, 75000);
+    setInterval(() => {
+        if (typeof global.reconcileSubBotsWithCloud === 'function') {
+            global.reconcileSubBotsWithCloud().catch(() => {});
+        }
+    }, 3 * 60 * 1000);
 
     // 2. اتصال بث مباشر (Server-Sent Events) لاستقبال المهام في جزء من الثانية بدون Polling
     async function startSSEListener() {

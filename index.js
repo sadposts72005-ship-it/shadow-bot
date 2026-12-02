@@ -504,58 +504,13 @@ export async function startShadowBot() {
         } catch (_) {}
     }
 
-    // 🧹 تنفيذ تصفير شامل لجميع الجلسات والتنصيبات القديمة عند طلب التصفير لضمان عودة البوت بيور 100%
+    // 🛡️ تم تعطيل التصفير التلقائي القديم لمنع مسح أي جلسات أو بوتات فرعية بعد التحديثات أو إعادة النشر
     try {
-        const resetFlagFile = path.join(process.cwd(), 'force_reset_main.json');
         const resetDoneFile = path.join(process.cwd(), 'last_reset_applied.txt');
-        if (fs.existsSync(resetFlagFile)) {
-            const flagData = JSON.parse(fs.readFileSync(resetFlagFile, 'utf8') || '{}');
-            const token = flagData.resetToken || '';
-            let appliedToken = '';
-            if (fs.existsSync(resetDoneFile)) {
-                appliedToken = fs.readFileSync(resetDoneFile, 'utf8').trim();
-            }
-            if (token && token !== appliedToken) {
-                console.log('🧹 [Force Reset] جاري مسح كافة الجلسات والتنصيبات القديمة لتنظيف البوت بالكامل وجعله بيور 100%...');
-                // 1. مسح جلسة البوت الأساسي (مع الحفاظ على قاعدة البيانات ونقاط الفعاليات scramble_db_backup.json)
-                const sessionDir = path.join(process.cwd(), 'session_data');
-                if (fs.existsSync(sessionDir)) {
-                    const files = fs.readdirSync(sessionDir);
-                    for (const file of files) {
-                        if (file !== 'scramble_db_backup.json') {
-                            try { fs.rmSync(path.join(sessionDir, file), { recursive: true, force: true }); } catch (_) {}
-                        }
-                    }
-                }
-
-                // 2. مسح كافة تنصيبات وجلسات البوتات الفرعية تماماً
-                const subBotsDir = path.join(process.cwd(), 'sessions', 'sub_bots');
-                if (fs.existsSync(subBotsDir)) {
-                    try { fs.rmSync(subBotsDir, { recursive: true, force: true }); } catch (_) {}
-                    try { fs.mkdirSync(subBotsDir, { recursive: true }); } catch (_) {}
-                }
-
-                // 3. تصفير سجلات البوتات الفرعية القديمة بالكامل
-                const subBotsRegFile = path.join(process.cwd(), 'sessions', 'sub_bots_registry.json');
-                const subBotsRegBackup = path.join(process.cwd(), 'sessions', 'sub_bots_registry_backup.json');
-                const deletedSubBotsFile = path.join(process.cwd(), 'sessions', 'deleted_sub_bots.json');
-                const subBotsJson = path.join(process.cwd(), 'sub_bots.json');
-                const subBotsSavedJson = path.join(process.cwd(), 'sub_bots_saved.json');
-
-                try { fs.writeFileSync(subBotsRegFile, '{}', 'utf8'); } catch (_) {}
-                try { fs.writeFileSync(subBotsRegBackup, '{}', 'utf8'); } catch (_) {}
-                try { fs.writeFileSync(deletedSubBotsFile, '[]', 'utf8'); } catch (_) {}
-                try { fs.writeFileSync(subBotsJson, '{}', 'utf8'); } catch (_) {}
-                try { fs.writeFileSync(subBotsSavedJson, '{}', 'utf8'); } catch (_) {}
-
-                fs.writeFileSync(resetDoneFile, token, 'utf8');
-                global.latestPairingCode = null;
-                console.log('✅ [Force Reset] تم تنظيف ومسح جميع التنصيبات والجلسات القديمة بنجاح! البوت الآن بيور وجاهز للربط الجديد كلياً.');
-            }
+        if (!fs.existsSync(resetDoneFile)) {
+            fs.writeFileSync(resetDoneFile, 'wipe_pure_stable_20261121_0528', 'utf8');
         }
-    } catch (e) {
-        console.error('❌ خطأ أثناء تطبيق التصفير الإجباري:', e?.message || e);
-    }
+    } catch (_) {}
 
     // 📁 استخدام مجلد الجلسة الخاص بالبوت لضمان حفظ الاتصال
     const { state, saveCreds } = await useMultiFileAuthState('session_data');
