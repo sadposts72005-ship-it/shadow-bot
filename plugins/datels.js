@@ -30,6 +30,7 @@ const stopRequestsControl = {};
 const recentWelcomes = new Set();
 const recentJoinRequesters = new Map(); // groupId -> Map<cleanId, timestamp>
 const pendingLastRequestRangePrompt = new Map(); // `${botKey}_${from}_${cleanSenderNum}` -> { startHour, startMin, endHour, endMin, startMeridiem, endMeridiem, expiresAt }
+const pendingGroupProtectionPrompt = new Map(); // `${botKey}_${from}_${cleanSenderNum}` -> expiresAt
 
 /**
  * 🕵️‍♂️ حل هوية المسؤول أو العضو (رقم الهاتف والـ LID) من بيانات الحدث أو أعضاء الجروب
@@ -3649,7 +3650,11 @@ const datelsHandler = {
                 }
 
                 // حماية الجروب ضد التبنيد والتخريب ومسح الحالات
-                const isProtectionCmd = /^(?:تفعيل|تشغيل|فتح|ايقاف|إيقاف|تعطيل|قفل)?\s*(?:حماية|حمايه)\s*(?:الجروب|الجروبات|الروم|الرومات)(?:\s+(?:تشغيل|تفعيل|فتح|ايقاف|إيقاف|تعطيل|قفل))?$/i.test(normalizedBody) ||
+                const protPromptKey = `${myGlobalBotKey}_${from}_${cleanSenderNum}`;
+                const protPromptExpires = pendingGroupProtectionPrompt.get(protPromptKey) || 0;
+                const isProtectionReply = protPromptExpires > Date.now() && /^(?:تفعيل|تشغيل|فتح|ايقاف(?:\s*التشغيل)?|إيقاف(?:\s*التشغيل)?|تعطيل|قفل)$/i.test(normalizedBody);
+                const isProtectionCmd = isProtectionReply ||
+                    /^(?:تفعيل|تشغيل|فتح|ايقاف(?:\s*التشغيل)?|إيقاف(?:\s*التشغيل)?|تعطيل|قفل)?\s*(?:حماية|حمايه)\s*(?:الجروب|الجروبات|الروم|الرومات)(?:\s+(?:تشغيل|تفعيل|فتح|ايقاف(?:\s*التشغيل)?|إيقاف(?:\s*التشغيل)?|تعطيل|قفل))?$/i.test(normalizedBody) ||
                     normalizedBody.startsWith('حماية الجروب') || normalizedBody.startsWith('حمايه الجروب') ||
                     normalizedBody.startsWith('حماية الجروبات') || normalizedBody.startsWith('حمايه الجروبات') ||
                     normalizedBody.startsWith('ضد التبنيد') || normalizedBody.startsWith('حماية الروم') || normalizedBody.startsWith('حمايه الروم');
@@ -3662,7 +3667,21 @@ const datelsHandler = {
                     }
                     if (!localDB.groupProtection) localDB.groupProtection = {};
 
-                    if (normalizedBody.includes('تشغيل') || normalizedBody.includes('تفعيل') || normalizedBody.includes('فتح')) {
+                    const wantsDisableProt = /(?:^|\s)(?:ايقاف|إيقاف|تعطيل|قفل)(?:\s|$)/i.test(normalizedBody);
+                    const wantsEnableProt = !wantsDisableProt && /(?:^|\s)(?:تشغيل|تفعيل|فتح)(?:\s|$)/i.test(normalizedBody);
+
+                    if (wantsDisableProt) {
+                        pendingGroupProtectionPrompt.delete(protPromptKey);
+                        localDB.groupProtection[from] = false;
+                        saveLocalDB(localDB);
+
+                        await handleCommandTiming('🔓');
+                        await currentConn.sendMessage(from, { text: '🔓 *تم إيقاف وضع حماية الجروب ضد التبنيد.*' }, { quoted: mek });
+                        return true;
+                    }
+
+                    if (wantsEnableProt) {
+                        pendingGroupProtectionPrompt.delete(protPromptKey);
                         localDB.groupProtection[from] = true;
                         saveLocalDB(localDB);
 
@@ -3686,24 +3705,16 @@ const datelsHandler = {
                         return true;
                     }
 
-                    if (normalizedBody.includes('ايقاف') || normalizedBody.includes('إيقاف') || normalizedBody.includes('تعطيل') || normalizedBody.includes('قفل')) {
-                        localDB.groupProtection[from] = false;
-                        saveLocalDB(localDB);
-
-                        await handleCommandTiming('🔓');
-                        await currentConn.sendMessage(from, { text: '🔓 *تم إيقاف وضع حماية الجروب ضد التبنيد.*' }, { quoted: mek });
-                        return true;
-                    }
-
-                    // عرض الحالة
+                    // عرض الحالة + السماح بالرد مباشرة بـ (تفعيل) أو (ايقاف / ايقاف التشغيل) لمدة دقيقة
+                    pendingGroupProtectionPrompt.set(protPromptKey, Date.now() + 60000);
                     const isProtected = Boolean(localDB.groupProtection[from]);
                     await handleCommandTiming('🛡️');
                     const statusMsg = 
                         `🛡️ *نظام حماية الجروبات ضد التبنيد والتخريب* 🛡️\n\n` +
                         `📊 *الحالة الحالية في هذا الجروب:* ${isProtected ? 'مفعل ومحمي ✅' : 'معطل ❌'}\n\n` +
                         `📌 *للتحكم في الحماية:*\n` +
-                        `• لتشغيل الحماية: *(حماية الجروب تفعيل)* أو *(تشغيل حماية الجروب)* 🛡️\n` +
-                        `• لإيقاف الحماية: *(حماية الجروب ايقاف)* أو *(ايقاف حماية الجروب)* 🔓\n\n` +
+                        `• لتشغيل الحماية: *(حماية الجروب تفعيل)* أو رد بـ *(تفعيل)* 🛡️\n` +
+                        `• لإيقاف الحماية: *(حماية الجروب ايقاف)* أو *(حماية الجروب ايقاف التشغيل)* أو رد بـ *(ايقاف)* 🔓\n\n` +
                         `💡 *الميزات:* مسح الحالات ومنشن الحالات تلقائياً + منع كروت الاتصال + منع الكراش والفيروسات + قفل معلومات الروم للمشرفين.`;
                     await currentConn.sendMessage(from, { text: statusMsg }, { quoted: mek });
                     return true;

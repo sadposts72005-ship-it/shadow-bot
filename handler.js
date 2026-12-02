@@ -250,10 +250,23 @@ function parseControlAction(text, myNames = [], otherNames = []) {
     let raw = normalizeArabic(text.toLowerCase().trim());
     raw = raw.replace(/[!?.،,]/g, '').trim();
 
+    const tokens = raw.split(/\s+/);
+
+    // تجاهل أوامر الميزات والإعدادات (مثل حماية الجروب ايقاف / ايقاف التشغيل / وقف طلبات / وقف مسلم) حتى لا تنيم البوت
+    const featureCommandNouns = [
+        'حمايه', 'الجروب', 'الجروبات', 'الروم', 'الرومات',
+        'الترحيب', 'ترحيب', 'مسلم', 'مصلم', 'الاذان', 'الاذكار', 'اذان', 'اذكار',
+        'طلبات', 'الطلبات', 'تنصيب', 'تليجرام', 'مواعيد', 'المواعيد', 'الوقتيه', 'وقتيه',
+        'كوره', 'التبنيد', 'التشغيل'
+    ];
+    if (tokens.some(t => featureCommandNouns.includes(t)) || raw.includes('ضد التبنيد') || raw.includes('ايقاف التشغيل')) {
+        return null;
+    }
+
     const stopPhrases = ['وضع الخمول', 'ايقاف مؤقت', 'إيقاف مؤقت'];
     const wakePhrases = ['الغاء الخمول', 'إلغاء الخمول'];
 
-    const stopKeywords = ['وقف', 'وقفي', 'ايقاف', 'إيقاف', 'نام', 'نامي', 'خمول'];
+    const stopKeywords = ['وقف', 'وقفي', 'نام', 'نامي', 'خمول'];
     const wakeKeywords = ['شغل', 'شغلي', 'تشغيل', 'اصحي', 'اصحى', 'اصحيي', 'استيقظ', 'قوم', 'قومي', 'اتكلم', 'اتكلمي'];
     const muteKeywords = ['اسكت', 'اسكتي', 'اخرس', 'اخرسي', 'صمت'];
 
@@ -269,7 +282,6 @@ function parseControlAction(text, myNames = [], otherNames = []) {
         }
     }
 
-    const tokens = raw.split(/\s+/);
     const isAll = tokens.includes('الكل') || tokens.includes('الجميع') || ['نامو', 'اصحو', 'شغلو', 'اتكلمو', 'وقفو', 'اسكتو'].includes(raw);
 
     if (!action) {
@@ -309,7 +321,7 @@ function parseControlAction(text, myNames = [], otherNames = []) {
         }
     }
 
-    return { action, target, raw };
+    return { action, target, raw, matchedKw };
 }
 
 const botCounter = {};
@@ -1176,8 +1188,27 @@ export async function handleAllMessages(mek, currentConn) {
             }
         }
 
+        // 💤 فحص الحالة الحالية (صمت / نوم) قبل تنفيذ أي أمر جديد
+        const isCurrentRoomSleeping = botSleepMap.get(roomKey) || false;
+        const isCurrentRoomMuted = botMuteMap.get(roomKey) || false;
+
         // 🎮 [أوامر التحكم الشاملة: وقف / شغل / نام / اصحي / اسكت / اتكلم مع التخصيص بالاسم وعزل البوتات]
         const ctrlAction = parseControlAction(normalizedBody, myNames, otherBotNames);
+
+        // 🤫 إذا كان البوت مكتوماً بأمر (اسكت): لا يرد على أي شيء نهائياً (بما في ذلك اسكت مرة أخرى) إلا (اتكلم) فقط!
+        if (isCurrentRoomMuted) {
+            const isUnmuteTalkCmd = Boolean(
+                ctrlAction &&
+                ctrlAction.action === 'wake' &&
+                ctrlAction.target !== 'other' &&
+                ['اتكلم', 'اتكلمي', 'اتكلمو'].includes(ctrlAction.matchedKw) &&
+                (isSleepOwner || mek.key?.fromMe)
+            );
+            if (!isUnmuteTalkCmd) {
+                return;
+            }
+        }
+
         if (ctrlAction) {
             // لو الأمر موجه لبوت آخر بالتحديد (مثلاً: وقف روما، وبوتنا شادو)، يتجاهله بصمت تام!
             if (ctrlAction.target === 'other') {
@@ -1234,7 +1265,7 @@ export async function handleAllMessages(mek, currentConn) {
                 }
                 await respondWithStrictTiming('🤫', async () => {
                     await currentConn.sendMessage(from, { 
-                        text: `🤫 *أمرك ${masterTitle}! تم كتم صوت بوت (${botName}) بالكامل في ${placeName} فقط.* 🤐\nلن يستجيب لأي شخص أو أي رسالة نهائياً حتى ترسل: *(اتكلم)* أو *(شغل ${botName})* هنا.` 
+                        text: `🤫 *أمرك ${masterTitle}! تم كتم صوت بوت (${botName}) بالكامل في ${placeName} فقط.* 🤐\nلن يستجيب لأي شخص أو أي رسالة نهائياً حتى ترسل: *(اتكلم)* هنا.` 
                     }, { quoted: mek });
                 });
                 return;
@@ -1276,8 +1307,6 @@ export async function handleAllMessages(mek, currentConn) {
         }
 
         // 💤 فحص الإيقاف والصمت التام في هذا الجروب
-        const isCurrentRoomSleeping = botSleepMap.get(roomKey) || false;
-        const isCurrentRoomMuted = botMuteMap.get(roomKey) || false;
         if (isCurrentRoomSleeping || isCurrentRoomMuted) {
             // البوت متوقف/نائم في هذا الجروب تماماً
             // يصمت صمتاً تاماً عن الجميع بدون استثناء (حتى صاحب البوت والحج)
