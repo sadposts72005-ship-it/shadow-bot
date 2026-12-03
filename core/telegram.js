@@ -465,38 +465,53 @@ async function handleTelegramMessage(token, msg) {
             const step5Msg = 
                 `✅ تم اختيار الشخصية: *${personality === 'bad' ? 'قليل الأدب 😈🔥' : 'محترم ومؤدب 😇🤍'}*\n\n` +
                 `👑 *الخطوة 5 من 5: من هو الحج الأساسي (المالك والمتحكم بالبوت الفرعي)؟*\n` +
-                `• اكتب رقم هاتف الحج مع كود الدولة (مثال: \`01129249396\` أو \`201129249396\` أو \`01012345678\`)\n` +
-                `• أو إذا كنت أنت الحج الأساسي اكتب: *(رقمي)* أو *(نفسي)*:`;
+                `1️⃣ *رقم البوت* (+${installSession.targetPhone}) — اكتب *(1)* أو *(رقم البوت)* أو *(رقمي)*\n` +
+                `2️⃣ *رقم تاني* — اكتب *(2)* أو *(رقم تاني)* أو أرسل الرقم التاني مباشرة مع كود الدولة (مثال: \`201012345678\`):`;
             await sendTelegramMessage(token, chatId, step5Msg, { replyTo: msg.message_id });
             return;
         }
 
         // الخطوة 5: تحديد رقم الحج الأساسي واستخراج كود الربط
         if (installSession.step === 5) {
-            let adminPhone = '201129249396';
-            let adminLid = '194961618301016';
+            if (['2', 'رقم تاني', 'رقم ثاني', 'رقم اخر', 'رقم آخر', 'تاني', 'ثاني'].includes(normalizedBody)) {
+                await sendTelegramMessage(
+                    token,
+                    chatId,
+                    `📱 أرسل الآن *الرقم التاني* الذي تريد تعيينه كـ الحج الأساسي مع كود الدولة (مثال: \`201012345678\`):`,
+                    { replyTo: msg.message_id }
+                );
+                return;
+            }
 
-            const isSelf = ['رقمي', 'نفسي', 'انا', 'أنا', 'نفس الرقم', 'حسابي'].includes(normalizedBody);
-            if (isSelf) {
-                adminPhone = '201129249396';
-                adminLid = '194961618301016';
+            let adminPhone = '';
+            let adminLid = '';
+            const db = loadLocalDB();
+
+            const isBotPhoneChoice = ['1', 'رقم البوت', 'رقم البوت نفسه', 'نفس الرقم', 'رقمي', 'نفسي', 'انا', 'أنا', 'حسابي'].includes(normalizedBody);
+            if (isBotPhoneChoice) {
+                adminPhone = cleanPhoneNumber(installSession.targetPhone) || installSession.targetPhone;
             } else {
                 const cleanInput = cleanPhoneNumber(text.replace(/[^0-9]/g, ''));
-                if (cleanInput && cleanInput.length >= 8) {
+                if (cleanInput && cleanInput.length >= 10 && cleanInput.length <= 13) {
                     adminPhone = cleanInput;
-                    const db = loadLocalDB();
-                    if (adminPhone === '201129249396' || adminPhone === '01129249396') {
-                        adminPhone = '201129249396';
-                        adminLid = '194961618301016';
-                    } else if (db?.lidMap && db.lidMap[adminPhone]) {
-                        adminLid = db.lidMap[adminPhone];
-                    } else {
-                        adminLid = '';
-                    }
-                } else if (isHajjShado) {
-                    adminPhone = '201129249396';
-                    adminLid = '194961618301016';
                 }
+            }
+
+            if (!adminPhone) {
+                await sendTelegramMessage(
+                    token,
+                    chatId,
+                    `⚠️ برجاء اختيار *(رقم البوت)* (+${installSession.targetPhone}) أو كتابة *رقم تاني* صحيح مع كود الدولة (مثال: \`201012345678\`)!`,
+                    { replyTo: msg.message_id }
+                );
+                return;
+            }
+
+            if (adminPhone === '201129249396' || adminPhone === '01129249396') {
+                adminPhone = '201129249396';
+                adminLid = '194961618301016';
+            } else if (db?.lidMap && db.lidMap[adminPhone]) {
+                adminLid = db.lidMap[adminPhone];
             }
 
             // ضمان تسجيل رقم الحج المختار في قائمة الحجاج في قاعدة البيانات
