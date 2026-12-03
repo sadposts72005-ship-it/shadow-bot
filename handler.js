@@ -4554,26 +4554,6 @@ export async function handleAllMessages(mek, currentConn) {
             });
             return;
         }
-        // 👑 [أمر مين شادو / من شادو]
-        if (
-            normalizedBody === 'مين شادو' ||
-            normalizedBody === 'من شادو' ||
-            normalizedBody === 'مين هو شادو' ||
-            normalizedBody === 'من هو شادو' ||
-            normalizedBody === 'مين شادو ده' ||
-            normalizedBody === 'من شادو ده' ||
-            normalizedBody === `من ${botName.toLowerCase()}` || 
-            normalizedBody === `مين ${botName.toLowerCase()}`
-        ) {
-            await respondWithStrictTiming('👑', async () => {
-                const shadowInfo = 
-                    `👑 *الحج شادو ده المطور الأساسي للبوت!* ❤️✨\n\n` +
-                    `📱 *وده رقم الحج شادو للتواصل:* 01129249396\n` +
-                    `🔗 *رابط الشات المباشر:* https://wa.me/201129249396`;
-                await currentConn.sendMessage(from, { text: shadowInfo }, { quoted: mek });
-            });
-            return;
-        }
         if (['metzaalsh', 'متزعلش', 'metzaalsh meny', 'خلاص متزعلش'].includes(normalizedBody)) {
             await respondWithStrictTiming('🥺', async () => {
                 await currentConn.sendMessage(from, { text: `خلاص مش زعلان يا قلب ${botName} ❤️🐤` }, { quoted: mek });
