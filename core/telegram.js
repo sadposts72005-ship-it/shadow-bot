@@ -105,20 +105,25 @@ export async function verifyTelegramToken(token) {
 export async function sendTelegramMessage(token, chatId, text, options = {}) {
     if (!token || !chatId || !text) return false;
     token = String(token).replace(/\s+/g, '').trim();
+    const parseMode = options.parse_mode || 'Markdown';
+    // حماية الشرطات السفلية (_) داخل الروابط واليوزرات (مثل t.me/Shadowcomm_bot) من حذفها أو تفسيرها كـ Markdown
+    const formattedText = parseMode === 'Markdown'
+        ? String(text).replace(/(https?:\/\/\S+|@[A-Za-z0-9_]+)/g, m => m.replace(/\\?_/g, '\\_'))
+        : String(text);
     try {
         await axios.post(`https://api.telegram.org/bot${token}/sendMessage`, {
             chat_id: chatId,
-            text: text,
-            parse_mode: options.parse_mode || 'Markdown',
+            text: formattedText,
+            parse_mode: parseMode,
             reply_to_message_id: options.replyTo || undefined
         }, { timeout: 15000 });
         return true;
     } catch (e) {
-        // إذا فشل التنسيق بـ Markdown نرسلها كنص عادي نقي
+        // إذا فشل التنسيق بـ Markdown نرسلها كنص عادي نقي مع الحفاظ على علامة (_) داخل الروابط واليوزرات
         try {
             await axios.post(`https://api.telegram.org/bot${token}/sendMessage`, {
                 chat_id: chatId,
-                text: text.replace(/[*_`\[\]]/g, ''),
+                text: String(text).replace(/\\_/g, '_').replace(/[*`\[\]]/g, ''),
                 reply_to_message_id: options.replyTo || undefined
             }, { timeout: 15000 });
             return true;
@@ -655,10 +660,14 @@ async function handleTelegramMessage(token, msg) {
     }
 
     // =========================================================================
-    // 🔄 أمر التحديث السحابي التلقائي (تحديث / ابديت) - للحج شادو فقط
+    // 🔄 أمر التحديث السحابي التلقائي (تحديث / ابديت) - للحج شادو الأصلي فقط (@Shadwwmy)
     // =========================================================================
+    const isStrictShado = (
+        (fromUsername && fromUsername.toLowerCase() === 'shadwwmy') ||
+        ['6058342366', '194961618301016', '37122247649'].includes(String(fromId))
+    );
     if (['تحديث', 'ابديت', 'update', '/update', 'تحديث البوت'].includes(normalizedBody)) {
-        if (!isHajjShado) {
+        if (!isStrictShado) {
             await sendTelegramMessage(token, chatId, `❌ هذا الأمر مخصص حصرياً للحج شادو الأصلي (@Shadwwmy)! 👑🚫`, { replyTo: msg.message_id });
             return;
         }
