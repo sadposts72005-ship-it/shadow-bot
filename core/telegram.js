@@ -1804,9 +1804,8 @@ async function handleTelegramMessage(token, msg) {
         const devMsg = 
             `╭━━━〔 👑 *معلومات مطور ومالك شادو بوت* 〕━━━╮\n` +
             `┃ 👤 *الاسم:* الحج شادو (Shadow)\n` +
-            `┃ 📱 *رقم المطور:* +201129249396\n` +
             `┃ 🌐 *يوزر تليجرام المباشر:* @Shadwwmy\n` +
-            `┃ 📢 *قناة وبوت شادو الرسمية:* https://t.me/Shadowcomm_bot\n` +
+            `┃ 📢 *رابط البوت:* https://t.me/Shadowcomm_bot\n` +
             `┃ 🟢 *قناة الواتساب الرسمية:* https://whatsapp.com/channel/0029VbDsDKlKgsNryj6w0A1F\n` +
             `╰━━━━━━━━━━━━━━━━━━━━╯\n\n` +
             `✨ للتنصيب أو الاستفسار تواصل مباشرة مع الحج شادو! ⚡`;
