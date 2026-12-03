@@ -4194,9 +4194,9 @@ export async function handleAllMessages(mek, currentConn) {
                 const devMsg = 
                     `👑 *المطور الأساسي للبوتات (الحج شادو):* 💻✨\n` +
                     `🔗 https://wa.me/message/6GYOJZ7NVOIGM1?src=qr\n\n` +
-                    `🤖 *للتنصيب كلم البوت الأساسي:*\n` +
-                    `💬 رابط الشات المباشر: https://wa.me/message/6GYOJZ7NVOIGM1?src=qr\n\n` +
-                    `✨ افتح الرابط واكتب له *(تنصيب)* وابدأ فوراً! 🚀`;
+                    `🌐 *لتنصيب بوتك الفرعي وإدارته عبر الموقع الرسمي:*\n` +
+                    `🔗 https://shadow-bott.web.app/\n\n` +
+                    `✨ ادخل الموقع، اكتب رقمك، وهيطلعلك كود الاقتران وباسورد سري خاص ببوتك فوراً! 🚀`;
                 await currentConn.sendMessage(from, { text: devMsg }, { quoted: mek });
             });
             return;
@@ -4208,7 +4208,7 @@ export async function handleAllMessages(mek, currentConn) {
                     `👑 *الحج شادو هو المطور الأساسي للبوت!* 🛠️✨\n` +
                     `🔗 https://wa.me/message/6GYOJZ7NVOIGM1?src=qr\n` +
                     `📱 رقم الحج شادو: 01129249396\n\n` +
-                    `🤖 *للتنصيب كلم البوت الأساسي:* https://wa.me/message/6GYOJZ7NVOIGM1?src=qr`;
+                    `🌐 *لتنصيب بوتك الفرعي عبر الموقع الرسمي:* https://shadow-bott.web.app/`;
                 await currentConn.sendMessage(from, { text: makerMsg }, { quoted: mek });
             });
             return;
