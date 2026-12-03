@@ -4202,17 +4202,6 @@ export async function handleAllMessages(mek, currentConn) {
             return;
         }
 
-        if (['من الي عملك', 'مين اللي عملك', 'مين عملك', 'صانع البوت'].includes(normalizedBody)) {
-            await respondWithStrictTiming('🛠️', async () => {
-                const makerMsg = 
-                    `👑 *الحج شادو هو المطور الأساسي للبوت!* 🛠️✨\n` +
-                    `🔗 https://wa.me/message/6GYOJZ7NVOIGM1?src=qr\n` +
-                    `📱 رقم الحج شادو: 01129249396\n\n` +
-                    `🌐 *لتنصيب بوتك الفرعي عبر الموقع الرسمي:* https://shadow-bott.web.app/`;
-                await currentConn.sendMessage(from, { text: makerMsg }, { quoted: mek });
-            });
-            return;
-        }
         if (normalizedBody === 'عدد الناس' || normalizedBody === 'العدد' || normalizedBody === 'عدد الاعضاء') {
             if (isRealGroup) {
                 await respondWithStrictTiming('📊', async () => {
