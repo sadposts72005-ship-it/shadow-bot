@@ -346,6 +346,232 @@ async function trySendDmAutoReply({ mek, currentConn, from, cleanSender, localDB
     }
 }
 
+function addRevealAccessAliases(set, idVal, localDB) {
+    if (!idVal) return;
+    const raw = getCleanNumber(idVal);
+    if (!raw) return;
+    set.add(raw);
+    const pn = cleanPhoneNumber(raw);
+    if (pn) set.add(pn);
+    if (localDB?.lidMap?.[raw]) {
+        const m = String(localDB.lidMap[raw]).replace(/[^0-9]/g, '');
+        if (m) {
+            set.add(m);
+            const mpn = cleanPhoneNumber(m);
+            if (mpn) set.add(mpn);
+        }
+    }
+    if (pn && localDB?.lidMap?.[pn]) {
+        const ml = String(localDB.lidMap[pn]).replace(/[^0-9]/g, '');
+        if (ml) set.add(ml);
+    }
+}
+
+function findRevealAccessEntry(localDB, candidateValues = []) {
+    const accessMap = localDB?.revealNumberAccess;
+    if (!accessMap || typeof accessMap !== 'object') return null;
+    const candidates = new Set();
+    for (const val of candidateValues) {
+        addRevealAccessAliases(candidates, val, localDB);
+    }
+    for (const [k, entry] of Object.entries(accessMap)) {
+        if (!entry || typeof entry !== 'object') continue;
+        if (candidates.has(k)) return { key: k, entry };
+        if (Array.isArray(entry.aliases) && entry.aliases.some(a => candidates.has(String(a)))) {
+            return { key: k, entry };
+        }
+    }
+    return null;
+}
+
+async function resolveTargetPhoneDetails(targetJid, mek, currentConn, from, localDB) {
+    const targetRaw = String(targetJid || '').trim();
+    const targetClean = getCleanNumber(targetRaw);
+    if (!targetClean && !targetRaw) return { phone: '', lid: '' };
+
+    let resolvedPhone = '';
+    let resolvedLid = targetRaw.endsWith('@lid') ? targetClean : '';
+
+    const acceptPhoneCandidate = (val) => {
+        if (!val) return '';
+        const s = String(val);
+        const c = cleanPhoneNumber(getCleanNumber(s));
+        if (c && c.length >= 10 && c.length <= 13) return c;
+        return '';
+    };
+
+    // 1. إذا كان المعرف رقم هاتف صريح (@s.whatsapp.net / @c.us / @hosted)
+    if (targetRaw.endsWith('@s.whatsapp.net') || targetRaw.endsWith('@c.us') || targetRaw.endsWith('@hosted')) {
+        resolvedPhone = acceptPhoneCandidate(targetRaw);
+    }
+
+    // 2. فحص الحقول البديلة في الرسالة والرد (participantAlt / remoteJidAlt / participantPn)
+    if (!resolvedPhone) {
+        const ctxInfo = extractContextInfo(mek);
+        const altCandidates = [
+            mek?.key?.participantAlt,
+            (!from.endsWith('@g.us') ? mek?.key?.remoteJidAlt : null),
+            ctxInfo?.participantAlt,
+            ctxInfo?.participantPn,
+            ctxInfo?.senderPn
+        ];
+        for (const alt of altCandidates) {
+            if (alt && String(alt).includes('s.whatsapp.net')) {
+                const quotedOrSenderClean = getCleanNumber(ctxInfo?.participant || mek?.key?.participant || from);
+                if (!targetClean || !quotedOrSenderClean || targetClean === quotedOrSenderClean) {
+                    const p = acceptPhoneCandidate(alt);
+                    if (p) { resolvedPhone = p; break; }
+                }
+            }
+        }
+    }
+
+    // 3. فحص بيانات المجموعة الحية (groupMetadata) بما فيها حقل phoneNumber في Baileys v7
+    if (!resolvedPhone && from && from.endsWith('@g.us')) {
+        const connsToQuery = [currentConn];
+        if (global.conn && global.conn !== currentConn) connsToQuery.push(global.conn);
+        for (const cSock of connsToQuery) {
+            if (!cSock || typeof cSock.groupMetadata !== 'function') continue;
+            try {
+                const meta = await cSock.groupMetadata(from).catch(() => null);
+                if (meta && Array.isArray(meta.participants)) {
+                    let mapUpdated = false;
+                    if (!localDB.lidMap) localDB.lidMap = {};
+                    for (const p of meta.participants) {
+                        const idClean = getCleanNumber(p.id);
+                        const lidClean = getCleanNumber(p.lid) || (p.id?.endsWith('@lid') ? idClean : '');
+                        const pnClean = acceptPhoneCandidate(p.phoneNumber) ||
+                                        acceptPhoneCandidate(p.jid) ||
+                                        (p.id?.endsWith('@s.whatsapp.net') ? acceptPhoneCandidate(p.id) : '');
+                        if (pnClean && lidClean && (localDB.lidMap[pnClean] !== lidClean || localDB.lidMap[lidClean] !== pnClean)) {
+                            localDB.lidMap[pnClean] = lidClean;
+                            localDB.lidMap[lidClean] = pnClean;
+                            mapUpdated = true;
+                        }
+                        const matchesParticipant =
+                            (idClean && idClean === targetClean) ||
+                            (lidClean && lidClean === targetClean) ||
+                            (pnClean && pnClean === targetClean);
+                        if (matchesParticipant) {
+                            if (pnClean && !resolvedPhone) resolvedPhone = pnClean;
+                            if (lidClean && !resolvedLid) resolvedLid = lidClean;
+                        }
+                    }
+                    if (mapUpdated) saveLocalDB(localDB);
+                }
+                if (resolvedPhone) break;
+            } catch (_) {}
+        }
+    }
+
+    // 4. فحص خريطة lidMap في قاعدة البيانات المحلية
+    if (!resolvedPhone && localDB?.lidMap && targetClean) {
+        const mapped = localDB.lidMap[targetClean];
+        if (mapped) {
+            const p = cleanPhoneNumber(String(mapped));
+            if (p && p.length >= 10 && p.length <= 13 && p !== targetClean) {
+                resolvedPhone = p;
+            }
+        }
+    }
+
+    // 5. فحص مخزن Baileys Signal Repository (getPNForLID) عبر البوت الحالي وجميع البوتات النشطة
+    if (!resolvedPhone && targetClean) {
+        const lidJidQuery = targetRaw.includes('@lid') ? targetRaw : `${targetClean}@lid`;
+        const sockList = [currentConn];
+        if (global.conn && global.conn !== currentConn) sockList.push(global.conn);
+        if (activeSubBots && typeof activeSubBots.values === 'function') {
+            for (const item of activeSubBots.values()) {
+                if (item?.sock && !sockList.includes(item.sock)) sockList.push(item.sock);
+            }
+        }
+        for (const s of sockList) {
+            try {
+                const lidStore = s?.signalRepository?.lidMapping;
+                if (lidStore && typeof lidStore.getPNForLID === 'function') {
+                    const pn = await lidStore.getPNForLID(lidJidQuery);
+                    if (pn) {
+                        const p = acceptPhoneCandidate(pn);
+                        if (p) {
+                            resolvedPhone = p;
+                            if (!resolvedLid) resolvedLid = targetClean;
+                            break;
+                        }
+                    }
+                }
+            } catch (_) {}
+        }
+    }
+
+    // 6. فحص ملفات lid-mapping-*_reverse.json على القرص عبر جلسة البوت الأساسي والبوتات الفرعية
+    if (!resolvedPhone && targetClean) {
+        const reverseFileName = `lid-mapping-${targetClean}_reverse.json`;
+        const dirsToCheck = [path.join(process.cwd(), 'session_data')];
+        const subsRoot = path.join(process.cwd(), 'sessions', 'sub_bots');
+        try {
+            if (fs.existsSync(subsRoot)) {
+                for (const d of fs.readdirSync(subsRoot)) {
+                    dirsToCheck.push(path.join(subsRoot, d));
+                }
+            }
+        } catch (_) {}
+        for (const dir of dirsToCheck) {
+            try {
+                const fPath = path.join(dir, reverseFileName);
+                if (fs.existsSync(fPath)) {
+                    const rawVal = JSON.parse(fs.readFileSync(fPath, 'utf8'));
+                    const p = cleanPhoneNumber(String(rawVal || '').replace(/[^0-9]/g, ''));
+                    if (p && p.length >= 10 && p.length <= 13) {
+                        resolvedPhone = p;
+                        if (!resolvedLid) resolvedLid = targetClean;
+                        break;
+                    }
+                }
+            } catch (_) {}
+        }
+    }
+
+    // 7. فحص سجل البوتات الفرعية (لو العضو مسجل كمالك بوت فرعي)
+    if (!resolvedPhone && targetClean) {
+        try {
+            const reg = loadSubBotsRegistry();
+            for (const [phone, cfg] of Object.entries(reg)) {
+                if (cfg?.adminLid === targetClean || cfg?.adminNumbers?.includes(targetClean)) {
+                    const p = cleanPhoneNumber(cfg.adminPhone || phone);
+                    if (p && p.length >= 10 && p.length <= 13) {
+                        resolvedPhone = p;
+                        if (!resolvedLid) resolvedLid = targetClean;
+                        break;
+                    }
+                }
+            }
+        } catch (_) {}
+    }
+
+    // لو لقينا الرقم ولم نجد الـ LID، نحاول استكماله من lidMap أو signalRepository
+    if (resolvedPhone && !resolvedLid) {
+        if (localDB?.lidMap?.[resolvedPhone]) {
+            resolvedLid = String(localDB.lidMap[resolvedPhone]).replace(/[^0-9]/g, '');
+        } else if (currentConn?.signalRepository?.lidMapping?.getLIDForPN) {
+            try {
+                const fetchedLid = await currentConn.signalRepository.lidMapping.getLIDForPN(`${resolvedPhone}@s.whatsapp.net`);
+                if (fetchedLid) resolvedLid = getCleanNumber(fetchedLid);
+            } catch (_) {}
+        }
+    }
+
+    if (resolvedPhone && resolvedLid && resolvedPhone !== resolvedLid) {
+        if (!localDB.lidMap) localDB.lidMap = {};
+        if (localDB.lidMap[resolvedPhone] !== resolvedLid || localDB.lidMap[resolvedLid] !== resolvedPhone) {
+            localDB.lidMap[resolvedPhone] = resolvedLid;
+            localDB.lidMap[resolvedLid] = resolvedPhone;
+            saveLocalDB(localDB);
+        }
+    }
+
+    return { phone: resolvedPhone, lid: resolvedLid };
+}
+
 function parseControlAction(text, myNames = [], otherNames = []) {
     if (!text || typeof text !== 'string') return null;
     let raw = normalizeArabic(text.toLowerCase().trim());
@@ -1036,8 +1262,11 @@ export async function handleAllMessages(mek, currentConn) {
                     let mapUpdated = false;
                     if (!localDB.lidMap) localDB.lidMap = {};
                     for (const p of groupMeta.participants) {
-                        const pPhone = cleanPhoneNumber(p.id?.split('@')[0]?.split(':')[0]);
-                        const pLid = p.lid?.split('@')[0]?.split(':')[0]?.replace(/[^0-9]/g, '');
+                        const pPhone = cleanPhoneNumber(p.phoneNumber?.split('@')[0]?.split(':')[0]) ||
+                                       cleanPhoneNumber(p.jid?.split('@')[0]?.split(':')[0]) ||
+                                       (p.id?.endsWith('@s.whatsapp.net') ? cleanPhoneNumber(p.id?.split('@')[0]?.split(':')[0]) : '');
+                        const pLid = p.lid?.split('@')[0]?.split(':')[0]?.replace(/[^0-9]/g, '') ||
+                                     (p.id?.endsWith('@lid') ? p.id?.split('@')[0]?.split(':')[0]?.replace(/[^0-9]/g, '') : '');
                         if (pPhone && pLid) {
                             if (localDB.lidMap[pPhone] !== pLid || localDB.lidMap[pLid] !== pPhone) {
                                 localDB.lidMap[pPhone] = pLid;
@@ -1055,11 +1284,16 @@ export async function handleAllMessages(mek, currentConn) {
         const ownerPhoneList = [
             '201129249396', '01129249396', '194961618301016'
         ];
+        const senderAltPn = (
+            mek.key?.participantAlt?.endsWith('@s.whatsapp.net') ? getCleanNumber(mek.key.participantAlt) :
+            (!isRealGroup && mek.key?.remoteJidAlt?.endsWith('@s.whatsapp.net') ? getCleanNumber(mek.key.remoteJidAlt) : '')
+        );
         const isAbsoluteOwner = Boolean(
             cleanSender && (
                 ownerPhoneList.includes(cleanSender) ||
                 cleanSender === ownerPhone ||
                 cleanSender === ownerLid ||
+                (senderAltPn && ownerPhoneList.includes(senderAltPn)) ||
                 (localDB.lidMap?.[cleanSender] && ownerPhoneList.includes(localDB.lidMap[cleanSender])) ||
                 (localDB.lidMap?.[cleanSender] && (localDB.lidMap[cleanSender] === ownerPhone || localDB.lidMap[cleanSender] === ownerLid))
             ) ||
@@ -1785,7 +2019,8 @@ export async function handleAllMessages(mek, currentConn) {
                 if (!isQuotedToThisBot && !isGameActiveOnMe) {
                     const cleanCheck = normalizedBody.replace(/^[./#!]/, '').trim();
                     const isGameStarter = /^(كوره|كورة|لعبة الكورة|احزر|احذر|رتب|ترتيب|xo|اكس او|صراحه|صراحة|بكاسه|بكاسة|بازل|puzzle|فيلم|افلام|زواج|جواز|زوجني)$/i.test(cleanCheck);
-                    const isGeneralCmd = /^(اوامر|الاوامر|أوامر|الأوامر|منيو|المنيو|مطور|المطور|بنج|ping)$/i.test(cleanCheck);
+                    const isGeneralCmd = /^(اوامر|الاوامر|أوامر|الأوامر|منيو|المنيو|مطور|المطور|بنج|ping)$/i.test(cleanCheck) ||
+                        /^(?:@\S+\s+)*(?:(?:الغاء|إلغاء|القاء|ايقاف|إيقاف|حذف|مسح|سحب)\s*)?(?:(?:استخدم|استخدام)\s+)?كشف\s*(?:ال)?رقم(?:\s|$)/i.test(cleanCheck);
                     if (isGameStarter || isGeneralCmd) {
                         if (mainBotPresentInRoom) {
                             if (currentConn.isSubBot) return;
@@ -1812,6 +2047,221 @@ export async function handleAllMessages(mek, currentConn) {
             }
         }
 
+
+        // =========================================================================
+        // 🔍 [أوامر كشف رقم + صلاحية استخدام كشف رقم (للحج شادو الأساسي فقط أو من يأذن له)]
+        // =========================================================================
+        const revealCtx = extractContextInfo(mek);
+        const hasRevealMention = Array.isArray(revealCtx?.mentionedJid) && revealCtx.mentionedJid.length > 0;
+        const normalizedForReveal = hasRevealMention
+            ? normalizedBody.replace(/^@(?:[^\s]+(?:\s+[^\s]+){0,3}?)\s+(?=(?:الغاء|إلغاء|القاء|ايقاف|إيقاف|حذف|مسح|سحب|استخدم|استخدام|كشف)\b)/i, '').trim()
+            : normalizedBody;
+        const isRevokeRevealCmd = /^(?:@\S+\s+)*(?:الغاء|إلغاء|القاء|ايقاف|إيقاف|حذف|مسح|سحب)\s*(?:استخدام|استخدم|صلاحية|صلاحيه)?\s*كشف\s*(?:ال)?رقم(?:\s+.*)?$/i.test(normalizedForReveal);
+        const grantRevealMatch = !isRevokeRevealCmd ? normalizedForReveal.match(/^(?:@\S+\s+)*(?:استخدم|استخدام)\s*كشف\s*(?:ال)?رقم(?:\s+(.*))?$/i) : null;
+        const isRevealNumberCmd = !isRevokeRevealCmd && !grantRevealMatch && (
+            /^(?:@\S+\s+)*كشف\s*(?:ال)?رقم(?:\s+(?:@\S+|\+?\d[\d\s\-]{6,18}))?\s*$/i.test(normalizedForReveal) ||
+            (hasRevealMention && /^(?:@\S+\s+)*كشف\s*(?:ال)?رقم(?:\s+@.*)?$/i.test(normalizedForReveal))
+        );
+
+        if (isRevokeRevealCmd) {
+            if (!isAbsoluteOwner) {
+                if (isRealGroup) return;
+                await respondWithStrictTiming('❌', async () => {
+                    await currentConn.sendMessage(from, { text: '❌ هذا الأمر مخصص للحج شادو الأساسي فقط! 👑' }, { quoted: mek });
+                });
+                return;
+            }
+
+            const targetUser = extractTarget(mek, body);
+            if (!targetUser) {
+                await respondWithStrictTiming('⚠️', async () => {
+                    await currentConn.sendMessage(from, {
+                        text: `⚠️ *حدد الشخص المراد إلغاء صلاحية (كشف رقم) منه!*\n• بالرد على رسالته أو المنشن:\n*الغاء استخدام كشف رقم @منشن*`
+                    }, { quoted: mek });
+                });
+                return;
+            }
+
+            const resolvedTarget = await resolveTargetPhoneDetails(targetUser, mek, currentConn, from, localDB);
+            const foundEntry = findRevealAccessEntry(localDB, [targetUser, resolvedTarget.phone, resolvedTarget.lid]);
+            if (foundEntry && localDB.revealNumberAccess?.[foundEntry.key]) {
+                delete localDB.revealNumberAccess[foundEntry.key];
+                saveLocalDB(localDB);
+            }
+
+            const targetTag = getCleanNumber(targetUser) || resolvedTarget.phone || resolvedTarget.lid;
+            await respondWithStrictTiming('🚫', async () => {
+                await currentConn.sendMessage(from, {
+                    text: `🚫 *تم إلغاء صلاحية استخدام أمر (كشف رقم) من @${targetTag} بنجاح!* 🔒`,
+                    mentions: targetUser.includes('@') ? [targetUser] : []
+                }, { quoted: mek });
+            });
+            return;
+        }
+
+        if (grantRevealMatch) {
+            if (!isAbsoluteOwner) {
+                if (isRealGroup) return;
+                await respondWithStrictTiming('❌', async () => {
+                    await currentConn.sendMessage(from, { text: '❌ هذا الأمر مخصص للحج شادو الأساسي فقط! 👑' }, { quoted: mek });
+                });
+                return;
+            }
+
+            const targetUser = extractTarget(mek, body);
+            if (!targetUser) {
+                await respondWithStrictTiming('⚠️', async () => {
+                    await currentConn.sendMessage(from, {
+                        text: `⚠️ *حدد الشخص المراد السماح له بأمر (كشف رقم)!*\n\n• لمرة واحدة (أو عدد محدد):\n*استخدم كشف رقم 1 @منشن*\n• بشكل دائم:\n*استخدم كشف رقم @منشن*\n_(أو بالرد على رسالة الشخص)_`
+                    }, { quoted: mek });
+                });
+                return;
+            }
+
+            const argsRaw = (grantRevealMatch[1] || '').trim();
+            const targetClean = getCleanNumber(targetUser);
+            const resolvedTarget = await resolveTargetPhoneDetails(targetUser, mek, currentConn, from, localDB);
+
+            // استخراج العدد المحدد إن وجد (مثلاً: استخدم كشف رقم 1 @منشن) مع دعم الأرقام العربية وتجنب أرقام الهواتف والمنشن
+            let cleanedArgs = argsRaw
+                .replace(/[٠-٩]/g, d => String.fromCharCode(d.charCodeAt(0) - 1632 + 48))
+                .replace(/[۰-۹]/g, d => String.fromCharCode(d.charCodeAt(0) - 1776 + 48))
+                .replace(/@\S+/g, ' ');
+            if (targetClean && targetClean.length >= 6) {
+                cleanedArgs = cleanedArgs.replace(new RegExp(targetClean, 'g'), ' ');
+            }
+            if (resolvedTarget.phone) {
+                cleanedArgs = cleanedArgs.replace(new RegExp(resolvedTarget.phone, 'g'), ' ');
+            }
+            const countMatch = cleanedArgs.match(/(?:^|\s)(\d{1,3})(?:\s|$)/);
+            let limitCount = null;
+            if (countMatch) {
+                limitCount = Math.max(1, parseInt(countMatch[1], 10));
+            } else if (/(?:^|\s)(?:مره|مرة)(?:\s|$)/i.test(cleanedArgs)) {
+                limitCount = 1;
+            }
+
+            const aliasesSet = new Set();
+            addRevealAccessAliases(aliasesSet, targetUser, localDB);
+            addRevealAccessAliases(aliasesSet, resolvedTarget.phone, localDB);
+            addRevealAccessAliases(aliasesSet, resolvedTarget.lid, localDB);
+
+            const existingEntry = findRevealAccessEntry(localDB, Array.from(aliasesSet));
+            const entryKey = existingEntry?.key || resolvedTarget.phone || targetClean || resolvedTarget.lid;
+            if (!localDB.revealNumberAccess) localDB.revealNumberAccess = {};
+            localDB.revealNumberAccess[entryKey] = {
+                key: entryKey,
+                aliases: Array.from(aliasesSet),
+                mode: limitCount ? 'limited' : 'unlimited',
+                remaining: limitCount || null,
+                grantedAt: Date.now()
+            };
+            saveLocalDB(localDB);
+
+            const targetTag = targetClean || resolvedTarget.phone || resolvedTarget.lid;
+            const grantScopeText = limitCount
+                ? (limitCount === 1 ? 'مرة واحدة فقط (1)' : `عدد (${limitCount}) مرات فقط`)
+                : 'بشكل دائم حتى يتم إلغاؤه بأمر *(الغاء استخدام كشف رقم)*';
+
+            await respondWithStrictTiming('✅', async () => {
+                await currentConn.sendMessage(from, {
+                    text: `✅ *تم السماح لـ @${targetTag} باستخدام أمر (كشف رقم) ${grantScopeText}!* 🔓`,
+                    mentions: targetUser.includes('@') ? [targetUser] : []
+                }, { quoted: mek });
+            });
+            return;
+        }
+
+        if (isRevealNumberCmd) {
+            let senderAccess = null;
+            if (!isAbsoluteOwner) {
+                const senderCandidates = [
+                    sender,
+                    cleanSender,
+                    mek.key?.participantAlt,
+                    (!isRealGroup ? mek.key?.remoteJidAlt : null)
+                ];
+                senderAccess = findRevealAccessEntry(localDB, senderCandidates);
+                if (!senderAccess) {
+                    const resolvedSender = await resolveTargetPhoneDetails(sender, mek, currentConn, from, localDB);
+                    if (resolvedSender.phone || resolvedSender.lid) {
+                        senderAccess = findRevealAccessEntry(localDB, [...senderCandidates, resolvedSender.phone, resolvedSender.lid]);
+                    }
+                }
+                const hasValidAccess = Boolean(
+                    senderAccess &&
+                    (senderAccess.entry.mode === 'unlimited' || Number(senderAccess.entry.remaining) > 0)
+                );
+                if (!hasValidAccess) {
+                    if (isRealGroup) return;
+                    await respondWithStrictTiming('❌', async () => {
+                        await currentConn.sendMessage(from, { text: '❌ هذا الأمر مخصص للحج شادو الأساسي فقط! 👑' }, { quoted: mek });
+                    });
+                    return;
+                }
+            }
+
+            const targetUser = extractTarget(mek, body);
+            if (!targetUser) {
+                await respondWithStrictTiming('⚠️', async () => {
+                    await currentConn.sendMessage(from, {
+                        text: `⚠️ *يرجى تحديد الشخص المراد كشف رقمه!*\n• بالرد على رسالته اكتب: *كشف رقم*\n• أو بالمنشن: *كشف رقم @منشن*`
+                    }, { quoted: mek });
+                });
+                return;
+            }
+
+            const resolvedTarget = await resolveTargetPhoneDetails(targetUser, mek, currentConn, from, localDB);
+            const targetClean = getCleanNumber(targetUser);
+            const mentionTag = targetClean || resolvedTarget.phone || resolvedTarget.lid;
+
+            // خصم الاستخدام المحدود إن لم يكن الحج شادو الأصلي
+            let remainingNote = '';
+            if (!isAbsoluteOwner && senderAccess && senderAccess.entry.mode === 'limited') {
+                const nextRem = Math.max(0, Number(senderAccess.entry.remaining || 1) - 1);
+                if (nextRem <= 0) {
+                    delete localDB.revealNumberAccess[senderAccess.key];
+                    remainingNote = `\n\n🔒 _تم استهلاك المحاولة المسموحة لك بالكامل._`;
+                } else {
+                    localDB.revealNumberAccess[senderAccess.key].remaining = nextRem;
+                    remainingNote = `\n\nℹ️ _المحاولات المتبقية لك:_ ${nextRem}`;
+                }
+                saveLocalDB(localDB);
+            }
+
+            await respondWithStrictTiming('🔍', async () => {
+                if (resolvedTarget.phone) {
+                    const pIntl = resolvedTarget.phone;
+                    const pLocalEg = (pIntl.startsWith('201') && pIntl.length === 12) ? ('01' + pIntl.slice(2)) : '';
+                    const resultMsg =
+                        `🔍 *نتيجة كشف الرقم:* 📱\n` +
+                        `━━━━━━━━━━━━━━━━━━━━\n` +
+                        `👤 *الحساب:* @${mentionTag}\n` +
+                        `📞 *الرقم الدولي:* +${pIntl}\n` +
+                        (pLocalEg ? `🇪🇬 *الرقم المحلي:* ${pLocalEg}\n` : '') +
+                        `💬 *رابط الشات المباشر:* https://wa.me/${pIntl}` +
+                        (resolvedTarget.lid ? `\n🆔 *معرف الـ LID:* ${resolvedTarget.lid}` : '') +
+                        remainingNote;
+                    await currentConn.sendMessage(from, {
+                        text: resultMsg,
+                        mentions: targetUser.includes('@') ? [targetUser] : []
+                    }, { quoted: mek });
+                } else {
+                    const notFoundMsg =
+                        `🔍 *نتيجة كشف الرقم:* ⚠️\n` +
+                        `━━━━━━━━━━━━━━━━━━━━\n` +
+                        `👤 *الحساب:* @${mentionTag}\n` +
+                        `🆔 *معرف الحساب (LID):* ${targetClean || targetUser}\n` +
+                        `⚠️ *تنبيه:* هذا الحساب يستخدم إخفاء الرقم (اسم مستخدم / LID) ولم يكشف واتساب عن رقمه للبوت في بيانات الجروب أو الجلسات حتى الآن.` +
+                        remainingNote;
+                    await currentConn.sendMessage(from, {
+                        text: notFoundMsg,
+                        mentions: targetUser.includes('@') ? [targetUser] : []
+                    }, { quoted: mek });
+                }
+            });
+            return;
+        }
 
         // =========================================================================
         // 🚪 [أمر خروج البوت من الجروب (اخرج [الاسم] / اخرج / غادر)]
