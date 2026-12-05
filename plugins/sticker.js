@@ -455,26 +455,30 @@ export async function handleStickerCommand(mek, currentConn, rawBody) {
         const body = rawBody || '';
         const normalized = normalizeArabic(body.trim().toLowerCase());
 
-        // فحص هل النص يمثل أمر استيكر صوت (الجديد)
+        // فحص هل النص يمثل أمر استيكر صوت أو استيكر فيديو (بدون صوت)
         const isSoundStickerCmd = /^(?:استيكر\s*صوت|استيكر\s*بالصوت|ستيكر\s*صوت|ستيكر\s*بالصوت|ملصق\s*صوت|ملصق\s*بالصوت|sound\s*sticker|sticker\s*sound)(\s|$)/i.test(normalized);
+        const isVideoStickerCmd = !isSoundStickerCmd && /^(?:استيكر\s*فيديو|ستيكر\s*فيديو|ملصق\s*فيديو|فيديو\s*استيكر|video\s*sticker|sticker\s*video)(\s|$)/i.test(normalized);
 
         // فحص هل النص يمثل أمر استيكر عادي أو سرقة وتعديل حقوق
-        const isStickerCmd = /^(?:استيكر|ستيكر|ملصق|sticker|s|سرق[هة]|اسرق|تعديل\s*(?:حقوق|حقيق)(?:\s*استيكر)?|استيكر\s*(?:حقوق|حقيق)|ستيكر\s*(?:حقوق|حقيق)|سرقة\s*استيكر|سرقة\s*الاستيكر|سرقه\s*استيكر|سرقه\s*الاستيكر)(\s|$)/i.test(normalized);
+        const isStickerCmd = !isSoundStickerCmd && !isVideoStickerCmd && /^(?:استيكر|ستيكر|ملصق|sticker|s|سرق[هة]|اسرق|تعديل\s*(?:حقوق|حقيق)(?:\s*استيكر)?|استيكر\s*(?:حقوق|حقيق)|ستيكر\s*(?:حقوق|حقيق)|سرقة\s*استيكر|سرقة\s*الاستيكر|سرقه\s*استيكر|سرقه\s*الاستيكر)(\s|$)/i.test(normalized);
 
-        if (!isSoundStickerCmd && !isStickerCmd) return false;
+        if (!isSoundStickerCmd && !isVideoStickerCmd && !isStickerCmd) return false;
 
         const from = mek.key?.remoteJid || mek.chat;
         if (!from) return false;
 
         // ══════════════════════════════════════════════════════════════════
-        // 🔊 [مسار أمر استيكر صوت - تحويل الفيديو إلى استيكر متحرك مع الصوت الأصلي]
+        // 🔊🎬 [مسار أوامر استيكر صوت / استيكر فيديو - تحويل كامل مدة الفيديو إلى استيكر متحرك]
         // ══════════════════════════════════════════════════════════════════
-        if (isSoundStickerCmd) {
+        if (isSoundStickerCmd || isVideoStickerCmd) {
             let customAuthor = null;
-            const matchSoundRights = body.match(/^(?:استيكر|ستيكر|ملصق)\s*(?:صوت|بالصوت)\s*(?:حقوق|حقيق|حقوقه|حقوقي|حقوقها)?\s*[:\-]?\s*(.+)$/i);
-            if (matchSoundRights && matchSoundRights[1]) {
-                const parsed = matchSoundRights[1].trim();
-                if (parsed && !/^(حقوق|حقوقه|حقوقي|صوت|بالصوت)$/i.test(parsed)) {
+            const rightsPattern = isSoundStickerCmd
+                ? /^(?:استيكر|ستيكر|ملصق)\s*(?:صوت|بالصوت)\s*(?:حقوق|حقيق|حقوقه|حقوقي|حقوقها)?\s*[:\-]?\s*(.+)$/i
+                : /^(?:(?:استيكر|ستيكر|ملصق)\s*فيديو|فيديو\s*استيكر)\s*(?:حقوق|حقيق|حقوقه|حقوقي|حقوقها)?\s*[:\-]?\s*(.+)$/i;
+            const matchVideoRights = body.match(rightsPattern);
+            if (matchVideoRights && matchVideoRights[1]) {
+                const parsed = matchVideoRights[1].trim();
+                if (parsed && !/^(حقوق|حقوقه|حقوقي|صوت|بالصوت|فيديو)$/i.test(parsed)) {
                     customAuthor = parsed;
                 }
             }
@@ -491,21 +495,29 @@ export async function handleStickerCommand(mek, currentConn, rawBody) {
                 await delay(1500);
                 await currentConn.sendMessage(from, { react: { text: '💡', key: mek.key } }).catch(() => {});
                 await delay(1500);
-                const soundGuideMsg = `🔊 *طريقة عمل استيكر بصوت:* ✨\n\n` +
-                                     `1️⃣ ابعت مقطع فيديو قصير واكتب في الكابشن: *استيكر صوت* 🎥\n` +
-                                     `2️⃣ أو اعمل ريبلاي (رد) على أي فيديو واكتب: *استيكر صوت* 💬\n\n` +
-                                     `🏷️ *عايز تكتب اسمك في الحقوق تحت شادو بوت؟*\n` +
-                                     `اكتب: *استيكر صوت حقوق [اسمك]*\n` +
-                                     `💡 _مثال:_ *استيكر صوت حقوق شادو* 👑`;
-                await currentConn.sendMessage(from, { text: soundGuideMsg }, { quoted: mek });
+                const guideMsg = isSoundStickerCmd
+                    ? `🔊 *طريقة عمل استيكر بصوت:* ✨\n\n` +
+                      `1️⃣ ابعت فيديو واكتب في الكابشن: *استيكر صوت* 🎥\n` +
+                      `2️⃣ أو اعمل ريبلاي (رد) على أي فيديو واكتب: *استيكر صوت* 💬\n\n` +
+                      `🏷️ *عايز تكتب اسمك في الحقوق تحت شادو بوت؟*\n` +
+                      `اكتب: *استيكر صوت حقوق [اسمك]*\n` +
+                      `💡 _مثال:_ *استيكر صوت حقوق شادو* 👑`
+                    : `🎬 *طريقة عمل استيكر فيديو متحرك (بدون صوت):* ✨\n\n` +
+                      `1️⃣ ابعت فيديو واكتب في الكابشن: *استيكر فيديو* 🎥\n` +
+                      `2️⃣ أو اعمل ريبلاي (رد) على أي فيديو واكتب: *استيكر فيديو* 💬\n\n` +
+                      `🏷️ *عايز تكتب اسمك في الحقوق تحت شادو بوت؟*\n` +
+                      `اكتب: *استيكر فيديو حقوق [اسمك]*\n` +
+                      `💡 _مثال:_ *استيكر فيديو حقوق شادو* 👑`;
+                await currentConn.sendMessage(from, { text: guideMsg }, { quoted: mek });
                 return true;
             }
 
             if (mediaObj.type !== 'video') {
                 await delay(1000);
                 await currentConn.sendMessage(from, { react: { text: '⚠️', key: mek.key } }).catch(() => {});
+                const cmdLabel = isSoundStickerCmd ? 'استيكر صوت' : 'استيكر فيديو';
                 await currentConn.sendMessage(from, { 
-                    text: `⚠️ *أمر استيكر صوت مخصص للفيديوهات فقط* لاستخراج الصوت منها.\n` +
+                    text: `⚠️ *أمر ${cmdLabel} مخصص للفيديوهات فقط.*\n` +
                           `💡 لتحويل الصورة أو الاستيكر العادي اكتب: *استيكر* 🖼️` 
                 }, { quoted: mek });
                 return true;
@@ -514,11 +526,11 @@ export async function handleStickerCommand(mek, currentConn, rawBody) {
             await delay(1500);
             await currentConn.sendMessage(from, { react: { text: '⏳', key: mek.key } }).catch(() => {});
 
-            // تحويل الفيديو إلى استيكر متحرك واستخراج الصوت بالمدة الكاملة للفيديو دون قص
+            // تحويل الفيديو إلى استيكر متحرك بالمدة الكاملة للفيديو دون قص (مع الصوت لأمر استيكر صوت فقط)
             const videoDurSec = Number(mediaObj.seconds || 0);
             const [webpBuf, audioBuf] = await Promise.all([
                 convertVideoToWebp(mediaObj.buffer, { fullDuration: true, durationSec: videoDurSec }),
-                convertVideoToAudio(mediaObj.buffer, { fullDuration: true })
+                isSoundStickerCmd ? convertVideoToAudio(mediaObj.buffer, { fullDuration: true }) : Promise.resolve(null)
             ]);
 
             if (!webpBuf) {
@@ -532,9 +544,9 @@ export async function handleStickerCommand(mek, currentConn, rawBody) {
 
             await delay(1500);
 
-            // إرسال الاستيكر نفسه مدمجاً به الصوت الأصلي بالمدة الكاملة
+            // إرسال الاستيكر بالصوت المدمج لأمر (استيكر صوت)، أو استيكر متحرك صامت لأمر (استيكر فيديو)
             let sentSuccessfully = false;
-            if (audioBuf && audioBuf.length > 0 && typeof currentConn.waUploadToServer === 'function' && typeof currentConn.relayMessage === 'function') {
+            if (isSoundStickerCmd && audioBuf && audioBuf.length > 0 && typeof currentConn.waUploadToServer === 'function' && typeof currentConn.relayMessage === 'function') {
                 try {
                     const audioMediaPayload = {
                         audio: audioBuf,
@@ -576,7 +588,7 @@ export async function handleStickerCommand(mek, currentConn, rawBody) {
                 }
             }
 
-            // في حال عدم توفر الصوت أو فشل التغليف المركب، يتم إرسال الاستيكر بشكل اعتيادي
+            // الإرسال الاعتيادي للاستيكر المتحرك (لأمر استيكر فيديو أو عند تعذر تغليف الصوت)
             if (!sentSuccessfully) {
                 await currentConn.sendMessage(from, { sticker: stampedSticker }, { quoted: mek });
             }
