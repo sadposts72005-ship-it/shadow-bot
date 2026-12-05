@@ -245,7 +245,7 @@ function isStatusOrStatusMention(mek, mObj) {
     return false;
 }
 
-const TWELVE_HOURS_MS = 12 * 60 * 60 * 1000;
+const ONE_HOUR_MS = 1 * 60 * 60 * 1000;
 
 function syncSubBotDmAutoReply(currentConn, subBotConfig, myNumber, replyTextOrNull) {
     if (!currentConn?.isSubBot || !subBotConfig) return;
@@ -269,6 +269,32 @@ function syncSubBotDmAutoReply(currentConn, subBotConfig, myNumber, replyTextOrN
     if (typeof global.onSubBotConfigUpdatedForBridge === 'function') {
         try { global.onSubBotConfigUpdatedForBridge(subPhone, subBotConfig); } catch (_) {}
     }
+}
+
+async function handleEarlyDmAutoReplyIfNeeded(mek, currentConn, from, sender, cleanSender) {
+    if (!from || from.endsWith('@g.us') || mek.key?.fromMe) return;
+    if (!from.endsWith('@s.whatsapp.net') && !from.endsWith('@lid')) return;
+    const preLocalDB = loadLocalDB();
+    if (isUserBanned(sender, preLocalDB, currentConn)) return;
+    const preNum = currentConn.user?.id?.split(':')[0]?.replace(/[^0-9]/g, '') || '';
+    let preSubCfg = currentConn.subBotConfig || null;
+    if (!preSubCfg && (currentConn.isSubBot || currentConn.subBotPhone || preNum)) {
+        const preReg = loadSubBotsRegistry();
+        preSubCfg = preReg[currentConn.subBotPhone || preNum] || null;
+    }
+    const preBotKey = (currentConn.isSubBot || preSubCfg)
+        ? (cleanPhoneNumber(preSubCfg?.phone || currentConn.subBotPhone || preNum) || 'sub')
+        : 'main_bot';
+    await trySendDmAutoReply({
+        mek,
+        currentConn,
+        from,
+        cleanSender,
+        localDB: preLocalDB,
+        botIdKey: preBotKey,
+        roomKey: `${preBotKey}_${from}`,
+        subBotConfig: preSubCfg
+    });
 }
 
 async function trySendDmAutoReply({ mek, currentConn, from, cleanSender, localDB, botIdKey, roomKey, subBotConfig }) {
@@ -300,7 +326,7 @@ async function trySendDmAutoReply({ mek, currentConn, from, cleanSender, localDB
 
     const nowMs = Date.now();
     const lastSent = Number(localDB.dmAutoReplySent[botIdKey][dmSenderKey] || 0);
-    if (lastSent > 0 && (nowMs - lastSent) < TWELVE_HOURS_MS) {
+    if (lastSent > 0 && (nowMs - lastSent) < ONE_HOUR_MS) {
         return;
     }
 
@@ -894,30 +920,7 @@ export async function handleAllMessages(mek, currentConn) {
         const body = extractMessageBody(mek);
         let textLower = body.toLowerCase().trim();
         if (!textLower) {
-            if (!isRealGroup && !mek.key?.fromMe && (from.endsWith('@s.whatsapp.net') || from.endsWith('@lid'))) {
-                const preLocalDB = loadLocalDB();
-                if (!isUserBanned(sender, preLocalDB, currentConn)) {
-                    const preNum = currentConn.user?.id?.split(':')[0]?.replace(/[^0-9]/g, '') || '';
-                    let preSubCfg = currentConn.subBotConfig || null;
-                    if (!preSubCfg && (currentConn.isSubBot || currentConn.subBotPhone || preNum)) {
-                        const preReg = loadSubBotsRegistry();
-                        preSubCfg = preReg[currentConn.subBotPhone || preNum] || null;
-                    }
-                    const preBotKey = (currentConn.isSubBot || preSubCfg)
-                        ? (cleanPhoneNumber(preSubCfg?.phone || currentConn.subBotPhone || preNum) || 'sub')
-                        : 'main_bot';
-                    await trySendDmAutoReply({
-                        mek,
-                        currentConn,
-                        from,
-                        cleanSender,
-                        localDB: preLocalDB,
-                        botIdKey: preBotKey,
-                        roomKey: `${preBotKey}_${from}`,
-                        subBotConfig: preSubCfg
-                    });
-                }
-            }
+            await handleEarlyDmAutoReplyIfNeeded(mek, currentConn, from, sender, cleanSender);
             return;
         }
 
@@ -926,6 +929,7 @@ export async function handleAllMessages(mek, currentConn) {
         if (isOnlyDots) {
             const isBakasaWaiting = Boolean(currentConn.bakasa && currentConn.bakasa[from] && (currentConn.bakasa[from].status === 'waiting' || currentConn.bakasa[from].status === 'choosing_category'));
             if (!isBakasaWaiting) {
+                await handleEarlyDmAutoReplyIfNeeded(mek, currentConn, from, sender, cleanSender);
                 return;
             }
         }
@@ -1441,8 +1445,16 @@ export async function handleAllMessages(mek, currentConn) {
                 });
                 return;
             }
+            let modifiedDmDb = false;
             if (localDB.dmAutoReplies?.[botIdKey]) {
                 delete localDB.dmAutoReplies[botIdKey];
+                modifiedDmDb = true;
+            }
+            if (localDB.dmAutoReplySent?.[botIdKey]) {
+                delete localDB.dmAutoReplySent[botIdKey];
+                modifiedDmDb = true;
+            }
+            if (modifiedDmDb) {
                 saveLocalDB(localDB);
             }
             syncSubBotDmAutoReply(currentConn, subBotConfig, myNumber, null);
@@ -1466,7 +1478,7 @@ export async function handleAllMessages(mek, currentConn) {
                 await respondWithStrictTiming('ℹ️', async () => {
                     const infoText = currentSaved
                         ? `📌 *الرد التلقائي المسجل حالياً في الخاص لبوت (${botName}):*\n\n${currentSaved}\n\n✏️ للتعديل اكتب: *سجل رد [الرد الجديد]*\n🗑️ وللحذف اكتب: *الغاء سجل رد*`
-                        : `⚠️ اكتب الرد بعد الأمر، مثال:\n*سجل رد اهلاً بيك، لو محتاج حاجه اكتبلي وهرد عليك قريب.*\n\n📌 أي شخص يبعت للرقم ده خاص هيتبعتله الرد ده مرة واحدة كل 12 ساعة.`;
+                        : `⚠️ اكتب الرد بعد الأمر، مثال:\n*سجل رد اهلاً بيك، لو محتاج حاجه اكتبلي وهرد عليك قريب.*\n\n📌 أي شخص يبعت للرقم ده خاص هيتبعتله الرد ده مرة واحدة كل ساعة لو بعت رسالة.`;
                     await currentConn.sendMessage(from, { text: infoText }, { quoted: mek });
                 });
                 return;
@@ -1477,18 +1489,21 @@ export async function handleAllMessages(mek, currentConn) {
                 text: replyTextToSave,
                 updatedAt: Date.now()
             };
+            // تصفير عداد الإرسال عند تسجيل رد جديد ليتم تطبيقه فوراً للرسائل الجديدة
+            if (!localDB.dmAutoReplySent) localDB.dmAutoReplySent = {};
+            localDB.dmAutoReplySent[botIdKey] = {};
             saveLocalDB(localDB);
             syncSubBotDmAutoReply(currentConn, subBotConfig, myNumber, replyTextToSave);
 
             await respondWithStrictTiming('✅', async () => {
                 await currentConn.sendMessage(from, {
-                    text: `✅ *تم حفظ الرد التلقائي للخاص لبوت (${botName}) بنجاح!* 💬\n\n📝 *الرد المسجل:*\n${replyTextToSave}\n\n⏱️ أي شخص هيبعت للرقم ده خاص هيتبعتله الرد ده مرة واحدة فقط كل 12 ساعة تلقائياً.`
+                    text: `✅ *تم حفظ الرد التلقائي للخاص لبوت (${botName}) بنجاح!* 💬\n\n📝 *الرد المسجل:*\n${replyTextToSave}\n\n⏱️ أي شخص هيبعت للرقم ده خاص (كلام، نقط، استيكر، أو أي رسالة) هيتبعتله الرد ده مرة واحدة، ويتجدد كل ساعة لو الشخص بعت تاني.`
                 }, { quoted: mek });
             });
             return;
         }
 
-        // إرسال الرد التلقائي في الخاص عند أول رسالة لكل شخص (مرة كل 12 ساعة)
+        // إرسال الرد التلقائي في الخاص عند أول رسالة لكل شخص (مرة كل ساعة)
         if (!isRealGroup && !mek.key?.fromMe && (from.endsWith('@s.whatsapp.net') || from.endsWith('@lid'))) {
             await trySendDmAutoReply({
                 mek,
