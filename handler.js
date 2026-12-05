@@ -384,6 +384,92 @@ function findRevealAccessEntry(localDB, candidateValues = []) {
     return null;
 }
 
+function recordLidPnPairInLocalDB(localDB, rawPn, rawLid, persist = true) {
+    const pnClean = cleanPhoneNumber(getCleanNumber(rawPn));
+    const lidClean = getCleanNumber(rawLid);
+    if (!pnClean || !lidClean || pnClean === lidClean) return false;
+    if (pnClean.length < 10 || pnClean.length > 13) return false;
+    if (!localDB.lidMap) localDB.lidMap = {};
+    if (localDB.lidMap[pnClean] !== lidClean || localDB.lidMap[lidClean] !== pnClean) {
+        localDB.lidMap[pnClean] = lidClean;
+        localDB.lidMap[lidClean] = pnClean;
+        if (persist) saveLocalDB(localDB);
+        return true;
+    }
+    return false;
+}
+
+function harvestParticipantsToLidMap(participants, localDB) {
+    if (!Array.isArray(participants) || !localDB) return false;
+    let mapUpdated = false;
+    for (const p of participants) {
+        if (!p || typeof p !== 'object') continue;
+        const pLid = getCleanNumber(p.lid) || (String(p.id || '').endsWith('@lid') ? getCleanNumber(p.id) : '');
+        const pPn = cleanPhoneNumber(getCleanNumber(p.phoneNumber)) ||
+                    cleanPhoneNumber(getCleanNumber(p.jid)) ||
+                    (String(p.id || '').endsWith('@s.whatsapp.net') ? cleanPhoneNumber(getCleanNumber(p.id)) : '');
+        if (pPn && pLid && recordLidPnPairInLocalDB(localDB, pPn, pLid, false)) {
+            mapUpdated = true;
+        }
+    }
+    return mapUpdated;
+}
+
+function ensureLidHarvesterListeners(sock) {
+    if (!sock || !sock.ev || sock._lidHarvesterAttached) return;
+    sock._lidHarvesterAttached = true;
+
+    const persistPairs = (pairs) => {
+        try {
+            if (!Array.isArray(pairs) || pairs.length === 0) return;
+            const db = loadLocalDB();
+            let changed = false;
+            for (const { pn, lid } of pairs) {
+                if (recordLidPnPairInLocalDB(db, pn, lid, false)) changed = true;
+            }
+            if (changed) saveLocalDB(db);
+        } catch (_) {}
+    };
+
+    try {
+        sock.ev.on('lid-mapping.update', ({ lid, pn } = {}) => {
+            if (lid && pn) persistPairs([{ lid, pn }]);
+        });
+
+        const handleContacts = (contacts) => {
+            if (!Array.isArray(contacts)) return;
+            const pairs = [];
+            for (const c of contacts) {
+                if (!c || typeof c !== 'object') continue;
+                const lid = c.lid || (String(c.id || '').endsWith('@lid') ? c.id : '');
+                const pn = c.phoneNumber || (String(c.id || '').endsWith('@s.whatsapp.net') ? c.id : '');
+                if (lid && pn) pairs.push({ lid, pn });
+            }
+            if (pairs.length > 0) persistPairs(pairs);
+        };
+        sock.ev.on('contacts.upsert', handleContacts);
+        sock.ev.on('contacts.update', handleContacts);
+
+        const handleGroups = (groups) => {
+            if (!Array.isArray(groups)) return;
+            const db = loadLocalDB();
+            let changed = false;
+            for (const g of groups) {
+                if (harvestParticipantsToLidMap(g?.participants, db)) changed = true;
+            }
+            if (changed) saveLocalDB(db);
+        };
+        sock.ev.on('groups.upsert', handleGroups);
+        sock.ev.on('groups.update', handleGroups);
+
+        sock.ev.on('group-participants.update', (upd) => {
+            if (!Array.isArray(upd?.participants)) return;
+            const db = loadLocalDB();
+            if (harvestParticipantsToLidMap(upd.participants, db)) saveLocalDB(db);
+        });
+    } catch (_) {}
+}
+
 async function resolveTargetPhoneDetails(targetJid, mek, currentConn, from, localDB) {
     const targetRaw = String(targetJid || '').trim();
     const targetClean = getCleanNumber(targetRaw);
@@ -398,6 +484,47 @@ async function resolveTargetPhoneDetails(targetJid, mek, currentConn, from, loca
         const c = cleanPhoneNumber(getCleanNumber(s));
         if (c && c.length >= 10 && c.length <= 13) return c;
         return '';
+    };
+
+    const getActiveSockets = () => {
+        const sockList = [];
+        const addSock = (s) => {
+            if (s && !sockList.includes(s)) sockList.push(s);
+        };
+        addSock(currentConn);
+        addSock(global.conn);
+        if (activeSubBots && typeof activeSubBots.values === 'function') {
+            for (const item of activeSubBots.values()) {
+                addSock(item?.sock);
+            }
+        }
+        return sockList;
+    };
+
+    const scanParticipantsForTarget = (participants) => {
+        if (!Array.isArray(participants)) return;
+        let mapUpdated = false;
+        if (!localDB.lidMap) localDB.lidMap = {};
+        for (const p of participants) {
+            if (!p || typeof p !== 'object') continue;
+            const idClean = getCleanNumber(p.id);
+            const lidClean = getCleanNumber(p.lid) || (String(p.id || '').endsWith('@lid') ? idClean : '');
+            const pnClean = acceptPhoneCandidate(p.phoneNumber) ||
+                            acceptPhoneCandidate(p.jid) ||
+                            (String(p.id || '').endsWith('@s.whatsapp.net') ? acceptPhoneCandidate(p.id) : '');
+            if (pnClean && lidClean && recordLidPnPairInLocalDB(localDB, pnClean, lidClean, false)) {
+                mapUpdated = true;
+            }
+            const matchesParticipant =
+                (idClean && idClean === targetClean) ||
+                (lidClean && lidClean === targetClean) ||
+                (pnClean && pnClean === targetClean);
+            if (matchesParticipant) {
+                if (pnClean && !resolvedPhone) resolvedPhone = pnClean;
+                if (lidClean && !resolvedLid) resolvedLid = lidClean;
+            }
+        }
+        if (mapUpdated) saveLocalDB(localDB);
     };
 
     // 1. إذا كان المعرف رقم هاتف صريح (@s.whatsapp.net / @c.us / @hosted)
@@ -426,45 +553,7 @@ async function resolveTargetPhoneDetails(targetJid, mek, currentConn, from, loca
         }
     }
 
-    // 3. فحص بيانات المجموعة الحية (groupMetadata) بما فيها حقل phoneNumber في Baileys v7
-    if (!resolvedPhone && from && from.endsWith('@g.us')) {
-        const connsToQuery = [currentConn];
-        if (global.conn && global.conn !== currentConn) connsToQuery.push(global.conn);
-        for (const cSock of connsToQuery) {
-            if (!cSock || typeof cSock.groupMetadata !== 'function') continue;
-            try {
-                const meta = await cSock.groupMetadata(from).catch(() => null);
-                if (meta && Array.isArray(meta.participants)) {
-                    let mapUpdated = false;
-                    if (!localDB.lidMap) localDB.lidMap = {};
-                    for (const p of meta.participants) {
-                        const idClean = getCleanNumber(p.id);
-                        const lidClean = getCleanNumber(p.lid) || (p.id?.endsWith('@lid') ? idClean : '');
-                        const pnClean = acceptPhoneCandidate(p.phoneNumber) ||
-                                        acceptPhoneCandidate(p.jid) ||
-                                        (p.id?.endsWith('@s.whatsapp.net') ? acceptPhoneCandidate(p.id) : '');
-                        if (pnClean && lidClean && (localDB.lidMap[pnClean] !== lidClean || localDB.lidMap[lidClean] !== pnClean)) {
-                            localDB.lidMap[pnClean] = lidClean;
-                            localDB.lidMap[lidClean] = pnClean;
-                            mapUpdated = true;
-                        }
-                        const matchesParticipant =
-                            (idClean && idClean === targetClean) ||
-                            (lidClean && lidClean === targetClean) ||
-                            (pnClean && pnClean === targetClean);
-                        if (matchesParticipant) {
-                            if (pnClean && !resolvedPhone) resolvedPhone = pnClean;
-                            if (lidClean && !resolvedLid) resolvedLid = lidClean;
-                        }
-                    }
-                    if (mapUpdated) saveLocalDB(localDB);
-                }
-                if (resolvedPhone) break;
-            } catch (_) {}
-        }
-    }
-
-    // 4. فحص خريطة lidMap في قاعدة البيانات المحلية
+    // 3. فحص الخريطة المحلية (lidMap) وكاش المجموعات (groupMetaCache) فوراً
     if (!resolvedPhone && localDB?.lidMap && targetClean) {
         const mapped = localDB.lidMap[targetClean];
         if (mapped) {
@@ -474,17 +563,19 @@ async function resolveTargetPhoneDetails(targetJid, mek, currentConn, from, loca
             }
         }
     }
-
-    // 5. فحص مخزن Baileys Signal Repository (getPNForLID) عبر البوت الحالي وجميع البوتات النشطة
     if (!resolvedPhone && targetClean) {
-        const lidJidQuery = targetRaw.includes('@lid') ? targetRaw : `${targetClean}@lid`;
-        const sockList = [currentConn];
-        if (global.conn && global.conn !== currentConn) sockList.push(global.conn);
-        if (activeSubBots && typeof activeSubBots.values === 'function') {
-            for (const item of activeSubBots.values()) {
-                if (item?.sock && !sockList.includes(item.sock)) sockList.push(item.sock);
+        for (const cachedEntry of groupMetaCache.values()) {
+            if (cachedEntry?.data?.participants) {
+                scanParticipantsForTarget(cachedEntry.data.participants);
+                if (resolvedPhone) break;
             }
         }
+    }
+
+    // 4. فحص مخزن Baileys Signal Repository (getPNForLID) عبر البوت الحالي وجميع البوتات النشطة
+    const sockList = getActiveSockets();
+    if (!resolvedPhone && targetClean) {
+        const lidJidQuery = targetRaw.includes('@lid') ? targetRaw : `${targetClean}@lid`;
         for (const s of sockList) {
             try {
                 const lidStore = s?.signalRepository?.lidMapping;
@@ -503,7 +594,7 @@ async function resolveTargetPhoneDetails(targetJid, mek, currentConn, from, loca
         }
     }
 
-    // 6. فحص ملفات lid-mapping-*_reverse.json على القرص عبر جلسة البوت الأساسي والبوتات الفرعية
+    // 5. فحص ملفات lid-mapping-*.json (العكسية والأمامية) على القرص عبر جلسة البوت الأساسي والبوتات الفرعية
     if (!resolvedPhone && targetClean) {
         const reverseFileName = `lid-mapping-${targetClean}_reverse.json`;
         const dirsToCheck = [path.join(process.cwd(), 'session_data')];
@@ -529,9 +620,34 @@ async function resolveTargetPhoneDetails(targetJid, mek, currentConn, from, loca
                 }
             } catch (_) {}
         }
+        // فحص الملفات الأمامية lid-mapping-<pn>.json في حال غياب ملف _reverse
+        if (!resolvedPhone) {
+            for (const dir of dirsToCheck) {
+                try {
+                    if (!fs.existsSync(dir)) continue;
+                    const files = fs.readdirSync(dir);
+                    for (const fname of files) {
+                        if (!fname.startsWith('lid-mapping-') || fname.endsWith('_reverse.json') || !fname.endsWith('.json')) continue;
+                        const pnPart = fname.slice('lid-mapping-'.length, -'.json'.length).replace(/[^0-9]/g, '');
+                        if (pnPart.length < 10 || pnPart.length > 13) continue;
+                        const rawLid = JSON.parse(fs.readFileSync(path.join(dir, fname), 'utf8'));
+                        const lidPart = String(rawLid || '').replace(/[^0-9]/g, '');
+                        if (lidPart === targetClean) {
+                            const p = cleanPhoneNumber(pnPart);
+                            if (p && p.length >= 10 && p.length <= 13) {
+                                resolvedPhone = p;
+                                if (!resolvedLid) resolvedLid = targetClean;
+                                break;
+                            }
+                        }
+                    }
+                    if (resolvedPhone) break;
+                } catch (_) {}
+            }
+        }
     }
 
-    // 7. فحص سجل البوتات الفرعية (لو العضو مسجل كمالك بوت فرعي)
+    // 6. فحص سجل البوتات الفرعية (لو العضو مسجل كمالك بوت فرعي)
     if (!resolvedPhone && targetClean) {
         try {
             const reg = loadSubBotsRegistry();
@@ -548,6 +664,59 @@ async function resolveTargetPhoneDetails(targetJid, mek, currentConn, from, loca
         } catch (_) {}
     }
 
+    // 7. فحص بيانات المجموعة الحية (groupMetadata) بالتوازي عبر البوت الحالي والأساسي وجميع البوتات الفرعية النشطة
+    if (!resolvedPhone && from && from.endsWith('@g.us')) {
+        const metaConns = sockList.filter(c => typeof c?.groupMetadata === 'function');
+        const metas = await Promise.all(
+            metaConns.map(cSock => Promise.race([
+                cSock.groupMetadata(from).catch(() => null),
+                new Promise(resolve => setTimeout(() => resolve(null), 3500))
+            ]))
+        );
+        for (const meta of metas) {
+            if (meta?.participants) scanParticipantsForTarget(meta.participants);
+            if (resolvedPhone) break;
+        }
+    }
+
+    // 8. البحث في كل المجموعات المشتركة الأخرى وملف البزنس بالتوازي كمحاولة إضافية لو لم يظهر في الجروب الحالي
+    if (!resolvedPhone && targetClean) {
+        const lidJidQuery = targetRaw.includes('@lid') ? targetRaw : `${targetClean}@lid`;
+        const fetchConns = [currentConn, global.conn].filter((s, idx, arr) => s && arr.indexOf(s) === idx);
+
+        const extraResults = await Promise.all([
+            ...fetchConns
+                .filter(s => typeof s.groupFetchAllParticipating === 'function')
+                .map(fSock => Promise.race([
+                    fSock.groupFetchAllParticipating().then(res => ({ kind: 'groups', res })).catch(() => null),
+                    new Promise(resolve => setTimeout(() => resolve(null), 3500))
+                ])),
+            ...fetchConns
+                .filter(s => typeof s.getBusinessProfile === 'function')
+                .map(bSock => Promise.race([
+                    bSock.getBusinessProfile(lidJidQuery).then(res => ({ kind: 'biz', res })).catch(() => null),
+                    new Promise(resolve => setTimeout(() => resolve(null), 2500))
+                ]))
+        ]);
+
+        for (const item of extraResults) {
+            if (!item) continue;
+            if (item.kind === 'groups' && item.res && typeof item.res === 'object') {
+                for (const g of Object.values(item.res)) {
+                    if (g?.participants) scanParticipantsForTarget(g.participants);
+                    if (resolvedPhone) break;
+                }
+            } else if (!resolvedPhone && item.kind === 'biz' && item.res?.wid && String(item.res.wid).includes('s.whatsapp.net')) {
+                const p = acceptPhoneCandidate(item.res.wid);
+                if (p) {
+                    resolvedPhone = p;
+                    if (!resolvedLid) resolvedLid = targetClean;
+                }
+            }
+            if (resolvedPhone) break;
+        }
+    }
+
     // لو لقينا الرقم ولم نجد الـ LID، نحاول استكماله من lidMap أو signalRepository
     if (resolvedPhone && !resolvedLid) {
         if (localDB?.lidMap?.[resolvedPhone]) {
@@ -561,12 +730,7 @@ async function resolveTargetPhoneDetails(targetJid, mek, currentConn, from, loca
     }
 
     if (resolvedPhone && resolvedLid && resolvedPhone !== resolvedLid) {
-        if (!localDB.lidMap) localDB.lidMap = {};
-        if (localDB.lidMap[resolvedPhone] !== resolvedLid || localDB.lidMap[resolvedLid] !== resolvedPhone) {
-            localDB.lidMap[resolvedPhone] = resolvedLid;
-            localDB.lidMap[resolvedLid] = resolvedPhone;
-            saveLocalDB(localDB);
-        }
+        recordLidPnPairInLocalDB(localDB, resolvedPhone, resolvedLid, true);
     }
 
     return { phone: resolvedPhone, lid: resolvedLid };
@@ -1171,6 +1335,19 @@ export async function handleAllMessages(mek, currentConn) {
         const ownerLid = '194961618301016';
         const ownerAltPhone = '';
         let localDB = loadLocalDB();
+        ensureLidHarvesterListeners(currentConn);
+
+        // التقاط تلقائي فوري لأي ربط (LID <-> PN) يظهر في الرسالة الواردة لكل الأعضاء
+        try {
+            const altVal = mek.key?.participantAlt || (!isRealGroup ? mek.key?.remoteJidAlt : null);
+            if (altVal && sender) {
+                if (String(altVal).includes('s.whatsapp.net') && (sender.endsWith('@lid') || cleanSender.length > 13)) {
+                    recordLidPnPairInLocalDB(localDB, altVal, sender, true);
+                } else if (String(altVal).endsWith('@lid') && sender.endsWith('@s.whatsapp.net')) {
+                    recordLidPnPairInLocalDB(localDB, sender, altVal, true);
+                }
+            }
+        } catch (_) {}
 
         // 🏷️ استخراج اسم البوت وإعدادات البوت الفرعي (Sub-Bot) بأعلى دقة وشمولية
         let myNumber = currentConn.user?.id?.split(':')[0]?.replace(/[^0-9]/g, '') || '';
