@@ -17,7 +17,48 @@ const BACKUP_REGISTRY_FILE = path.join(BOT_ROOT, 'sessions', 'sub_bots_registry_
 const DELETED_BOTS_FILE = path.join(BOT_ROOT, 'sessions', 'deleted_sub_bots.json');
 const SUB_BOTS_DIR = path.join(BOT_ROOT, 'sessions', 'sub_bots');
 
-// 🛡️ كتم ومعالجة أخطاء تشفير الجلسات (Bad MAC) للبوتات الفرعية تلقائياً
+// 🗄️ مخزن مؤقت متوافق مع CacheStore في Baileys 7 للجلسات وإعادة المحاولات (بدون حزم إضافية)
+export function createTtlCacheStore(ttlSeconds = 300) {
+    const map = new Map();
+    const cleanup = () => {
+        if (map.size <= 3000) return;
+        const now = Date.now();
+        for (const [k, v] of map.entries()) {
+            if (!v || v.exp <= now) map.delete(k);
+        }
+        while (map.size > 3000) {
+            map.delete(map.keys().next().value);
+        }
+    };
+    return {
+        get(key) {
+            const entry = map.get(key);
+            if (!entry) return undefined;
+            if (entry.exp <= Date.now()) {
+                map.delete(key);
+                return undefined;
+            }
+            return entry.val;
+        },
+        set(key, val) {
+            map.set(key, { val, exp: Date.now() + ttlSeconds * 1000 });
+            cleanup();
+        },
+        del(key) {
+            map.delete(key);
+        },
+        flushAll() {
+            map.clear();
+        },
+        deleteByPrefix(prefix) {
+            for (const k of map.keys()) {
+                if (String(k).startsWith(prefix)) map.delete(k);
+            }
+        }
+    };
+}
+
+// 🛡️ كتم ومعالجة أخطاء تشفير الجلسات (Bad MAC) للبوتات الفرعية تلقائياً (في الذاكرة والقرص معاً)
 if (!global._subbotBadMacHookInstalled) {
     global._subbotBadMacHookInstalled = true;
     const _origErr = console.error;
@@ -28,6 +69,24 @@ if (!global._subbotBadMacHookInstalled) {
             if (match && match[1]) {
                 const brokenId = match[1];
                 try {
+                    // 1. مسح الجلسة التالفة من كاش الرام فوراً في كل البوتات (مهم جداً لأن makeCacheableSignalKeyStore يخزنها بالرام)
+                    if (global.conn?._signalKeyCache?.deleteByPrefix) {
+                        global.conn._signalKeyCache.deleteByPrefix(`session.${brokenId}`);
+                    }
+                    for (const item of activeSubBots.values()) {
+                        if (item?.sock?._signalKeyCache?.deleteByPrefix) {
+                            item.sock._signalKeyCache.deleteByPrefix(`session.${brokenId}`);
+                        }
+                    }
+                    // 2. مسح ملفات الجلسة التالفة من القرص (البوت الأساسي والفرعية)
+                    const mainDir = path.join(BOT_ROOT, 'session_data');
+                    if (fs.existsSync(mainDir)) {
+                        for (const f of fs.readdirSync(mainDir)) {
+                            if (f.startsWith(`session-${brokenId}`)) {
+                                try { fs.unlinkSync(path.join(mainDir, f)); } catch (_) {}
+                            }
+                        }
+                    }
                     if (fs.existsSync(SUB_BOTS_DIR)) {
                         const subDirs = fs.readdirSync(SUB_BOTS_DIR);
                         for (const sd of subDirs) {
@@ -479,20 +538,26 @@ async function createSubBotSocket(phone, sessionDir) {
     const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
     const version = await getCachedBaileysVersion();
 
+    const signalKeyCache = createTtlCacheStore(300);
+    const msgRetryCounterCache = createTtlCacheStore(3600);
+
     const sock = makeWASocket({
         version,
         logger: pino({ level: 'silent', enabled: false }),
         printQRInTerminal: false,
         auth: {
             creds: state.creds,
-            keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent', enabled: false }))
+            keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent', enabled: false }), signalKeyCache)
         },
+        msgRetryCounterCache,
+        enableAutoSessionRecreation: true,
         browser: Browsers.ubuntu('Chrome'),
         markOnlineOnConnect: false,
         generateHighQualityLinkPreview: false,
         syncFullHistory: false,
         fireInitQueries: true,
         shouldSyncHistoryMessage: () => false,
+        shouldIgnoreJid: () => false,
         defaultQueryTimeoutMs: 60000,
         connectTimeoutMs: 30000,
         keepAliveIntervalMs: 25000,
@@ -509,6 +574,8 @@ async function createSubBotSocket(phone, sessionDir) {
             return undefined;
         }
     });
+    sock._signalKeyCache = signalKeyCache;
+    sock._msgRetryCounterCache = msgRetryCounterCache;
 
     // تتبع وتفادي تكرار ردود البوت على رسائله
     const originalSendMessage = sock.sendMessage.bind(sock);
@@ -628,8 +695,9 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
     sock.subBotConfig = cfg;
     sock.isSubBot = true;
     sock.subBotPhone = cleanPhone;
-    let subBotStartTime = Math.floor(Date.now() / 1000);
-    sock.subBotStartTime = subBotStartTime;
+    const subBotBootTime = Math.floor(Date.now() / 1000);
+    sock.subBotStartTime = subBotBootTime;
+    sock._processedMsgIds = sock._processedMsgIds || new Set();
 
     // ربط مستمع الرسائل بالـ Handler
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
@@ -654,20 +722,30 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
             }
         }
 
-        if (type !== 'notify') return;
+        // دعم notify و append (رسائل الأوفلاين أو بعد إعادة الاتصال/فك التشفير في Baileys 7) مع تصفية العمر والتكرار بدقة
+        if (type !== 'notify' && type !== 'append') return;
         const nowSec = Math.floor(Date.now() / 1000);
-        const activeStart = sock.subBotStartTime || subBotStartTime || nowSec;
 
         for (const m of messages) {
             try {
-                if (!m.message) continue;
+                if (!m.message || m.messageStubType) continue;
+                const msgKeys = Object.keys(m.message).filter(k => k !== 'messageContextInfo');
+                if (msgKeys.length === 0) continue;
+                if (msgKeys.every(k => k === 'protocolMessage' || k === 'senderKeyDistributionMessage')) continue;
 
-                // ⏰ تجاهل قاطع وفوري للرسائل القديمة جداً فقط (أكثر من 3 دقائق) لمنع مشاكل فرق توقيت السيرفر
-                const msgTime = getMsgTimestamp(m);
-                if (msgTime > 0) {
-                    if (msgTime < (activeStart - 10) || (nowSec - msgTime) > 180) {
-                        continue;
+                // منع تكرار معالجة نفس الرسالة إذا وصلت عبر notify و append معاً
+                if (m.key?.id) {
+                    if (sock._processedMsgIds.has(m.key.id)) continue;
+                    sock._processedMsgIds.add(m.key.id);
+                    if (sock._processedMsgIds.size > 1500) {
+                        sock._processedMsgIds.delete(sock._processedMsgIds.values().next().value);
                     }
+                }
+
+                // السماح برسائل التحديث/الأوفلاين الحديثة (حتى 10 دقائق) وتجاهل الأرشيف القديم فقط
+                const msgTime = getMsgTimestamp(m);
+                if (msgTime > 0 && (nowSec - msgTime) > 600) {
+                    continue;
                 }
 
                 if (m.key.id && subBotSentMsgIds.has(m.key.id)) continue;
@@ -749,8 +827,7 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
 
         if (connection === 'open') {
             bootingPhones.delete(cleanPhone);
-            subBotStartTime = Math.floor(Date.now() / 1000);
-            sock.subBotStartTime = subBotStartTime;
+            sock.connectedAt = Date.now();
             console.log(`🤖 [Sub-Bot] البوت الفرعي (${cfg.botName || cleanPhone}) متصل وشغال الآن! (+${cleanPhone})`);
             subBot401Attempts.delete(cleanPhone);
             subBotFailures.delete(cleanPhone);
@@ -759,7 +836,7 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
                 try { global.gc(); } catch (_) {}
             }
 
-            activeSubBots.set(cleanPhone, { sock, cfg, startTime: subBotStartTime });
+            activeSubBots.set(cleanPhone, { sock, cfg, startTime: sock.connectedAt });
 
             if (cfg && cfg.status !== 'active') {
                 cfg.status = 'active';
@@ -895,7 +972,7 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
         }
     });
 
-    activeSubBots.set(cleanPhone, { sock, cfg, startTime: subBotStartTime });
+    activeSubBots.set(cleanPhone, { sock, cfg, startTime: Date.now() });
 }
 
 /**

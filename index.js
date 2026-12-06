@@ -77,7 +77,7 @@ if (typeof global.gc === 'function') {
 // ⏰ استيراد دالة الأذكار التلقائية والترحيب من ملف الـ plugins
 import { startAutoReminders } from './plugins/datels.js';
 // 🤖 استيراد محرك البوتات الفرعية (Sub-Bots)
-import { initAllSubBots, cleanUnlinkedSubBots } from './core/subbot.js';
+import { initAllSubBots, cleanUnlinkedSubBots, createTtlCacheStore } from './core/subbot.js';
 try { cleanUnlinkedSubBots(); } catch (_) {}
 // 🌐 استيراد وتشغيل محرك الجسر السحابي للربط مع موقع الويب وتطبيق الفلاتر (Cloud Bridge Worker)
 import { startBridgeWorker } from './core/bridge_worker.js';
@@ -541,14 +541,19 @@ export async function startShadowBot() {
         }
     } catch (_) {}
 
+    const mainSignalKeyCache = createTtlCacheStore(300);
+    const mainMsgRetryCache = createTtlCacheStore(3600);
+
     const conn = makeWASocket({
         version,
         logger: pino({ level: 'silent', enabled: false }),
         printQRInTerminal: false,
         auth: {
             creds: state.creds,
-            keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent', enabled: false }))
+            keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent', enabled: false }), mainSignalKeyCache)
         },
+        msgRetryCounterCache: mainMsgRetryCache,
+        enableAutoSessionRecreation: true,
         browser: Browsers.ubuntu('Chrome'),
         markOnlineOnConnect: false,
         generateHighQualityLinkPreview: false,
@@ -570,6 +575,9 @@ export async function startShadowBot() {
             return undefined;
         }
     });
+    conn._signalKeyCache = mainSignalKeyCache;
+    conn._msgRetryCounterCache = mainMsgRetryCache;
+    conn._processedMsgIds = conn._processedMsgIds || new Set();
 
     global.conn = conn;
 
@@ -847,21 +855,29 @@ export async function startShadowBot() {
                 }
             }
 
-            // تجاهل أي رسائل قديمة أو مزامنة أثناء إيقاف البوت عند تشغيل الأوامر
-            if (chatUpdate.type !== 'notify') return;
+            // دعم notify و append (رسائل الأوفلاين أو بعد إعادة الاتصال/فك التشفير في Baileys 7) مع تصفية العمر والتكرار
+            if (chatUpdate.type !== 'notify' && chatUpdate.type !== 'append') return;
 
             const nowSec = Math.floor(Date.now() / 1000);
-            const activeStart = global.botStartTime || nowSec;
 
             for (const m of chatUpdate.messages) {
-                if (!m || !m.message) continue;
+                if (!m || !m.message || m.messageStubType) continue;
+                const msgKeys = Object.keys(m.message).filter(k => k !== 'messageContextInfo');
+                if (msgKeys.length === 0) continue;
+                if (msgKeys.every(k => k === 'protocolMessage' || k === 'senderKeyDistributionMessage')) continue;
 
-                // ⏰ تجاهل قاطع وفوري للرسائل القديمة جداً فقط (أكثر من 5 دقائق) لمنع مشاكل فرق توقيت السيرفر
-                const msgTime = getMsgTimestamp(m);
-                if (msgTime > 0) {
-                    if (msgTime < (activeStart - 30) || (nowSec - msgTime) > 300) {
-                        continue;
+                if (m.key?.id) {
+                    if (conn._processedMsgIds.has(m.key.id)) continue;
+                    conn._processedMsgIds.add(m.key.id);
+                    if (conn._processedMsgIds.size > 2000) {
+                        conn._processedMsgIds.delete(conn._processedMsgIds.values().next().value);
                     }
+                }
+
+                // السماح برسائل التحديث/الأوفلاين الحديثة (حتى 10 دقائق) وتجاهل الأرشيف القديم فقط
+                const msgTime = getMsgTimestamp(m);
+                if (msgTime > 0 && (nowSec - msgTime) > 600) {
+                    continue;
                 }
 
                 // تجاهل الرسائل الصادرة برمجياً من البوت نفسه فقط

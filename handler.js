@@ -740,26 +740,31 @@ async function resolveTargetPhoneDetails(targetJid, mek, currentConn, from, loca
 function parseControlAction(text, myNames = [], otherNames = []) {
     if (!text || typeof text !== 'string') return null;
     let raw = normalizeArabic(text.toLowerCase().trim());
-    raw = raw.replace(/[!?.،,]/g, '').trim();
+    raw = raw.replace(/^[./#!]+/, '').replace(/[!?.،,]/g, '').trim();
 
-    const tokens = raw.split(/\s+/);
+    if (['قفل البوت', 'ايقاف البوت', 'طفي البوت', 'اطفاء البوت'].includes(raw)) {
+        return null;
+    }
 
-    // تجاهل أوامر الميزات والإعدادات (مثل حماية الجروب ايقاف / ايقاف التشغيل / وقف طلبات / وقف مسلم) حتى لا تنيم البوت
+    const tokens = raw.split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) return null;
+
+    // تجاهل أوامر الميزات والإعدادات (مثل حماية الجروب ايقاف / فتح الجروب / افتح الشات / وقف طلبات / وقف مسلم) حتى لا تنيم/توقظ البوت بالخطأ
     const featureCommandNouns = [
-        'حمايه', 'الجروب', 'الجروبات', 'الروم', 'الرومات',
+        'حمايه', 'الجروب', 'الجروبات', 'الروم', 'الرومات', 'الشات', 'المجموعه',
         'الترحيب', 'ترحيب', 'مسلم', 'مصلم', 'الاذان', 'الاذكار', 'اذان', 'اذكار',
         'طلبات', 'الطلبات', 'تنصيب', 'تليجرام', 'مواعيد', 'المواعيد', 'الوقتيه', 'وقتيه',
-        'كوره', 'التبنيد', 'التشغيل'
+        'كوره', 'التبنيد', 'التشغيل', 'لينك', 'اللينك', 'الروابط'
     ];
     if (tokens.some(t => featureCommandNouns.includes(t)) || raw.includes('ضد التبنيد') || raw.includes('ايقاف التشغيل')) {
         return null;
     }
 
     const stopPhrases = ['وضع الخمول', 'ايقاف مؤقت', 'إيقاف مؤقت'];
-    const wakePhrases = ['الغاء الخمول', 'إلغاء الخمول'];
+    const wakePhrases = ['الغاء الخمول', 'إلغاء الخمول', 'فك الكتم', 'فك الصمت', 'الغاء الكتم', 'الغاء الصمت'];
 
     const stopKeywords = ['وقف', 'وقفي', 'نام', 'نامي', 'خمول'];
-    const wakeKeywords = ['شغل', 'شغلي', 'تشغيل', 'اصحي', 'اصحى', 'اصحيي', 'استيقظ', 'قوم', 'قومي', 'اتكلم', 'اتكلمي'];
+    const wakeKeywords = ['شغل', 'شغلي', 'تشغيل', 'اصحي', 'اصحى', 'اصحيي', 'اصحا', 'صحي', 'صحى', 'استيقظ', 'قوم', 'قومي', 'اتكلم', 'اتكلمي', 'افتح', 'افتحي', 'فتح'];
     const muteKeywords = ['اسكت', 'اسكتي', 'اخرس', 'اخرسي', 'صمت'];
 
     let action = null;
@@ -774,7 +779,7 @@ function parseControlAction(text, myNames = [], otherNames = []) {
         }
     }
 
-    const isAll = tokens.includes('الكل') || tokens.includes('الجميع') || ['نامو', 'اصحو', 'شغلو', 'اتكلمو', 'وقفو', 'اسكتو'].includes(raw);
+    const isAll = tokens.includes('الكل') || tokens.includes('الجميع') || ['نامو', 'اصحو', 'شغلو', 'اتكلمو', 'وقفو', 'اسكتو', 'افتحو'].includes(raw);
 
     if (!action) {
         for (const kw of [...stopKeywords, ...wakeKeywords, ...muteKeywords]) {
@@ -794,13 +799,16 @@ function parseControlAction(text, myNames = [], otherNames = []) {
     if (isAll) {
         target = 'all';
     } else {
-        const remWords = tokens.filter(t => t !== matchedKw && !matchedKw.includes(t) && t !== 'يا' && t !== 'خاص' && t !== 'في' && t !== 'خاصه');
+        const kwParts = matchedKw ? matchedKw.split(/\s+/) : [];
+        const remWords = tokens.filter(t => t !== matchedKw && !kwParts.includes(t) && t !== 'يا' && t !== 'خاص' && t !== 'في' && t !== 'خاصه' && t !== 'البوت' && t !== 'بوت');
+        const remJoined = remWords.join(' ');
 
         const matchesList = (list) => {
+            if (remWords.length === 0) return false;
             return list.some(n => {
                 if (!n) return false;
                 const cleanN = normalizeArabic(n.toLowerCase().trim());
-                return remWords.includes(cleanN) || remWords.some(w => w === cleanN);
+                return cleanN && (remJoined === cleanN || remWords.includes(cleanN) || remJoined.includes(cleanN));
             });
         };
 
@@ -1223,12 +1231,11 @@ export async function handleAllMessages(mek, currentConn) {
     try {
 
 
-        // ⏰ تجاهل قاطع وفوري للرسائل القديمة جداً فقط (أكثر من 5 دقائق) لمنع مشاكل فرق توقيت السيرفر
+        // ⏰ تجاهل الأرشيف القديم جداً فقط (> 10 دقائق) للسماح باستلام رسائل فترة التحديث أو انقطاع الإنترنت المؤقت بسلاسة
         const nowSec = Math.floor(Date.now() / 1000);
-        const currentStartTime = currentConn.subBotStartTime || global.botStartTime || nowSec;
         const msgTime = getMsgTimestamp(mek);
-        if (msgTime > 0) {
-            if (msgTime < (currentStartTime - 30) || (nowSec - msgTime) > 300) return;
+        if (msgTime > 0 && (nowSec - msgTime) > 600) {
+            return;
         }
 
         let from = mek.key.remoteJid;
@@ -1727,16 +1734,15 @@ export async function handleAllMessages(mek, currentConn) {
         // 🎮 [أوامر التحكم الشاملة: وقف / شغل / نام / اصحي / اسكت / اتكلم مع التخصيص بالاسم وعزل البوتات]
         const ctrlAction = parseControlAction(normalizedBody, myNames, otherBotNames);
 
-        // 🤫 إذا كان البوت مكتوماً بأمر (اسكت): لا يرد على أي شيء نهائياً (بما في ذلك اسكت مرة أخرى) إلا (اتكلم) فقط!
+        // 🤫 إذا كان البوت مكتوماً بأمر (اسكت): يفتح ويستجيب لأي أمر إيقاظ/تشغيل/فتح/اتكلم من المالك أو الحج (ويصمت عن الباقي)
         if (isCurrentRoomMuted) {
-            const isUnmuteTalkCmd = Boolean(
+            const isUnmuteWakeCmd = Boolean(
                 ctrlAction &&
                 ctrlAction.action === 'wake' &&
                 ctrlAction.target !== 'other' &&
-                ['اتكلم', 'اتكلمي', 'اتكلمو'].includes(ctrlAction.matchedKw) &&
                 (isSleepOwner || mek.key?.fromMe)
             );
-            if (!isUnmuteTalkCmd) {
+            if (!isUnmuteWakeCmd) {
                 return;
             }
         }
@@ -1846,11 +1852,11 @@ export async function handleAllMessages(mek, currentConn) {
             return;
         }
 
-        // ⏰ فحص توقيت الاستيقاظ لهذا الجروب: تجاهل أي رسائل أُرسلت أثناء فترة نوم البوت بعد استيقاظه
+        // ⏰ فحص توقيت الاستيقاظ لهذا الجروب: تجاهل الرسائل القديمة الأقدم من لحظة الاستيقاظ (مع سماحية 10 ثوانٍ لفارق الساعة)
         const lastWakeTime = botWakeTimeMap.get(roomKey);
         if (lastWakeTime && !isSleepOwner) {
             const mTime = getMsgTimestamp(mek);
-            if (mTime > 0 && mTime < lastWakeTime) {
+            if (mTime > 0 && mTime < (lastWakeTime - 10)) {
                 return;
             }
         }
