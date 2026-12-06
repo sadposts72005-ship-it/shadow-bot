@@ -61,11 +61,33 @@ function appendToHistory(convKey, userText, assistantText) {
 }
 
 /**
+ * التاريخ والوقت الحاليين بدقة لتوقيت القاهرة حتى يعرف المحرك سنة اليوم الحقيقية (2026+)
+ */
+function getCurrentCairoDateInfo() {
+    const now = new Date();
+    const isoDate = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Africa/Cairo',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+    }).format(now);
+    const arDate = new Intl.DateTimeFormat('ar-EG', {
+        timeZone: 'Africa/Cairo',
+        weekday: 'long',
+        year: 'numeric',
+        month: 'long',
+        day: 'numeric'
+    }).format(now);
+    const year = parseInt(isoDate.slice(0, 4), 10) || now.getUTCFullYear();
+    return { isoDate, arDate, year };
+}
+
+/**
  * تنسيق رد الذكاء الاصطناعي ليظهر بشكل واضح ومقروء داخل واتساب
  */
 export function formatAiResponseForWhatsApp(rawText) {
     if (!rawText || typeof rawText !== 'string') return '';
-    let text = rawText
+    return rawText
         .replace(/<think>[\s\S]*?<\/think>/gi, '')
         .replace(/\\\[([\s\S]*?)\\\]/g, '$1')
         .replace(/\\\(([\s\S]*?)\\\)/g, '$1')
@@ -83,7 +105,6 @@ export function formatAiResponseForWhatsApp(rawText) {
         .replace(/^[ \t]*#{1,6}[ \t]+(.+)$/gm, '*$1*')
         .replace(/\n{3,}/g, '\n\n')
         .trim();
-    return text;
 }
 
 function splitForWhatsApp(text, maxLen = 3600) {
@@ -100,6 +121,48 @@ function splitForWhatsApp(text, maxLen = 3600) {
     }
     if (rest) chunks.push(rest);
     return chunks;
+}
+
+function isValidImageBuffer(buf) {
+    if (!buf || !Buffer.isBuffer(buf) || buf.length < 2500) return false;
+    if (buf[0] === 0xFF && buf[1] === 0xD8) return true; // JPEG
+    if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47) return true; // PNG
+    if (buf.length > 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return true; // WEBP
+    return false;
+}
+
+async function ensureJpegBuffer(rawBuffer) {
+    if (!isValidImageBuffer(rawBuffer)) return null;
+    try {
+        const sharpMod = await import('sharp');
+        const sharp = sharpMod.default || sharpMod;
+        const jpegBuf = await sharp(rawBuffer)
+            .rotate()
+            .resize({ width: 1280, height: 1280, fit: 'inside', withoutEnlargement: true })
+            .jpeg({ quality: 88 })
+            .toBuffer();
+        if (jpegBuf && jpegBuf.length > 1500) return jpegBuf;
+    } catch (_) {}
+    return rawBuffer;
+}
+
+function isExplicitAiImageRequest(text) {
+    if (!text) return false;
+    const clean = normalizeArabic(text).replace(/[.,/#!$%^&*;:{}=\-_`~()]/g, ' ').replace(/\s+/g, ' ');
+    const compact = clean.replace(/\s+/g, '');
+    const arPatterns = [
+        /(?:^|\s)(?:سكس|بورن|بورنو|اباحي|اباحيه|سكسي|نيك|شرموط|قحبه|طيز|كس|بزاز|عريان|عاري|بدون ملابس|تعري)(?:\s|$)/i,
+        /(?:^|\s)(?:بنات|بنت|نسوان|حريم|ستات|مزه|مزز|فتاة|فتيات|صبايا|صور بنات|صورة بنت|نساء)(?:\s|$)/i
+    ];
+    if (arPatterns.some(p => p.test(clean))) return true;
+    if (/(?:سكس|بورن|اباحي|شرموط|عريان)/.test(compact)) return true;
+
+    const lower = String(text).toLowerCase();
+    const enPatterns = [
+        /\b(?:porn|porno|xxx|nude|nudes|naked|nsfw|sex|sexy|erotic|boobs|tits|pussy|dick|cock|hentai|bikini|lingerie)\b/i,
+        /\b(?:girls?|wom[ae]n|lady|ladies|hot\s*girls?)\b/i
+    ];
+    return enPatterns.some(p => p.test(lower));
 }
 
 function unwrapMessage(msg) {
@@ -231,11 +294,13 @@ function getConfiguredKeys() {
 }
 
 function buildSystemPrompt(botName = 'شادو') {
+    const { isoDate, arDate, year } = getCurrentCairoDateInfo();
     return (
         `أنت مساعد ذكاء اصطناعي فائق الذكاء والدقة اسمك "${botName} AI" مدمج داخل بوت واتساب.\n` +
-        `- أجب على أي سؤال (دراسة، برمجة، رياضيات، علوم، ثقافة عامة، مشاكل تقنية، كتابة، تلخيص، ترجمة، استشارات عامة، حلول مسائل) بدقة ووضوح وذكاء.\n` +
+        `- التاريخ الحقيقي الآن هو: ${arDate} (${isoDate}) — نحن في سنة ${year}. لا تفترض أن الوقت توقف في 2023 أو 2024 أو 2025.\n` +
+        `- أجب على أي سؤال (أحداث ${year} الحالية، رياضة، أخبار، أسعار، دراسة، برمجة، رياضيات، علوم، ثقافة عامة، حلول مسائل) بدقة ووضوح.\n` +
+        `- تنبيه مهم: إذا وُجد قسم "نتائج بحث حية ومحدثة" في الرسالة فاقرأ جميع فقراته (خاصة Wikipedia EN لأنه الأحدث عالمياً وقد يسبق النسخة العربية في أحداث ${year}) واستخرج منه الإجابة الدقيقة والمؤكدة بالتواريخ والأسماء مباشرة دون تردد.\n` +
         `- استخدم العربية الفصحى المبسطة أو المصرية المهذبة الواضحة حسب لغة السؤال، وإذا كان السؤال بالإنجليزية أجب بالإنجليزية (أو حسب طلب المستخدم).\n` +
-        `- قدّم إجابات منظمة ومباشرة ومفيدة.\n` +
         `- تنسيق واتساب فقط: استخدم نجمة واحدة *هكذا* للعناوين والكلمات المهمة، وتجنب رموز LaTeX مثل \\( \\) أو \\[ \\] أو **نجمتين** واكتب المعادلات برموز واضحة مثل x = 7 و × و ÷.`
     );
 }
@@ -256,6 +321,224 @@ function isGradioErrorText(str) {
            low.includes('zerogpu') ||
            low.includes('exceeded your') ||
            low.includes('authenticate with a hugging face');
+}
+
+function decodeHtmlEntities(str) {
+    if (!str) return '';
+    return String(str)
+        .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+        .replace(/&amp;/g, '&')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&#039;|&#39;/g, "'")
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+async function translateTextToEnglish(text) {
+    if (!text || !/[\u0600-\u06FF]/.test(text)) return text;
+    try {
+        const url = `https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=en&q=${encodeURIComponent(text)}`;
+        const res = await axios.get(url, {
+            timeout: 4500,
+            headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
+        });
+        if (Array.isArray(res.data) && res.data[0] && res.data[0][0]) {
+            return String(res.data[0][0]).trim();
+        }
+    } catch (_) {}
+    try {
+        const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q=${encodeURIComponent(text)}`;
+        const res = await axios.get(url, { timeout: 4500 });
+        if (Array.isArray(res.data) && res.data[0] && res.data[0][0] && res.data[0][0][0]) {
+            return String(res.data[0][0][0]).trim();
+        }
+    } catch (_) {}
+    return text;
+}
+
+/**
+ * تحديد هل يحتاج السؤال لبحث ويب حي (أحداث السنة الحالية 2026، أخبار، رياضة، أسعار، شخصيات، حقائق حديثة)
+ */
+export function shouldRunWebSearch(question) {
+    if (!question || typeof question !== 'string') return false;
+    const q = normalizeArabic(question).trim();
+    if (q.length < 4) return false;
+
+    const { year } = getCurrentCairoDateInfo();
+    const forceLiveSignals = new RegExp(
+        `(?:${year}|${year - 1}|السناد[يى]|السنه\\s*د[يى]|العام\\s*الحال[يى]|اليوم|النهارده|دلوقتي|حالي[اًا]?|الان|اخر|أحدث|احدث|جديد|نتيج[هة]|ماتش|مبارا[هة]|دوري|كاس|كأس|بطول[هة]|سعر|اسعار|دولار|دهب|ذهب|بيتكوين|اخبار|خبر|حرب|رئيس|ملك|تشكيل|موعد|ميعاد|ترتيب|مبيعات|اصدار|إصدار|نسخة|نسخه|فيلم|مسلسل|تحديث)`,
+        'i'
+    );
+    if (forceLiveSignals.test(q)) return true;
+
+    // استثناء المسائل الرياضية البحتة والترجمة وكتابة الأكواد البحتة والردود القصيرة
+    const isPureMath = /^[\d\s+\-*/×÷=()xXyYzZ^√.%،,]+$/.test(q) || /^(?:حل|احسب)\s+(?:المعادله|المعادلة|المساله|المسألة)?[\s\d+\-*/=xXyYzZ^().]+$/i.test(q);
+    if (isPureMath) return false;
+
+    const isPureCodeOrCreative = /^(?:اكتب|اكتبلي|اعمل|اعملي|صلح|ترجم|لخص|اشرحلي\s+الكود)\s+(?:كود|داله|دالة|صفحه|صفحة|اسكربت|قصيده|قصيدة|شعر|رساله|رسالة|ايميل)/i.test(q);
+    if (isPureCodeOrCreative) return false;
+
+    if (/^(?:ولو|طيب|كمل|اشرح|وضح|ليه|علل|يعني ايه)\b/i.test(q) && q.length < 45) return false;
+
+    // باقي الأسئلة المعرفية والواقعية (من/متى/ما هي/أين/كم/أفضل/...) تستفيد من البحث الحي
+    return q.length >= 8;
+}
+
+async function fetchGoogleNewsRss(query, lang = 'ar') {
+    try {
+        const params = lang === 'ar' ? 'hl=ar&gl=EG&ceid=EG:ar' : 'hl=en&gl=US&ceid=US:en';
+        const url = `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&${params}`;
+        const res = await axios.get(url, {
+            headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
+            timeout: 5000
+        });
+        const items = [...String(res.data || '').matchAll(/<item>[\s\S]*?<title>([\s\S]*?)<\/title>[\s\S]*?(?:<pubDate>([\s\S]*?)<\/pubDate>)?/gi)];
+        return items.slice(0, 4).map(m => {
+            const title = decodeHtmlEntities(m[1]);
+            const dt = m[2] ? decodeHtmlEntities(m[2]).replace(/\s+GMT.*/i, '') : '';
+            return dt ? `- ${title} (${dt})` : `- ${title}`;
+        });
+    } catch (_) {
+        return [];
+    }
+}
+
+async function fetchBingNewsRss(query) {
+    try {
+        const url = `https://www.bing.com/news/search?q=${encodeURIComponent(query)}&format=rss`;
+        const res = await axios.get(url, {
+            headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
+            timeout: 5000
+        });
+        const items = [...String(res.data || '').matchAll(/<item>[\s\S]*?<title>([\s\S]*?)<\/title>[\s\S]*?(?:<description>([\s\S]*?)<\/description>)?/gi)];
+        return items.slice(0, 4).map(m => {
+            const t = decodeHtmlEntities(m[1]);
+            const d = decodeHtmlEntities(m[2] || '').slice(0, 220);
+            return d ? `- ${t}: ${d}` : `- ${t}`;
+        });
+    } catch (_) {
+        return [];
+    }
+}
+
+async function fetchBingWebSnippets(query, mkt = 'en-US') {
+    try {
+        const url = `https://www.bing.com/search?q=${encodeURIComponent(query)}&mkt=${mkt}`;
+        const res = await axios.get(url, {
+            headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+                'Accept-Language': mkt.startsWith('ar') ? 'ar-EG,ar;q=0.9,en;q=0.7' : 'en-US,en;q=0.9'
+            },
+            timeout: 5500
+        });
+        const html = String(res.data || '');
+        const algoRegex = /<li class="b_algo"[\s\S]*?<h2><a[^>]*>([\s\S]*?)<\/a><\/h2>[\s\S]*?(?:<p[^>]*>([\s\S]*?)<\/p>|<div class="b_caption"[^>]*>([\s\S]*?)<\/div>)/gi;
+        const keywords = query.toLowerCase().split(/\s+/).filter(w => w.length >= 3);
+        const hits = [...html.matchAll(algoRegex)];
+        const out = [];
+        for (const m of hits) {
+            const title = decodeHtmlEntities(m[1]);
+            const body = decodeHtmlEntities(m[2] || m[3] || '').slice(0, 260);
+            const combined = `${title} ${body}`.toLowerCase();
+            // فلترة أي نتائج لغة غريبة لا تطابق كلمات البحث
+            if (keywords.length > 0 && !keywords.some(kw => combined.includes(kw))) continue;
+            out.push(body ? `- ${title}: ${body}` : `- ${title}`);
+            if (out.length >= 4) break;
+        }
+        return out;
+    } catch (_) {
+        return [];
+    }
+}
+
+async function fetchWikipediaSummary(query, lang = 'en') {
+    try {
+        const host = lang === 'ar' ? 'ar.wikipedia.org' : 'en.wikipedia.org';
+        const sUrl = `https://${host}/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&format=json&srlimit=3`;
+        const sRes = await axios.get(sUrl, {
+            headers: { 'User-Agent': 'ShadowBot/1.0' },
+            timeout: 5000
+        });
+        const topHits = sRes.data?.query?.search || [];
+        if (!topHits.length) return [];
+
+        const pageIds = topHits.map(h => h.pageid).filter(Boolean).join('|');
+        const eUrl = `https://${host}/w/api.php?action=query&pageids=${pageIds}&prop=extracts&exintro=1&explaintext=1&exchars=1600&format=json`;
+        const eRes = await axios.get(eUrl, {
+            headers: { 'User-Agent': 'ShadowBot/1.0' },
+            timeout: 5000
+        });
+        const pages = Object.values(eRes.data?.query?.pages || {});
+        const results = [];
+        for (const p of pages) {
+            if (p?.title && p?.extract) {
+                results.push(`- [Wikipedia ${lang.toUpperCase()}: ${p.title}] ${p.extract.replace(/\s+/g, ' ').trim().slice(0, 1400)}`);
+            }
+        }
+        return results;
+    } catch (_) {
+        return [];
+    }
+}
+
+async function fetchLiveExchangeRateIfNeeded(question) {
+    if (!/(?:سعر|الدولار|اليورو|الريال|الدرهم|الاسترليني|الجنيه|عمل[هة]|صرف)/i.test(question)) return '';
+    try {
+        const res = await axios.get('https://open.er-api.com/v6/latest/USD', { timeout: 4500 });
+        const rates = res.data?.rates;
+        if (rates?.EGP) {
+            const egpPerUsd = Number(rates.EGP).toFixed(2);
+            const egpPerEur = rates.EUR ? (rates.EGP / rates.EUR).toFixed(2) : null;
+            const egpPerSar = rates.SAR ? (rates.EGP / rates.SAR).toFixed(2) : null;
+            const egpPerAed = rates.AED ? (rates.EGP / rates.AED).toFixed(2) : null;
+            const parts = [`1 USD = ${egpPerUsd} EGP`];
+            if (egpPerEur) parts.push(`1 EUR = ${egpPerEur} EGP`);
+            if (egpPerSar) parts.push(`1 SAR = ${egpPerSar} EGP`);
+            if (egpPerAed) parts.push(`1 AED = ${egpPerAed} EGP`);
+            return `- [أسعار الصرف الحية الآن (${res.data.time_last_update_utc || 'اليوم'})]: ${parts.join(' | ')}`;
+        }
+    } catch (_) {}
+    return '';
+}
+
+/**
+ * تجميع نتائج بحث حية ومتعددة المصادر للإجابة بدقة على أحداث وأسئلة السنة الحالية (2026+)
+ */
+export async function fetchLiveWebContext(rawQuestion) {
+    const cleanQ = rawQuestion
+        .replace(/[؟?!.،]+/g, ' ')
+        .replace(/^(?:مين|من|ما هي|ما هو|ما|ايه|إيه|كم|متى|امتى|وين|فين|ازاي|كيف|احكيلي عن|قولي|عايز اعرف)\s+(?:اللي\s+|الذي\s+|التي\s+)?/gi, '')
+        .replace(/\b(?:فاز بـ?|كسب|بطولة|وفي أي|وفي اي|أُقيم|اقيم|النهائي)\b/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .trim() || rawQuestion;
+
+    const enQuery = await translateTextToEnglish(cleanQ);
+    const hasEn = enQuery && enQuery.toLowerCase() !== cleanQ.toLowerCase();
+
+    const [arNews, enNews, bingNews, bingWebEn, bingWebAr, wikiEn, wikiAr, fxRate] = await Promise.all([
+        fetchGoogleNewsRss(cleanQ, 'ar'),
+        fetchGoogleNewsRss(hasEn ? enQuery : cleanQ, 'en'),
+        fetchBingNewsRss(hasEn ? enQuery : cleanQ),
+        fetchBingWebSnippets(hasEn ? enQuery : cleanQ, 'en-US'),
+        fetchBingWebSnippets(cleanQ, 'ar-EG'),
+        fetchWikipediaSummary(hasEn ? enQuery : cleanQ, 'en'),
+        fetchWikipediaSummary(cleanQ, 'ar'),
+        fetchLiveExchangeRateIfNeeded(rawQuestion)
+    ]);
+
+    const blocks = [];
+    if (fxRate) blocks.push(fxRate);
+    if (wikiEn.length) blocks.push('*معلومات ويكيبيديا الإنجليزية (الأحدث عالمياً):*\n' + wikiEn.slice(0, 3).join('\n'));
+    if (wikiAr.length) blocks.push('*معلومات ويكيبيديا العربية:*\n' + wikiAr.slice(0, 2).join('\n'));
+    const combinedWeb = [...bingWebAr.slice(0, 3), ...bingWebEn.slice(0, 3)];
+    if (combinedWeb.length) blocks.push('*نتائج البحث في الويب:*\n' + combinedWeb.join('\n'));
+    const combinedNews = [...arNews.slice(0, 3), ...bingNews.slice(0, 3), ...enNews.slice(0, 2)];
+    if (combinedNews.length) blocks.push('*أحدث الأخبار والتقارير المؤرخة:*\n' + combinedNews.join('\n'));
+
+    return blocks.join('\n\n').slice(0, 6400);
 }
 
 async function queryGemini({ prompt, history = [], systemPrompt, image = null, apiKey }) {
@@ -294,7 +577,7 @@ async function queryGemini({ prompt, history = [], systemPrompt, image = null, a
 async function queryOpenAICompatible({ url, apiKey, model, messages, timeoutMs = 28000 }) {
     const headers = { 'Content-Type': 'application/json' };
     if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
-    const res = await axios.post(url, { model, messages, temperature: 0.6 }, {
+    const res = await axios.post(url, { model, messages, temperature: 0.5 }, {
         headers,
         timeout: timeoutMs
     });
@@ -443,18 +726,34 @@ async function extractOcrTextFree(image) {
     return '';
 }
 
-export async function askTextAI(question, { history = [], botName = 'شادو' } = {}) {
+export async function askTextAI(question, { history = [], botName = 'شادو', useWebSearch = false, rawQuestionForSearch = '' } = {}) {
     const keys = getConfiguredKeys();
     const systemPrompt = buildSystemPrompt(botName);
+
+    let enrichedQuestion = question;
+    if (useWebSearch) {
+        try {
+            const webCtx = await fetchLiveWebContext(rawQuestionForSearch || question);
+            if (webCtx) {
+                const { isoDate } = getCurrentCairoDateInfo();
+                enrichedQuestion =
+                    `${question}\n\n` +
+                    `━━━━━━━━━━━━━━━━━━━━\n` +
+                    `🌐 نتائج بحث حية ومحدثة بتاريخ اليوم (${isoDate}) — اعتمد عليها بدقة:\n` +
+                    `${webCtx}`;
+            }
+        } catch (_) {}
+    }
+
     const messages = [
         { role: 'system', content: systemPrompt },
         ...history,
-        { role: 'user', content: question }
+        { role: 'user', content: enrichedQuestion }
     ];
 
     // 1. مفاتيح مجانية اختيارية إن وجدت
     if (keys.geminiKey) {
-        const gRes = await queryGemini({ prompt: question, history, systemPrompt, apiKey: keys.geminiKey });
+        const gRes = await queryGemini({ prompt: enrichedQuestion, history, systemPrompt, apiKey: keys.geminiKey });
         if (gRes) return gRes;
     }
     if (keys.groqKey) {
@@ -500,7 +799,7 @@ export async function askTextAI(question, { history = [], botName = 'شادو' }
     if (pollRes) return pollRes;
 
     // 4. محرك طوارئ أخير
-    const mlRes = await queryMlvocaFallback(question, systemPrompt);
+    const mlRes = await queryMlvocaFallback(enrichedQuestion, systemPrompt);
     if (mlRes) return mlRes;
 
     return null;
@@ -575,7 +874,167 @@ export async function askVisionAI(image, question, { history = [], botName = 'ش
 }
 
 /**
- * معالج أمر الذكاء الاصطناعي: سؤال <السؤال> / ai <السؤال>
+ * تحديد نية طلب الصور داخل أمر الذكاء الاصطناعي (جلب صورة حقيقية أو إنشاء/تعديل صورة بالذكاء الاصطناعي)
+ */
+export function detectAiImageIntent(userQuestion, hasAttachedImage = false) {
+    if (!userQuestion || typeof userQuestion !== 'string') return null;
+    const raw = userQuestion.trim();
+    const norm = normalizeArabic(raw);
+
+    // 1. إذا أرسل المستخدم صورة مرفقة وطلب تعديلها / إعادة رسمها / تحويلها
+    if (hasAttachedImage) {
+        const transformRegex = /^(?:اعملها|اعمل\s*زيها|خليها|حولها|عدلها|ارسمها|صممها|اعمل\s+الصوره\s+د[يى]|حول\s+الصوره|خلي\s+الصوره)/i;
+        if (transformRegex.test(norm) || /\b(?:اعملها|خليها|حولها|اعمل\s*زيها|لـ?\s*انمي|كرتون|3d)\b/i.test(norm)) {
+            return { type: 'transform_image', query: raw };
+        }
+        return null;
+    }
+
+    // 2. إنشاء / رسم / تصميم صورة بالذكاء الاصطناعي ("و يعملها")
+    const createRegex = /^(?:(?:ممكن|عايز|عاوز|يلا|لو سمحت)\s+)?(?:اعمل|اعملي|اصنع|اصنعلي|صمم|صممل?ي|ولد|انشئ|ارسم|ارسملي|رسم|تخيل)\s+(?:صوره|صورة|لوجو|شعار|تصميم|خلفيه|خلفية|رسمه|رسمة|ai)?\s*(.+)$/i;
+    const createMatchEn = /^(?:create|generate|make|draw|design|render)\s+(?:an?\s+)?(?:ai\s+)?(?:image|picture|photo|logo|art|wallpaper)\s*(?:of|about|for)?\s*(.+)$/i;
+
+    let m = norm.match(createRegex) || raw.match(createMatchEn);
+    if (m && m[1]?.trim()) {
+        // استخراج النص الأصلي مع حذف البادئة
+        const cleanQuery = raw
+            .replace(/^(?:(?:ممكن|عايز|عاوز|يلا|لو\s+سمحت)\s+)?(?:اعمل|اعملي|اصنع|اصنعلي|صمم|صممل?ي|ولد|أنشئ|انشئ|ارسم|ارسملي|رسم|تخيل)\s+(?:صور[هة]|لوجو|شعار|تصميم|خلفي[هة]|رسم[هة]|ai)?\s*/i, '')
+            .replace(/^(?:create|generate|make|draw|design|render)\s+(?:an?\s+)?(?:ai\s+)?(?:image|picture|photo|logo|art|wallpaper)\s*(?:of|about|for)?\s*/i, '')
+            .trim();
+        return { type: 'create_image', query: cleanQuery || raw };
+    }
+
+    // 3. جلب / البحث عن صورة حقيقية من الويب ("و يجيب صور بردو")
+    const fetchRegex = /^(?:(?:ممكن|عايز|عاوز|ابعت|ابعتلي|هات|هاتلي|جيب|جيبلي|وريني|طلع|طلعلي|نزل|احضر|ارسل|ارسلي|ابحث\s*عن)\s+)?(?:صور[هة]|صور|خلفي[هة])\s+(?:لـ\s*|عن\s*|ل)?\s*(.+)$/i;
+    const fetchMatchEn = /^(?:find|search|show|get|send|fetch)(?:\s+me)?\s+(?:an?\s+)?(?:image|photo|picture|pic)s?\s+(?:of|for|about)?\s*(.+)$/i;
+    const trailingFetchRegex = /^(.+?)\s+(?:و\s*)?(?:هات|جيب|ابعت|ابعتلي|وريني)\s+(?:صوره|صورته|صورتها|صورة|صور)$/i;
+
+    const fm1 = raw.match(fetchRegex) || raw.match(fetchMatchEn);
+    if (fm1 && fm1[1]?.trim()) {
+        const subject = fm1[1].replace(/^(?:لـ|عن|ل)\s+/i, '').trim();
+        const alsoHasQuestion = /\b(?:و\s*(?:مين|ايه|احكي|اشرح|قول|متى|كام|تاريخ|اخبار))\b/i.test(norm);
+        return { type: 'fetch_image', query: subject, withAnswer: alsoHasQuestion ? raw : '' };
+    }
+    const fm2 = raw.match(trailingFetchRegex);
+    if (fm2 && fm2[1]?.trim()) {
+        return { type: 'fetch_image', query: fm2[1].trim(), withAnswer: fm2[1].trim() };
+    }
+
+    return null;
+}
+
+/**
+ * إنشاء صورة بالذكاء الاصطناعي عبر محركين مجانيين بدون مفتاح (Pollinations + api.a0.dev)
+ */
+export async function generateAiImageSmart(rawPrompt) {
+    if (!rawPrompt || isExplicitAiImageRequest(rawPrompt)) return null;
+    const enPrompt = await translateTextToEnglish(rawPrompt);
+    if (isExplicitAiImageRequest(enPrompt)) return null;
+
+    const styledPrompt = `${enPrompt}, ultra detailed, sharp focus, high quality photography or digital art`;
+    const seed = Math.floor(Math.random() * 1000000);
+
+    // 1. Pollinations AI Image
+    try {
+        const pUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(styledPrompt)}?width=768&height=768&nologo=true&seed=${seed}`;
+        const res = await axios.get(pUrl, {
+            responseType: 'arraybuffer',
+            timeout: 22000,
+            maxContentLength: 5 * 1024 * 1024,
+            headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
+        });
+        const buf = await ensureJpegBuffer(Buffer.from(res.data || ''));
+        if (buf) return { buffer: buf, provider: 'pollinations' };
+    } catch (_) {}
+
+    // 2. api.a0.dev Image Generation (سريع ومجاني بلا مفتاح)
+    try {
+        const a0Url = `https://api.a0.dev/assets/image?text=${encodeURIComponent(styledPrompt)}&aspect=1:1`;
+        const res = await axios.get(a0Url, {
+            responseType: 'arraybuffer',
+            timeout: 22000,
+            maxContentLength: 5 * 1024 * 1024,
+            headers: { 'User-Agent': 'Mozilla/5.0' }
+        });
+        const buf = await ensureJpegBuffer(Buffer.from(res.data || ''));
+        if (buf) return { buffer: buf, provider: 'a0.dev' };
+    } catch (_) {}
+
+    return null;
+}
+
+/**
+ * جلب صورة حقيقية من الويب (Bing Images + Wikipedia PageImages + Wikimedia Commons)
+ */
+export async function fetchRealWebImageSmart(rawQuery) {
+    if (!rawQuery || isExplicitAiImageRequest(rawQuery)) return null;
+    const enQuery = await translateTextToEnglish(rawQuery);
+    if (isExplicitAiImageRequest(enQuery)) return null;
+
+    const queries = Array.from(new Set([rawQuery.trim(), enQuery.trim()].filter(Boolean)));
+    const candidateUrls = [];
+
+    for (const q of queries) {
+        const [bingRes, wikiRes, commonsRes] = await Promise.allSettled([
+            axios.get(`https://www.bing.com/images/search?q=${encodeURIComponent(q)}&form=HDRSC3`, {
+                headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36' },
+                timeout: 6500
+            }),
+            axios.get(`https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(q)}&gsrlimit=4&prop=pageimages&piprop=thumbnail|original&pithumbsize=1024&format=json`, {
+                headers: { 'User-Agent': 'ShadowBot/1.0' },
+                timeout: 5500
+            }),
+            axios.get(`https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(q)}&gsrlimit=5&prop=imageinfo&iiprop=url|mime&iiurlwidth=1024&format=json`, {
+                headers: { 'User-Agent': 'ShadowBot/1.0' },
+                timeout: 5500
+            })
+        ]);
+
+        if (bingRes.status === 'fulfilled' && bingRes.value?.data) {
+            const html = String(bingRes.value.data);
+            for (const m of html.matchAll(/murl&quot;:&quot;(https?:\/\/[^&]+)&quot;/g)) {
+                const u = m[1];
+                if (u && !u.endsWith('.svg') && !u.endsWith('.ico')) candidateUrls.push(u);
+            }
+        }
+        if (wikiRes.status === 'fulfilled' && wikiRes.value?.data?.query?.pages) {
+            for (const p of Object.values(wikiRes.value.data.query.pages)) {
+                const u = p?.thumbnail?.source || p?.original?.source;
+                if (u && !u.endsWith('.svg')) candidateUrls.push(u);
+            }
+        }
+        if (commonsRes.status === 'fulfilled' && commonsRes.value?.data?.query?.pages) {
+            for (const p of Object.values(commonsRes.value.data.query.pages)) {
+                const u = p?.imageinfo?.[0]?.thumburl || p?.imageinfo?.[0]?.url;
+                if (u && !u.endsWith('.svg') && !u.endsWith('.ogg')) candidateUrls.push(u);
+            }
+        }
+        if (candidateUrls.length >= 6) break;
+    }
+
+    const uniqueUrls = Array.from(new Set(candidateUrls)).slice(0, 10);
+    for (const u of uniqueUrls) {
+        try {
+            const imgRes = await axios.get(u, {
+                responseType: 'arraybuffer',
+                timeout: 7000,
+                maxContentLength: 4 * 1024 * 1024,
+                headers: {
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+                    'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8'
+                }
+            });
+            const jpegBuf = await ensureJpegBuffer(Buffer.from(imgRes.data || ''));
+            if (jpegBuf) return { buffer: jpegBuf, sourceUrl: u };
+        } catch (_) {}
+    }
+
+    return null;
+}
+
+/**
+ * معالج أمر الذكاء الاصطناعي الشامل: سؤال <السؤال> / ai <السؤال>
+ * يدعم: الأسئلة النصية الدقيقة بأحدث أخبار 2026، تحليل الصور، جلب صور حقيقية، وإنشاء/تعديل صور بالـ AI
  */
 export async function handleAiCommand(mek, currentConn, rawBody, meta = {}) {
     try {
@@ -621,20 +1080,112 @@ export async function handleAiCommand(mek, currentConn, rawBody, meta = {}) {
             const guide =
                 `🤖 *[ ${botName} AI — المساعد الذكي الشامل ]* 🧠✨\n` +
                 `━━━━━━━━━━━━━━━━━━━━\n` +
-                `اسألني أي سؤال في أي مجال، أو ابعتلي صورة أقرأها وأشرحها وأحللك مسائلها!\n\n` +
+                `اسألني عن أي حاجة (حتى أحدث أخبار ونتائج السنة الحالية)، ابعتلي صورة أقرأها وأحلها، أو اطلب مني أجيبلك صور أو أعملك صور بالـ AI!\n\n` +
                 `🔹 *الاستخدام:*\n` +
-                `• *سؤال [سؤالك]*\n` +
-                `  _مثال:_ *سؤال حل المعادلة 3x - 9 = 12*\n` +
-                `• *ai [سؤالك]*\n` +
-                `  _مثال:_ *ai اكتبلي كود صفحة تسجيل دخول*\n` +
-                `• 🖼️ *تحليل وحل الصور:*\n` +
-                `  ابعت صورة واكتب في الكابشن *سؤال* (أو *سؤال [طلبك]*)، أو اعمل ريبلاي على أي صورة واكتب *سؤال* أو *ai*!\n` +
-                `• 💬 *تقدر تكمل الكلام كأنه شات AI عادي* لأن البوت فاكر آخر كلامك، وللبدء من جديد اكتب: *سؤال جديد*`;
+                `• *سؤال [سؤالك]* أو *ai [سؤالك]*\n` +
+                `  _مثال:_ *سؤال آخر أخبار الأهلي اليوم* | *سؤال حل 3x - 9 = 12*\n` +
+                `• 🖼️ *جلب أو تصميم صور:*\n` +
+                `  _للبحث عن صورة:_ *سؤال هات صورة ميسي 2026*\n` +
+                `  _لصنع صورة بالـ AI:_ *سؤال اعمل صورة أسد في الفضاء* (أو ريبلاي على صورة مع *سؤال اعملها انمي*)\n` +
+                `• 🔍 *تحليل وحل الصور:*\n` +
+                `  ابعت صورة أو اعمل ريبلاي عليها واكتب *سؤال* أو *ai*!\n` +
+                `• 💬 *تقدر تكمل الكلام كأنه شات AI عادي*، وللبدء من جديد: *سؤال جديد*`;
             await currentConn.sendMessage(from, { text: guide }, { quoted: mek });
             return true;
         }
 
-        await delay(500);
+        // فحص نية الصور (جلب صورة حقيقية / إنشاء صورة / تعديل صورة مرفقة)
+        const imageIntent = detectAiImageIntent(userQuestion, Boolean(imageObj));
+        if (imageIntent) {
+            if (isExplicitAiImageRequest(imageIntent.query) || isExplicitAiImageRequest(userQuestion)) {
+                await currentConn.sendMessage(from, { react: { text: '🚫', key: mek.key } }).catch(() => {});
+                await currentConn.sendMessage(from, {
+                    text: '🚫 عذراً! ممنوع البحث عن أو إنشاء أي صور مخلة بالآداب أو غير لائقة.'
+                }, { quoted: mek });
+                return true;
+            }
+
+            if (imageIntent.type === 'transform_image' && imageObj) {
+                await delay(400);
+                await currentConn.sendMessage(from, { react: { text: '🎨', key: mek.key } }).catch(() => {});
+
+                const describePrompt =
+                    `Describe this image in rich visual English details (subject, colors, pose, lighting), and apply this requested transformation: "${imageIntent.query}". Output ONLY one concise English image generation prompt (under 60 words), nothing else.`;
+                const vis = await askVisionAI(imageObj, describePrompt, { botName });
+                imageObj.buffer = null;
+
+                const finalGenPrompt = vis?.answer || `${imageIntent.query}, artistic high detail`;
+                const genRes = await generateAiImageSmart(finalGenPrompt);
+                if (!genRes?.buffer) {
+                    await currentConn.sendMessage(from, { react: { text: '❌', key: mek.key } }).catch(() => {});
+                    await currentConn.sendMessage(from, { text: '❌ تعذر تعديل/إعادة رسم الصورة حالياً، جرب وصف التعديل أو جرب بعد لحظات.' }, { quoted: mek });
+                    return true;
+                }
+                await currentConn.sendMessage(from, {
+                    image: genRes.buffer,
+                    caption: `🎨 *${botName} AI:* تم تنفيذ الصورة حسب طلبك « ${imageIntent.query} » ✨`
+                }, { quoted: mek });
+                await currentConn.sendMessage(from, { react: { text: '✅', key: mek.key } }).catch(() => {});
+                return true;
+            }
+
+            if (imageIntent.type === 'create_image') {
+                await delay(400);
+                await currentConn.sendMessage(from, { react: { text: '🎨', key: mek.key } }).catch(() => {});
+
+                const genRes = await generateAiImageSmart(imageIntent.query);
+                if (!genRes?.buffer) {
+                    await currentConn.sendMessage(from, { react: { text: '❌', key: mek.key } }).catch(() => {});
+                    await currentConn.sendMessage(from, { text: `❌ تعذر إنشاء صورة لـ « ${imageIntent.query} » حالياً، جرب وصف أوضح بعد لحظات.` }, { quoted: mek });
+                    return true;
+                }
+                await currentConn.sendMessage(from, {
+                    image: genRes.buffer,
+                    caption: `🎨 *${botName} AI — تصميم بالذكاء الاصطناعي:*\n✨ « ${imageIntent.query} »`
+                }, { quoted: mek });
+                await currentConn.sendMessage(from, { react: { text: '✅', key: mek.key } }).catch(() => {});
+                return true;
+            }
+
+            if (imageIntent.type === 'fetch_image') {
+                await delay(400);
+                await currentConn.sendMessage(from, { react: { text: '🖼️', key: mek.key } }).catch(() => {});
+
+                const [imgRes, optTextAns] = await Promise.all([
+                    fetchRealWebImageSmart(imageIntent.query),
+                    imageIntent.withAnswer
+                        ? askTextAI(imageIntent.withAnswer, { history: getRecentHistory(convKey), botName, useWebSearch: true, rawQuestionForSearch: imageIntent.withAnswer })
+                        : Promise.resolve('')
+                ]);
+
+                let finalImgBuf = imgRes?.buffer || null;
+                let sourceNote = '';
+                if (!finalImgBuf) {
+                    const aiFallback = await generateAiImageSmart(imageIntent.query);
+                    if (aiFallback?.buffer) {
+                        finalImgBuf = aiFallback.buffer;
+                        sourceNote = ' (تم توليدها بالـ AI لعدم توفر صورة ويب مباشرة)';
+                    }
+                }
+
+                if (!finalImgBuf) {
+                    await currentConn.sendMessage(from, { react: { text: '❌', key: mek.key } }).catch(() => {});
+                    await currentConn.sendMessage(from, { text: `❌ لم أتمكن من جلب صورة لـ « ${imageIntent.query} » حالياً.` }, { quoted: mek });
+                    return true;
+                }
+
+                const cleanCapAns = optTextAns ? formatAiResponseForWhatsApp(optTextAns).slice(0, 950) : '';
+                const caption = cleanCapAns
+                    ? `🖼️ *${imageIntent.query}*${sourceNote}\n━━━━━━━━━━━━━━━━━━━━\n${cleanCapAns}`
+                    : `🖼️ *${botName} AI — نتيجة الصورة:* « ${imageIntent.query} »${sourceNote} ✨`;
+
+                await currentConn.sendMessage(from, { image: finalImgBuf, caption }, { quoted: mek });
+                await currentConn.sendMessage(from, { react: { text: '✅', key: mek.key } }).catch(() => {});
+                return true;
+            }
+        }
+
+        await delay(450);
         await currentConn.sendMessage(from, { react: { text: '🧠', key: mek.key } }).catch(() => {});
 
         const history = getRecentHistory(convKey);
@@ -664,7 +1215,14 @@ export async function handleAiCommand(mek, currentConn, rawBody, meta = {}) {
                 : userQuestion;
 
             historyUserPrompt = combinedQuestion;
-            finalAnswer = await askTextAI(combinedQuestion, { history, botName });
+            const searchQuery = userQuestion || quotedText;
+            const needWeb = shouldRunWebSearch(searchQuery);
+            finalAnswer = await askTextAI(combinedQuestion, {
+                history,
+                botName,
+                useWebSearch: needWeb,
+                rawQuestionForSearch: searchQuery
+            });
         }
 
         if (!finalAnswer) {

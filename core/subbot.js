@@ -2270,24 +2270,114 @@ export function updateSubBotGender(phone, newGender) {
 }
 
 /**
- * تحديث قائمة الحجاج للبوت الفرعي (إضافة أو إزالة)
+ * تحديث قائمة الحجاج للبوت الفرعي (إضافة أو إزالة مع دعم الحج الفرعي والأساسي وتعدد المعرفات PN/LID)
  */
-export function updateSubBotHajj(phone, targetNum, action = 'add') {
-    const cleanPhone = cleanPhoneNumber(phone);
-    const cleanTarget = cleanPhoneNumber(targetNum) || String(targetNum).replace(/[^0-9]/g, '');
-    if (!cleanPhone || !cleanTarget) return false;
+export function updateSubBotHajj(phone, targetIds, action = 'add', rank = 'assistant') {
+    const cleanPhone = cleanPhoneNumber(phone) || String(phone || '').replace(/[^0-9]/g, '');
+    if (!cleanPhone) return false;
+
+    const rawList = Array.isArray(targetIds) ? targetIds : [targetIds];
+    const targetAliases = new Set();
+    for (const raw of rawList) {
+        if (!raw) continue;
+        const digits = String(raw).split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
+        if (!digits) continue;
+        targetAliases.add(digits);
+        const cp = cleanPhoneNumber(digits);
+        if (cp) targetAliases.add(cp);
+        if (cp && cp.startsWith('201') && cp.length === 12) {
+            targetAliases.add('0' + cp.slice(2));
+        }
+    }
+    const aliases = Array.from(targetAliases);
+    if (aliases.length === 0) return false;
+
+    const applyToCfg = (cfg) => {
+        if (!cfg || typeof cfg !== 'object') return;
+        if (!Array.isArray(cfg.subHajjUsers)) cfg.subHajjUsers = [];
+        if (!Array.isArray(cfg.subMainHajjUsers)) cfg.subMainHajjUsers = [];
+        if (!Array.isArray(cfg.hajjAliasGroups)) cfg.hajjAliasGroups = [];
+
+        const protectedOwnerSet = new Set(['201129249396', '01129249396', '194961618301016']);
+        if (cfg.adminPhone) {
+            const ap = cleanPhoneNumber(cfg.adminPhone) || String(cfg.adminPhone).replace(/[^0-9]/g, '');
+            if (ap) {
+                protectedOwnerSet.add(ap);
+                if (ap.startsWith('201') && ap.length === 12) protectedOwnerSet.add('0' + ap.slice(2));
+            }
+        }
+        if (cfg.adminLid) {
+            const al = String(cfg.adminLid).replace(/[^0-9]/g, '');
+            if (al) protectedOwnerSet.add(al);
+        }
+        if (cfg.adminJid) {
+            const aj = String(cfg.adminJid).split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
+            if (aj) protectedOwnerSet.add(aj);
+        }
+
+        if (action === 'add') {
+            if (aliases.length > 1) {
+                const restGroups = [];
+                const merged = new Set(aliases);
+                for (const grp of cfg.hajjAliasGroups) {
+                    if (Array.isArray(grp) && grp.some(x => targetAliases.has(x))) {
+                        for (const x of grp) merged.add(x);
+                    } else if (Array.isArray(grp)) {
+                        restGroups.push(grp);
+                    }
+                }
+                restGroups.push(Array.from(merged));
+                cfg.hajjAliasGroups = restGroups;
+            }
+            if (rank === 'main') {
+                for (const a of aliases) {
+                    if (!cfg.subMainHajjUsers.includes(a)) cfg.subMainHajjUsers.push(a);
+                }
+                // ترقية من فرعي إلى أساسي: إزالته من قائمة الفرعي إن وجد ليبقى في رتبته الأعلى فقط
+                cfg.subHajjUsers = cfg.subHajjUsers.filter(u => !targetAliases.has(getCleanNumber(u)));
+            } else {
+                for (const a of aliases) {
+                    if (!cfg.subHajjUsers.includes(a)) cfg.subHajjUsers.push(a);
+                }
+            }
+        } else {
+            // توسيع البحث بكل المعرفات المرتبطة لهذا الشخص (PN + 01x + LID)
+            const expandedSet = new Set(aliases);
+            for (const grp of cfg.hajjAliasGroups) {
+                if (Array.isArray(grp) && grp.some(x => expandedSet.has(x))) {
+                    for (const x of grp) expandedSet.add(x);
+                }
+            }
+            // حماية المالك الأصلي للبوت الفرعي والحج شادو من الإزالة
+            const removable = new Set(Array.from(expandedSet).filter(a => !protectedOwnerSet.has(a)));
+            if (removable.size === 0) return;
+
+            const shouldKeep = (u) => {
+                const cu = getCleanNumber(u);
+                const cpn = cu ? cleanPhoneNumber(cu) : '';
+                return !removable.has(cu) && (!cpn || !removable.has(cpn));
+            };
+
+            if (rank === 'assistant') {
+                cfg.subHajjUsers = cfg.subHajjUsers.filter(shouldKeep);
+            } else {
+                // 'main' أو 'all': تنزيل كامل من الحج الفرعي والأساسي ومن أي بقايا سابقة في adminNumbers لغير المالك
+                cfg.subHajjUsers = cfg.subHajjUsers.filter(shouldKeep);
+                cfg.subMainHajjUsers = cfg.subMainHajjUsers.filter(shouldKeep);
+                if (Array.isArray(cfg.adminNumbers)) {
+                    cfg.adminNumbers = cfg.adminNumbers.filter(u => {
+                        const cu = getCleanNumber(u);
+                        if (protectedOwnerSet.has(cu)) return true;
+                        return shouldKeep(u);
+                    });
+                }
+            }
+        }
+    };
 
     const registry = loadSubBotsRegistry();
     if (registry[cleanPhone]) {
-        if (!registry[cleanPhone].subHajjUsers) registry[cleanPhone].subHajjUsers = [];
-        if (!registry[cleanPhone].adminNumbers) registry[cleanPhone].adminNumbers = [];
-        if (action === 'add') {
-            if (!registry[cleanPhone].subHajjUsers.includes(cleanTarget)) registry[cleanPhone].subHajjUsers.push(cleanTarget);
-            if (!registry[cleanPhone].adminNumbers.includes(cleanTarget)) registry[cleanPhone].adminNumbers.push(cleanTarget);
-        } else {
-            registry[cleanPhone].subHajjUsers = registry[cleanPhone].subHajjUsers.filter(u => u !== cleanTarget);
-            registry[cleanPhone].adminNumbers = registry[cleanPhone].adminNumbers.filter(u => u !== cleanTarget);
-        }
+        applyToCfg(registry[cleanPhone]);
         saveSubBotsRegistry(registry);
     }
 
@@ -2296,33 +2386,16 @@ export function updateSubBotHajj(phone, targetNum, action = 'add') {
     if (fs.existsSync(cfgPath)) {
         try {
             const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-            if (!cfg.subHajjUsers) cfg.subHajjUsers = [];
-            if (!cfg.adminNumbers) cfg.adminNumbers = [];
-            if (action === 'add') {
-                if (!cfg.subHajjUsers.includes(cleanTarget)) cfg.subHajjUsers.push(cleanTarget);
-                if (!cfg.adminNumbers.includes(cleanTarget)) cfg.adminNumbers.push(cleanTarget);
-            } else {
-                cfg.subHajjUsers = cfg.subHajjUsers.filter(u => u !== cleanTarget);
-                cfg.adminNumbers = cfg.adminNumbers.filter(u => u !== cleanTarget);
-            }
+            applyToCfg(cfg);
             fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), 'utf8');
         } catch (_) {}
     }
 
     const active = activeSubBots.get(cleanPhone);
     if (active) {
-        if (!active.cfg.subHajjUsers) active.cfg.subHajjUsers = [];
-        if (!active.cfg.adminNumbers) active.cfg.adminNumbers = [];
-        if (action === 'add') {
-            if (!active.cfg.subHajjUsers.includes(cleanTarget)) active.cfg.subHajjUsers.push(cleanTarget);
-            if (!active.cfg.adminNumbers.includes(cleanTarget)) active.cfg.adminNumbers.push(cleanTarget);
-        } else {
-            active.cfg.subHajjUsers = active.cfg.subHajjUsers.filter(u => u !== cleanTarget);
-            active.cfg.adminNumbers = active.cfg.adminNumbers.filter(u => u !== cleanTarget);
-        }
+        if (active.cfg) applyToCfg(active.cfg);
         if (active.sock && active.sock.subBotConfig) {
-            active.sock.subBotConfig.subHajjUsers = active.cfg.subHajjUsers;
-            active.sock.subBotConfig.adminNumbers = active.cfg.adminNumbers;
+            applyToCfg(active.sock.subBotConfig);
         }
     }
     return true;

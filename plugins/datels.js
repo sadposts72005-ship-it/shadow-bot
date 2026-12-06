@@ -1747,31 +1747,47 @@ const datelsHandler = {
                 }
             }
 
+            const subAdminLocal = (subAdminPhone && subAdminPhone.startsWith('201') && subAdminPhone.length === 12) ? ('0' + subAdminPhone.slice(2)) : '';
+            const subAdminJidClean = subCfg.adminJid ? getCleanNumber(subCfg.adminJid) : '';
+            const subMainHajjList = Array.isArray(subCfg.subMainHajjUsers) ? subCfg.subMainHajjUsers : [];
+            const subAssistantHajjList = Array.isArray(subCfg.subHajjUsers) ? subCfg.subHajjUsers : [];
+            const matchesSubUserList = (list = []) => list.some(item => {
+                const c = getCleanNumber(item);
+                const cPn = cleanPhoneNumber(c);
+                return (c && (c === cleanSenderNum || c === senderCleanPhone || (mappedSender && c === mappedSender))) ||
+                       (cPn && (cPn === cleanSenderNum || cPn === senderCleanPhone || (mappedSender && cPn === mappedSender))) ||
+                       item === sender;
+            });
+
+            // المالك الأصلي للبوت الفرعي (لا يشمل الحجاج المرفوعين، ولا يمكن تنزيله من أحد)
             const isSubBotOwner = isSubBot && (
                 (subAdminPhone && (cleanSenderNum === subAdminPhone || senderCleanPhone === subAdminPhone)) ||
+                (subAdminLocal && (cleanSenderNum === subAdminLocal || senderCleanPhone === subAdminLocal)) ||
                 (subAdminLid && (cleanSenderNum === subAdminLid || sender.includes(subAdminLid))) ||
-                (mappedSender && (mappedSender === subAdminPhone || mappedSender === subAdminLid || cleanPhoneNumber(mappedSender) === subAdminPhone)) ||
-                subAdminNumbers.includes(cleanSenderNum) ||
-                subAdminNumbers.includes(senderCleanPhone) ||
-                subAdminNumbers.includes(sender) ||
-                (Array.isArray(subCfg.subHajjUsers) && (subCfg.subHajjUsers.includes(cleanSenderNum) || subCfg.subHajjUsers.includes(senderCleanPhone))) ||
-                (subCfg.adminJid && (sender === subCfg.adminJid || cleanSenderNum === getCleanNumber(subCfg.adminJid))) ||
-                mek.isSubBotAdmin ||
-                mek.isSubBotMainOwner
+                (subAdminJidClean && (cleanSenderNum === subAdminJidClean || senderCleanPhone === subAdminJidClean)) ||
+                (mappedSender && (mappedSender === subAdminPhone || mappedSender === subAdminLid || mappedSender === subAdminJidClean || cleanPhoneNumber(mappedSender) === subAdminPhone || mappedSender === subAdminLocal)) ||
+                (subCfg.adminJid && (sender === subCfg.adminJid || cleanSenderNum === subAdminJidClean)) ||
+                Boolean(mek.isSubBotMainOwner)
             );
 
-            const isSubBotAdmin = isSubBotOwner || Boolean(mek.isSubBotAdmin);
+            const isSubBotMainHajj = isSubBot && !isSubBotOwner && (matchesSubUserList(subMainHajjList) || Boolean(mek.isSubBotMainHajj));
+            const isSubBotHajj = isSubBot && !isSubBotOwner && !isSubBotMainHajj && (matchesSubUserList(subAssistantHajjList) || Boolean(mek.isSubBotHajj));
+            const isSubBotAdmin = isSubBotOwner || isSubBotMainHajj;
+
             let isMainHajj = false;
+            let isAssistantHajj = false;
             let isHajj = false;
             if (isSubBot) {
-                isMainHajj = isAbsoluteOwner || isSubBotOwner || isSubBotAdmin;
-                isHajj = isMainHajj || mek.isSuperAdmin;
+                isMainHajj = isAbsoluteOwner || isSubBotOwner || isSubBotMainHajj;
+                isAssistantHajj = !isMainHajj && isSubBotHajj;
+                isHajj = isMainHajj || isAssistantHajj;
             } else {
                 isMainHajj = isAbsoluteOwner || isUserInList(sender, localDB.mainHajjUsers);
-                isHajj = isMainHajj || isUserInList(sender, localDB.hajjUsers) || mek.isSuperAdmin;
+                isAssistantHajj = !isMainHajj && isUserInList(sender, localDB.hajjUsers);
+                isHajj = isMainHajj || isAssistantHajj;
             }
             const isBotOwner = isSubBot 
-                ? (isAbsoluteOwner || isSubBotOwner || isSubBotAdmin)
+                ? (isAbsoluteOwner || isSubBotOwner || isSubBotMainHajj)
                 : isAbsoluteOwner;
 
             // استخراج النص من الرسالة
@@ -1921,8 +1937,8 @@ const datelsHandler = {
             let groupCreatorRaw = groupOwner ? getCleanNumber(groupOwner) : (creatorMember ? getCleanNumber(creatorMember.id) : '');
             const isGroupCreator = Boolean(groupCreatorRaw && cleanSenderNum && cleanSenderNum === groupCreatorRaw);
 
-            // أوامر الإشراف للمشرفين، مالك البوت، والحج الأساسي
-            const isActualRoomAdminOrOwner = isAbsoluteOwner || isMainHajj || isHajj || isBotOwner || isGroupCreator || isSenderAdmin;
+            // أوامر الإشراف للمشرفين، مالك البوت، والحج الأساسي فقط (الحج الفرعي له أوامره المخصصة ولا يدخل صلاحيات إشراف الجروب إلا إن كان مشرفاً فعلياً)
+            const isActualRoomAdminOrOwner = isAbsoluteOwner || isMainHajj || (isSubBot && isSubBotOwner) || isGroupCreator || isSenderAdmin;
 
             // فحص أدمن التنبيه المعين في هذا الجروب
             const groupWarnGivers = localDB.warnGivers?.[from] || {};
@@ -3125,9 +3141,14 @@ const datelsHandler = {
                     const targetResolvedJid = await resolveGroupParticipantJid(currentConn, target, participants, localDB);
                     const targetResolvedClean = getCleanNumber(targetResolvedJid || target);
 
-                    if (targetNum === ownerPhone || targetNum === ownerLid || targetResolvedClean === ownerPhone || localDB?.lidMap?.[targetNum] === ownerPhone) {
+                    const targetSubOwnerProtected = isSubBot && (
+                        (subAdminPhone && (targetNum === subAdminPhone || targetResolvedClean === subAdminPhone || localDB?.lidMap?.[targetNum] === subAdminPhone)) ||
+                        (subAdminLid && (targetNum === subAdminLid || targetResolvedClean === subAdminLid)) ||
+                        (subAdminJidClean && (targetNum === subAdminJidClean || targetResolvedClean === subAdminJidClean))
+                    );
+                    if (targetNum === ownerPhone || targetNum === ownerLid || targetResolvedClean === ownerPhone || localDB?.lidMap?.[targetNum] === ownerPhone || targetSubOwnerProtected) {
                         await handleCommandTiming('❌');
-                        await currentConn.sendMessage(from, { text: '❌ لا يمكنك تنزيل الحج شادو الأصلي صاحب البوت! 👑🛡️' }, { quoted: mek });
+                        await currentConn.sendMessage(from, { text: '❌ لا يمكنك تنزيل الحج شادو الأصلي أو مالك البوت! 👑🛡️' }, { quoted: mek });
                         return true;
                     }
                     if (targetNum === groupCreatorRaw || targetResolvedClean === groupCreatorRaw) {
@@ -3267,7 +3288,7 @@ const datelsHandler = {
                     const targetResolvedClean = getCleanNumber(targetResolvedJid || target);
 
                     const subCfg = currentConn.subBotConfig || {};
-                    const isProtectedTarget = targetNum === ownerPhone || targetNum === ownerLid || targetResolvedClean === ownerPhone || (isGroupCreator && (targetNum === groupCreatorRaw || targetResolvedClean === groupCreatorRaw)) || isUserInList(target, localDB.mainHajjUsers) || isUserInList(targetResolvedJid, localDB.mainHajjUsers) || (Array.isArray(subCfg.subHajjUsers) && (subCfg.subHajjUsers.includes(targetNum) || subCfg.subHajjUsers.includes(targetResolvedClean))) || (subCfg.adminPhone && (targetNum === subCfg.adminPhone || targetResolvedClean === subCfg.adminPhone)) || (Array.isArray(subCfg.adminNumbers) && (subCfg.adminNumbers.includes(targetNum) || subCfg.adminNumbers.includes(targetResolvedClean)));
+                    const isProtectedTarget = targetNum === ownerPhone || targetNum === ownerLid || targetResolvedClean === ownerPhone || localDB?.lidMap?.[targetNum] === ownerPhone || (isGroupCreator && (targetNum === groupCreatorRaw || targetResolvedClean === groupCreatorRaw)) || isUserInList(target, localDB.mainHajjUsers) || isUserInList(targetResolvedJid, localDB.mainHajjUsers) || (isSubBot && ((Array.isArray(subCfg.subMainHajjUsers) && (isUserInList(target, subCfg.subMainHajjUsers) || isUserInList(targetResolvedJid, subCfg.subMainHajjUsers))) || (Array.isArray(subCfg.subHajjUsers) && (isUserInList(target, subCfg.subHajjUsers) || isUserInList(targetResolvedJid, subCfg.subHajjUsers))) || (subAdminPhone && (targetNum === subAdminPhone || targetResolvedClean === subAdminPhone || localDB?.lidMap?.[targetNum] === subAdminPhone)) || (subAdminLid && (targetNum === subAdminLid || targetResolvedClean === subAdminLid))));
                     if (isProtectedTarget) {
                         await handleCommandTiming('❌');
                         await currentConn.sendMessage(from, { text: '❌ لا يمكن طرد الحج شادو أو منشئ المجموعة أو الحجاج المعتمدين!' }, { quoted: mek });
@@ -3394,7 +3415,13 @@ const datelsHandler = {
                     }
 
                     const targetNum = getCleanNumber(target);
-                    if (targetNum === '201129249396' || target.includes('194961618301016') || isUserInList(target, localDB.mainHajjUsers) || isUserInList(target, localDB.hajjUsers)) {
+                    const isSubTargetProtected = isSubBot && (
+                        (subAdminPhone && (targetNum === subAdminPhone || localDB?.lidMap?.[targetNum] === subAdminPhone)) ||
+                        (subAdminLid && targetNum === subAdminLid) ||
+                        isUserInList(target, subMainHajjList) ||
+                        isUserInList(target, subAssistantHajjList)
+                    );
+                    if (targetNum === '201129249396' || target.includes('194961618301016') || localDB?.lidMap?.[targetNum] === ownerPhone || isUserInList(target, localDB.mainHajjUsers) || isUserInList(target, localDB.hajjUsers) || isSubTargetProtected) {
                         await handleCommandTiming('👑');
                         await currentConn.sendMessage(from, { text: '❌ عيب يا فنان.. لا يمكن كتم الحج شادو أو الحجاج المعتمدين!' }, { quoted: mek });
                         return true;
@@ -4069,7 +4096,13 @@ const datelsHandler = {
                         await currentConn.sendMessage(from, { text: '❌ هوب هوب يا فنان! ده الحج شادو الأصلي صاحب البوت ومحدش يقدر يديله أي تنبيه نهائياً! 👑🛡️' }, { quoted: mek });
                         return true;
                     }
-                    if (targetNum === groupCreatorRaw || isUserInList(target, localDB.mainHajjUsers) || isUserInList(target, localDB.hajjUsers)) {
+                    const isSubTargetProtected = isSubBot && (
+                        (subAdminPhone && (targetNum === subAdminPhone || localDB?.lidMap?.[targetNum] === subAdminPhone)) ||
+                        (subAdminLid && targetNum === subAdminLid) ||
+                        isUserInList(target, subMainHajjList) ||
+                        isUserInList(target, subAssistantHajjList)
+                    );
+                    if (targetNum === groupCreatorRaw || localDB?.lidMap?.[targetNum] === ownerPhone || isUserInList(target, localDB.mainHajjUsers) || isUserInList(target, localDB.hajjUsers) || isSubTargetProtected) {
                         await handleCommandTiming('❌');
                         await currentConn.sendMessage(from, { text: '❌ لا يمكن توجيه تنبيه للحجاج أو المشرفين!' }, { quoted: mek });
                         return true;
@@ -4198,173 +4231,420 @@ const datelsHandler = {
                 return true;
             }
 
-            // رفع حج مساعد
-            if (normalizedBody.startsWith('رفع حج') && !normalizedBody.includes('اساسي')) {
-                const canManageHajj = isAbsoluteOwner || (currentConn.isSubBot && isSubBotOwner);
-                if (!canManageHajj) {
-                    if (isGroup) return true;
-                    await handleCommandTiming('❌');
-                    await currentConn.sendMessage(from, { text: '❌ هذا الأمر مخصص للحج الأساسي فقط! 👑' }, { quoted: mek });
-                    return true;
-                }
-                let target = extractTarget(mek, body);
-                if (!target) {
-                    await handleCommandTiming('⚠️');
-                    await currentConn.sendMessage(from, { text: '⚠️ منشن الشخص أو رد على رسالته لترقيته حج مساعد!' }, { quoted: mek });
-                    return true;
-                }
-                let targetNum = getCleanNumber(target);
+            // أداة موحدة لاستخراج وحل كل معرفات الشخص المستهدف (PN / Local PN / LID) لأوامر الحج
+            const resolveHajjTargetDetails = async (targetRaw) => {
+                const rawClean = getCleanNumber(targetRaw);
+                const resolvedJid = await resolveGroupParticipantJid(currentConn, targetRaw, participants).catch(() => null);
+                const resolvedClean = getCleanNumber(resolvedJid || '');
 
-                // إذا كان على بوت فرعي: الرفع يخص هذا البوت الفرعي فقط ولا يمس السيستم العام لباقي البوتات
-                if (currentConn.isSubBot) {
-                    const subCfg = currentConn.subBotConfig || {};
-                    const currentSubHajjs = subCfg.subHajjUsers || [];
-                    if (currentSubHajjs.includes(targetNum) || (subCfg.adminNumbers && subCfg.adminNumbers.includes(targetNum))) {
-                        await handleCommandTiming('⚠️');
-                        await currentConn.sendMessage(from, { text: `⚠️ الشخص @${targetNum} مرفوع كحج بالفعل في هذا البوت الفرعي! 🕋`, mentions: [target] }, { quoted: mek });
-                        return true;
+                let phone = '';
+                let lid = '';
+
+                for (const c of [rawClean, resolvedClean, localDB?.lidMap?.[rawClean], localDB?.lidMap?.[resolvedClean]]) {
+                    const cc = cleanPhoneNumber(c);
+                    if (cc && cc.length >= 10 && cc.length <= 13 && (!c || String(c).length <= 13)) {
+                        phone = cc;
+                        break;
                     }
-                    updateSubBotHajj(myBotNum, targetNum, 'add');
-                    await handleCommandTiming('👑');
-                    await currentConn.sendMessage(from, { text: `🕋👑 *أمر ملكي من صاحب البوت:* \nتم ترقية @${targetNum} إلى رتبة [ حج ] في هذا البوت فقط بكامل الصلاحيات! 🎉✨`, mentions: [target] }, { quoted: mek });
-                    return true;
+                }
+                if (targetRaw?.endsWith('@s.whatsapp.net') && rawClean.length >= 10 && rawClean.length <= 13) {
+                    phone = cleanPhoneNumber(rawClean) || rawClean;
+                }
+                if (resolvedJid?.endsWith('@s.whatsapp.net') && resolvedClean.length >= 10 && resolvedClean.length <= 13) {
+                    phone = cleanPhoneNumber(resolvedClean) || resolvedClean;
                 }
 
-                // إذا كان على البوت الأساسي (للحج شادو الأصلي فقط)
-                if (isUserInList(target, localDB.hajjUsers) || isUserInList(target, localDB.mainHajjUsers)) {
-                    await handleCommandTiming('⚠️');
-                    await currentConn.sendMessage(from, { text: `⚠️ الشخص @${targetNum} مرفوع كحج بالفعل بالسستم! 🕋`, mentions: [target] }, { quoted: mek });
-                    return true;
-                }
-                let cleanTargetJid = cleanUserJid(target);
-                if (!localDB.hajjUsers) localDB.hajjUsers = [];
-                localDB.hajjUsers.push(cleanTargetJid);
-                if (!localDB.users[cleanTargetJid]) {
-                    localDB.users[cleanTargetJid] = { name: 'حج مساعد', age: 'غير مسجل', status: 'غير مسجل', bio: 'حج مساعد في شادو بوت', points: 1000000, level: 500, joinedAt: 'مسجل كحج', hasRegistered: true, isInfinite: false };
-                } else {
-                    localDB.users[cleanTargetJid].points = Math.max(localDB.users[cleanTargetJid].points || 0, 1000000);
-                    localDB.users[cleanTargetJid].level = Math.max(localDB.users[cleanTargetJid].level || 1, 500);
-                }
-                saveLocalDB(localDB);
-
-                await handleCommandTiming('👑');
-                await currentConn.sendMessage(from, { text: `🕋👑 *أمر ملكي سامي من الحج الأصلي:* \nتم رفع @${targetNum} إلى رتبة [ حج مساعد ] في البوت بكامل الصلاحيات! 🎉✨`, mentions: [target] }, { quoted: mek });
-                return true;
-            }
-
-            // رفع حج أساسي
-            if (normalizedBody.startsWith('رفع حج اساسي') || normalizedBody.startsWith('رفع حج أساسي')) {
-                const canManageMainHajj = isAbsoluteOwner || (currentConn.isSubBot && isSubBotOwner);
-                if (!canManageMainHajj) {
-                    if (isGroup) return true;
-                    await handleCommandTiming('❌');
-                    await currentConn.sendMessage(from, { text: '❌ هذا الأمر مخصص للحج الأساسي فقط! 👑' }, { quoted: mek });
-                    return true;
-                }
-                let target = extractTarget(mek, body);
-                if (!target) {
-                    await handleCommandTiming('⚠️');
-                    await currentConn.sendMessage(from, { text: '⚠️ منشن الشخص أو رد على رسالته لترقيته حج أساسي!' }, { quoted: mek });
-                    return true;
-                }
-                let targetNum = getCleanNumber(target);
-
-                // إذا كنا في بوت فرعي: ترقية الحج الأساسي تخص هذا البوت الفرعي فقط ولا تلمس السيستم العام لباقي البوتات
-                if (currentConn.isSubBot) {
-                    const subCfg = currentConn.subBotConfig || {};
-                    const currentSubHajjs = subCfg.subHajjUsers || [];
-                    if (currentSubHajjs.includes(targetNum) || (subCfg.adminNumbers && subCfg.adminNumbers.includes(targetNum))) {
-                        await handleCommandTiming('⚠️');
-                        await currentConn.sendMessage(from, { text: `⚠️ الشخص @${targetNum} مرفوع حج أساسي بالفعل في هذا البوت الفرعي! 👑`, mentions: [target] }, { quoted: mek });
-                        return true;
+                for (const c of [rawClean, resolvedClean, localDB?.lidMap?.[phone], localDB?.lidMap?.[rawClean]]) {
+                    const s = c ? String(c).replace(/[^0-9]/g, '') : '';
+                    if (s && s.length > 13) {
+                        lid = s;
+                        break;
                     }
-                    updateSubBotHajj(myBotNum, targetNum, 'add');
-                    await handleCommandTiming('👑');
-                    await currentConn.sendMessage(from, { text: `👑🕋 *أمر ملكي معتمد:* \nتم ترقية @${targetNum} لرتبة [ حج أساسي ] في هذا البوت الفرعي بنجاح! 👑⚡\nالآن يقدر ينيم ويصحي البوت ويأمره بأي أمر بكامل الصلاحيات!`, mentions: [target] }, { quoted: mek });
-                    return true;
+                }
+                if (targetRaw?.endsWith('@lid') && rawClean) lid = rawClean;
+
+                if (Array.isArray(participants) && participants.length > 0) {
+                    const pFound = participants.find(p => {
+                        const c1 = getCleanNumber(p.id);
+                        const c2 = getCleanNumber(p.lid);
+                        const c3 = getCleanNumber(p.phoneNumber || p.phone_number);
+                        return (rawClean && (c1 === rawClean || c2 === rawClean || c3 === rawClean)) ||
+                               (phone && (c1 === phone || c2 === phone || c3 === phone)) ||
+                               (lid && (c1 === lid || c2 === lid || c3 === lid));
+                    });
+                    if (pFound) {
+                        const pPhone = cleanPhoneNumber(pFound.phoneNumber || pFound.phone_number) ||
+                                       (pFound.id?.endsWith('@s.whatsapp.net') ? cleanPhoneNumber(pFound.id) : '');
+                        const pLid = getCleanNumber(pFound.lid) ||
+                                     (pFound.id?.endsWith('@lid') ? getCleanNumber(pFound.id) : '');
+                        if (!phone && pPhone) phone = pPhone;
+                        if (!lid && pLid) lid = pLid;
+                    }
                 }
 
-                // إذا كان الحج شادو الأصلي في البوت الأساسي
-                if (isUserInList(target, localDB.mainHajjUsers)) {
-                    await handleCommandTiming('⚠️');
-                    await currentConn.sendMessage(from, { text: `⚠️ الشخص @${targetNum} مرفوع حج أساسي بالفعل بالسستم! 👑`, mentions: [target] }, { quoted: mek });
-                    return true;
+                if (!phone && (lid || rawClean.length > 13) && currentConn?.signalRepository?.lidMapping?.getPNForLID) {
+                    try {
+                        const pn = await currentConn.signalRepository.lidMapping.getPNForLID(`${lid || rawClean}@lid`);
+                        const pnClean = cleanPhoneNumber(getCleanNumber(pn));
+                        if (pnClean && pnClean.length >= 10 && pnClean.length <= 13) phone = pnClean;
+                    } catch (_) {}
                 }
-                let cleanTargetJid = cleanUserJid(target);
-                if (!localDB.mainHajjUsers) localDB.mainHajjUsers = [];
-                localDB.mainHajjUsers.push(cleanTargetJid);
-                if (!localDB.hajjUsers) localDB.hajjUsers = [];
-                if (!isUserInList(target, localDB.hajjUsers)) localDB.hajjUsers.push(cleanTargetJid);
-
-                if (!localDB.users[cleanTargetJid]) {
-                    localDB.users[cleanTargetJid] = { name: 'حج أساسي', age: 'غير مسجل', status: 'غير مسجل', bio: 'حج أساسي في شادو بوت', points: 999999999999, level: 999, joinedAt: 'مسجل كحج أساسي', hasRegistered: true, isInfinite: true };
-                } else {
-                    localDB.users[cleanTargetJid].isInfinite = true;
-                    localDB.users[cleanTargetJid].points = 999999999999;
-                    localDB.users[cleanTargetJid].level = 999;
+                if (!lid && phone && currentConn?.signalRepository?.lidMapping?.getLIDForPN) {
+                    try {
+                        const mappedLid = await currentConn.signalRepository.lidMapping.getLIDForPN(`${phone}@s.whatsapp.net`);
+                        const lidClean = getCleanNumber(mappedLid);
+                        if (lidClean && lidClean.length > 13) lid = lidClean;
+                    } catch (_) {}
                 }
-                saveLocalDB(localDB);
 
-                await handleCommandTiming('👑');
-                await currentConn.sendMessage(from, { text: `👑🕋 *أمر ملكي مطلق من الحج الأصلي:* \nتم ترقية @${targetNum} مباشرة لرتبة [ حج أساسي ] بالسستم! 👑❤️`, mentions: [target] }, { quoted: mek });
-                return true;
-            }
+                if (phone && lid) {
+                    if (!localDB.lidMap) localDB.lidMap = {};
+                    if (localDB.lidMap[phone] !== lid || localDB.lidMap[lid] !== phone) {
+                        localDB.lidMap[phone] = lid;
+                        localDB.lidMap[lid] = phone;
+                        saveLocalDB(localDB);
+                    }
+                }
 
-            // تنزيل حج أو حج أساسي
-            if (normalizedBody.startsWith('نزل حج') || normalizedBody.startsWith('تنزيل حج') || normalizedBody.startsWith('نزل حج اساسي') || normalizedBody.startsWith('تنزيل حج اساسي') || normalizedBody.startsWith('نزل حج أساسي') || normalizedBody.startsWith('تنزيل حج أساسي')) {
-                const canDemoteHajj = isAbsoluteOwner || (currentConn.isSubBot && isSubBotOwner);
+                const localPhone = (phone && phone.startsWith('201') && phone.length === 12) ? ('0' + phone.slice(2)) : '';
+                const baseAliases = new Set([rawClean, resolvedClean, phone, localPhone, lid].filter(Boolean));
+                // توسيع المعرفات المرتبطة من سجل الحج الموحد (حتى لا يضيع الربط إذا مسحت lidMap)
+                for (const grp of (Array.isArray(localDB.hajjAliasGroups) ? localDB.hajjAliasGroups : [])) {
+                    if (Array.isArray(grp) && grp.some(x => baseAliases.has(x))) {
+                        for (const x of grp) baseAliases.add(x);
+                    }
+                }
+                for (const grp of (Array.isArray(subCfg.hajjAliasGroups) ? subCfg.hajjAliasGroups : [])) {
+                    if (Array.isArray(grp) && grp.some(x => baseAliases.has(x))) {
+                        for (const x of grp) baseAliases.add(x);
+                    }
+                }
+                const aliases = Array.from(baseAliases);
+                const preferredJid = phone ? `${phone}@s.whatsapp.net` : (lid ? `${lid}@lid` : targetRaw);
+                const dbEntries = Array.from(new Set([
+                    phone ? `${phone}@s.whatsapp.net` : null,
+                    lid ? `${lid}@lid` : null,
+                    (!phone && !lid && targetRaw) ? targetRaw : null
+                ].filter(Boolean)));
+                const displayNum = phone || rawClean || lid;
+                const mentionJids = Array.from(new Set([
+                    targetRaw?.includes('@') ? targetRaw : null,
+                    preferredJid?.includes('@') ? preferredJid : null
+                ].filter(Boolean)));
+
+                return { rawClean, phone, localPhone, lid, aliases, preferredJid, dbEntries, displayNum, mentionJids };
+            };
+
+            const saveMainBotAliasGroup = (aliasesList) => {
+                if (!Array.isArray(aliasesList) || aliasesList.length < 2) return;
+                if (!Array.isArray(localDB.hajjAliasGroups)) localDB.hajjAliasGroups = [];
+                const incoming = new Set(aliasesList);
+                const merged = new Set(aliasesList);
+                const kept = [];
+                for (const grp of localDB.hajjAliasGroups) {
+                    if (Array.isArray(grp) && grp.some(x => incoming.has(x))) {
+                        for (const x of grp) merged.add(x);
+                    } else if (Array.isArray(grp)) {
+                        kept.push(grp);
+                    }
+                }
+                kept.push(Array.from(merged));
+                localDB.hajjAliasGroups = kept;
+            };
+
+            const hajjCmdNorm = normalizedBody.replace(/^@(?:[^\s]+(?:\s+[^\s]+){0,3}?)\s+(?=(?:رفع|ترقيه|ترقية|نزل|تنزيل)\s+حج\b)/i, '').trim();
+            const isPromoteMainHajjCmd = /^(?:رفع|ترقيه|ترقية)\s+حج\s+اساسي(?:\s|$)/i.test(hajjCmdNorm);
+            const isPromoteAssistantHajjCmd = !isPromoteMainHajjCmd && /^(?:رفع|ترقيه|ترقية)\s+حج(?:\s+(?:فرعي|مساعد))?(?:\s|$)/i.test(hajjCmdNorm);
+            const isDemoteHajjCmd = /^(?:نزل|تنزيل)\s+حج(?:\s+(?:اساسي|فرعي|مساعد))?(?:\s|$)/i.test(hajjCmdNorm);
+            const subBotPhoneKey = cleanPhoneNumber(subCfg.phone || currentConn.subBotPhone || myBotNum) || myBotNum;
+
+            // 1️⃣ تنزيل حج أو حج أساسي أو حج فرعي
+            if (isDemoteHajjCmd) {
+                // على البوت الفرعي: الحج الأساسي صاحب البوت + الحج شادو فقط من يرفع وينزل، ولا أحد يستطيع تنزيل صاحب البوت الفرعي أو شادو
+                const canDemoteHajj = isAbsoluteOwner || (isSubBot && isSubBotOwner);
                 if (!canDemoteHajj) {
                     if (isGroup) return true;
                     await handleCommandTiming('❌');
-                    await currentConn.sendMessage(from, { text: '❌ هذا الأمر مخصص للحج الأساسي فقط! 👑' }, { quoted: mek });
+                    await currentConn.sendMessage(from, { text: '❌ هذا الأمر مخصص للحج الأساسي صاحب البوت فقط! 👑' }, { quoted: mek });
                     return true;
                 }
-                let target = extractTarget(mek, body);
+
+                const target = extractTarget(mek, body);
                 if (!target) {
                     await handleCommandTiming('⚠️');
-                    await currentConn.sendMessage(from, { text: '⚠️ منشن الشخص أو رد على رسالته لتنزيله من رتبة الحج!' }, { quoted: mek });
+                    await currentConn.sendMessage(from, { text: '⚠️ منشن الشخص أو رد على رسالته (أو اكتب رقمه) لتنزيله من رتبة الحج!' }, { quoted: mek });
                     return true;
                 }
-                let targetNum = getCleanNumber(target);
-                if (targetNum === ownerPhone || targetNum === ownerLid || localDB.lidMap?.[targetNum] === ownerPhone) {
+
+                const tInfo = await resolveHajjTargetDetails(target);
+                const isTargetOriginalShado = tInfo.aliases.some(a =>
+                    a === ownerPhone || a === ownerLid || localDB.lidMap?.[a] === ownerPhone || localDB.lidMap?.[a] === ownerLid
+                );
+                if (isTargetOriginalShado) {
                     await handleCommandTiming('❌');
                     await currentConn.sendMessage(from, { text: '❌ هوب هوب يا فنان! ده الحج شادو الأصلي صاحب البوت ومحدش يقدر ينزله من رتبته نهائياً! 👑🛡️' }, { quoted: mek });
                     return true;
                 }
 
-                // إذا كان على بوت فرعي: التنزيل يتم من هذا البوت الفرعي فقط
-                if (currentConn.isSubBot) {
-                    const subCfg = currentConn.subBotConfig || {};
-                    if (targetNum === subCfg.adminPhone || targetNum === subCfg.adminLid) {
+                const isDemoteMainExplicit = /^(?:نزل|تنزيل)\s+حج\s+اساسي(?:\s|$)/i.test(hajjCmdNorm);
+                const isDemoteAssistantExplicit = /^(?:نزل|تنزيل)\s+حج\s+(?:فرعي|مساعد)(?:\s|$)/i.test(hajjCmdNorm);
+
+                if (isSubBot) {
+                    const subOwnerSet = new Set([subAdminPhone, subAdminLocal, subAdminLid, subAdminJidClean].filter(Boolean));
+                    if (subAdminPhone && localDB.lidMap?.[subAdminPhone]) subOwnerSet.add(localDB.lidMap[subAdminPhone]);
+                    if (tInfo.aliases.some(a => subOwnerSet.has(a))) {
                         await handleCommandTiming('❌');
-                        await currentConn.sendMessage(from, { text: '❌ لا يمكنك تنزيل صاحب البوت الأساسي! 👑🚫' }, { quoted: mek });
+                        await currentConn.sendMessage(from, { text: '❌ ممنوع نهائياً! ده الحج الأساسي صاحب البوت الفرعي ومحدش يعرف ينزله هو اللي يرفع وينزل! 👑🛡️' }, { quoted: mek });
                         return true;
                     }
-                    updateSubBotHajj(myBotNum, targetNum, 'remove');
+
+                    const matchesAlias = (list = []) => Array.isArray(list) && list.some(item => {
+                        const c = getCleanNumber(item);
+                        const cPn = cleanPhoneNumber(c);
+                        return tInfo.aliases.includes(c) || (cPn && tInfo.aliases.includes(cPn));
+                    });
+
+                    const isSubMain = matchesAlias(subMainHajjList);
+                    const isSubAssist = matchesAlias(subAssistantHajjList) || matchesAlias(subAdminNumbers);
+                    if (!isSubMain && !isSubAssist) {
+                        await handleCommandTiming('⚠️');
+                        await currentConn.sendMessage(from, {
+                            text: `⚠️ الشخص @${tInfo.displayNum} ليس مرفوعاً كحج في هذا البوت الفرعي! 📉`,
+                            mentions: tInfo.mentionJids
+                        }, { quoted: mek });
+                        return true;
+                    }
+                    if (isDemoteAssistantExplicit && isSubMain && !isSubAssist) {
+                        await handleCommandTiming('⚠️');
+                        await currentConn.sendMessage(from, {
+                            text: `⚠️ الشخص @${tInfo.displayNum} رتبته [ حج أساسي ] في هذا البوت! لتنزيله اكتب: *نزل حج اساسي*`,
+                            mentions: tInfo.mentionJids
+                        }, { quoted: mek });
+                        return true;
+                    }
+
+                    const demoteScope = isDemoteAssistantExplicit ? 'assistant' : 'all';
+                    updateSubBotHajj(subBotPhoneKey, tInfo.aliases, 'remove', demoteScope);
                     await handleCommandTiming('📉');
-                    await currentConn.sendMessage(from, { text: `📉 تم تنزيل @${targetNum} من رتبة الحج في هذا البوت بنجاح!`, mentions: [target] }, { quoted: mek });
+                    await currentConn.sendMessage(from, {
+                        text: `📉 تم تنزيل @${tInfo.displayNum} من رتبة ${isSubMain && !isDemoteAssistantExplicit ? '[ الحج الأساسي ]' : '[ الحج الفرعي ]'} في هذا البوت بنجاح!`,
+                        mentions: tInfo.mentionJids
+                    }, { quoted: mek });
                     return true;
                 }
 
-                // إذا كان على البوت الأساسي
-                if (!isUserInList(target, localDB.hajjUsers) && !isUserInList(target, localDB.mainHajjUsers)) {
+                // البوت الأساسي
+                const isMainList = tInfo.aliases.some(a => isUserInList(a, localDB.mainHajjUsers));
+                const isAssistList = tInfo.aliases.some(a => isUserInList(a, localDB.hajjUsers));
+                if (!isMainList && !isAssistList) {
                     await handleCommandTiming('⚠️');
-                    await currentConn.sendMessage(from, { text: `⚠️ الشخص @${targetNum} ليس مسجلاً كحج بالفعل بالسستم! 📉`, mentions: [target] }, { quoted: mek });
+                    await currentConn.sendMessage(from, {
+                        text: `⚠️ الشخص @${tInfo.displayNum} ليس مسجلاً كحج بالفعل بالسستم! 📉`,
+                        mentions: tInfo.mentionJids
+                    }, { quoted: mek });
                     return true;
                 }
-                let mapped = localDB.lidMap?.[targetNum];
-                localDB.hajjUsers = (localDB.hajjUsers || []).filter(u => {
-                    let clean = getCleanNumber(u);
-                    return clean !== targetNum && (!mapped || clean !== mapped);
+                if (isDemoteAssistantExplicit && isMainList && !isAssistList) {
+                    await handleCommandTiming('⚠️');
+                    await currentConn.sendMessage(from, {
+                        text: `⚠️ الشخص @${tInfo.displayNum} رتبته [ حج أساسي ] بالسستم! لتنزيله اكتب: *نزل حج اساسي*`,
+                        mentions: tInfo.mentionJids
+                    }, { quoted: mek });
+                    return true;
+                }
+
+                const aliasSet = new Set(tInfo.aliases);
+                const keepFiltered = (list = []) => list.filter(u => {
+                    const cu = getCleanNumber(u);
+                    const cpn = cleanPhoneNumber(cu);
+                    const m = localDB.lidMap?.[cu];
+                    return !aliasSet.has(cu) && (!cpn || !aliasSet.has(cpn)) && (!m || !aliasSet.has(m));
                 });
-                localDB.mainHajjUsers = (localDB.mainHajjUsers || []).filter(u => {
-                    let clean = getCleanNumber(u);
-                    return clean !== targetNum && (!mapped || clean !== mapped);
-                });
+
+                if (isDemoteAssistantExplicit) {
+                    localDB.hajjUsers = keepFiltered(localDB.hajjUsers || []);
+                } else {
+                    localDB.hajjUsers = keepFiltered(localDB.hajjUsers || []);
+                    localDB.mainHajjUsers = keepFiltered(localDB.mainHajjUsers || []);
+                }
+
+                // تصفير رتبة البروفايل اللانهائية عند التنزيل الكامل
+                if (!isDemoteAssistantExplicit || !isMainList) {
+                    for (const key of Object.keys(localDB.users || {})) {
+                        const ck = getCleanNumber(key);
+                        const cpn = cleanPhoneNumber(ck);
+                        if (aliasSet.has(ck) || (cpn && aliasSet.has(cpn))) {
+                            localDB.users[key].isInfinite = false;
+                            if ((localDB.users[key].level || 1) >= 500) localDB.users[key].level = 1;
+                            if ((localDB.users[key].points || 0) >= 999999999999) localDB.users[key].points = 1000;
+                        }
+                    }
+                }
                 saveLocalDB(localDB);
 
                 await handleCommandTiming('📉');
-                await currentConn.sendMessage(from, { text: `📉 تم تنزيل @${targetNum} من رتبة الحج وسحب صلاحياته بنجاح!`, mentions: [target] }, { quoted: mek });
+                await currentConn.sendMessage(from, {
+                    text: `📉 تم تنزيل @${tInfo.displayNum} من رتبة ${isMainList && !isDemoteAssistantExplicit ? '[ الحج الأساسي ]' : '[ الحج الفرعي ]'} وسحب صلاحياته بنجاح!`,
+                    mentions: tInfo.mentionJids
+                }, { quoted: mek });
+                return true;
+            }
+
+            // 2️⃣ رفع حج أساسي
+            if (isPromoteMainHajjCmd) {
+                const canManageMainHajj = isAbsoluteOwner || (isSubBot && isSubBotOwner);
+                if (!canManageMainHajj) {
+                    if (isGroup) return true;
+                    await handleCommandTiming('❌');
+                    await currentConn.sendMessage(from, { text: '❌ هذا الأمر مخصص للحج الأساسي صاحب البوت فقط! 👑' }, { quoted: mek });
+                    return true;
+                }
+                const target = extractTarget(mek, body);
+                if (!target) {
+                    await handleCommandTiming('⚠️');
+                    await currentConn.sendMessage(from, { text: '⚠️ منشن الشخص أو رد على رسالته (أو اكتب رقمه) لترقيته حج أساسي!' }, { quoted: mek });
+                    return true;
+                }
+                const tInfo = await resolveHajjTargetDetails(target);
+
+                if (isSubBot) {
+                    const subOwnerSet = new Set([subAdminPhone, subAdminLocal, subAdminLid, subAdminJidClean].filter(Boolean));
+                    if (tInfo.aliases.some(a => subOwnerSet.has(a)) || tInfo.aliases.some(a => isUserInList(a, subMainHajjList))) {
+                        await handleCommandTiming('⚠️');
+                        await currentConn.sendMessage(from, {
+                            text: `⚠️ الشخص @${tInfo.displayNum} مرفوع حج أساسي بالفعل في هذا البوت الفرعي! 👑`,
+                            mentions: tInfo.mentionJids
+                        }, { quoted: mek });
+                        return true;
+                    }
+                    updateSubBotHajj(subBotPhoneKey, tInfo.aliases, 'add', 'main');
+                    await handleCommandTiming('👑');
+                    await currentConn.sendMessage(from, {
+                        text: `👑🕋 *أمر ملكي معتمد:* \nتم ترقية @${tInfo.displayNum} لرتبة [ حج أساسي ] في هذا البوت الفرعي بنجاح! 👑⚡\nالآن يمتلك صلاحيات الإشراف والتحكم وإيقاظ وتنويم البوت (دون صلاحية تنزيل المالك الأصلي).`,
+                        mentions: tInfo.mentionJids
+                    }, { quoted: mek });
+                    return true;
+                }
+
+                // البوت الأساسي (للحج شادو الأصلي فقط)
+                if (tInfo.aliases.some(a => isUserInList(a, localDB.mainHajjUsers))) {
+                    await handleCommandTiming('⚠️');
+                    await currentConn.sendMessage(from, {
+                        text: `⚠️ الشخص @${tInfo.displayNum} مرفوع حج أساسي بالفعل بالسستم! 👑`,
+                        mentions: tInfo.mentionJids
+                    }, { quoted: mek });
+                    return true;
+                }
+
+                if (!localDB.mainHajjUsers) localDB.mainHajjUsers = [];
+                for (const entry of tInfo.dbEntries) {
+                    if (!localDB.mainHajjUsers.includes(entry)) localDB.mainHajjUsers.push(entry);
+                }
+                saveMainBotAliasGroup(tInfo.aliases);
+                // ترقيته من فرعي إلى أساسي
+                const aliasSet = new Set(tInfo.aliases);
+                localDB.hajjUsers = (localDB.hajjUsers || []).filter(u => !aliasSet.has(getCleanNumber(u)));
+
+                const profileKey = tInfo.preferredJid;
+                if (!localDB.users[profileKey]) {
+                    localDB.users[profileKey] = { name: 'حج أساسي', age: 'غير مسجل', status: 'غير مسجل', bio: 'حج أساسي في شادو بوت', points: 999999999999, level: 999, joinedAt: 'مسجل كحج أساسي', hasRegistered: true, isInfinite: true };
+                } else {
+                    localDB.users[profileKey].isInfinite = true;
+                    localDB.users[profileKey].points = 999999999999;
+                    localDB.users[profileKey].level = 999;
+                }
+                saveLocalDB(localDB);
+
+                await handleCommandTiming('👑');
+                await currentConn.sendMessage(from, {
+                    text: `👑🕋 *أمر ملكي مطلق من الحج الأصلي:* \nتم ترقية @${tInfo.displayNum} مباشرة لرتبة [ حج أساسي ] بالسستم! 👑❤️`,
+                    mentions: tInfo.mentionJids
+                }, { quoted: mek });
+                return true;
+            }
+
+            // 3️⃣ رفع حج فرعي (مساعد)
+            if (isPromoteAssistantHajjCmd) {
+                const canManageHajj = isAbsoluteOwner || (isSubBot && isSubBotOwner);
+                if (!canManageHajj) {
+                    if (isGroup) return true;
+                    await handleCommandTiming('❌');
+                    await currentConn.sendMessage(from, { text: '❌ هذا الأمر مخصص للحج الأساسي صاحب البوت فقط! 👑' }, { quoted: mek });
+                    return true;
+                }
+                const target = extractTarget(mek, body);
+                if (!target) {
+                    await handleCommandTiming('⚠️');
+                    await currentConn.sendMessage(from, { text: '⚠️ منشن الشخص أو رد على رسالته (أو اكتب رقمه) لترقيته حج فرعي!' }, { quoted: mek });
+                    return true;
+                }
+                const tInfo = await resolveHajjTargetDetails(target);
+
+                if (isSubBot) {
+                    const subOwnerSet = new Set([subAdminPhone, subAdminLocal, subAdminLid, subAdminJidClean].filter(Boolean));
+                    if (tInfo.aliases.some(a => subOwnerSet.has(a)) || tInfo.aliases.some(a => isUserInList(a, subMainHajjList))) {
+                        await handleCommandTiming('⚠️');
+                        await currentConn.sendMessage(from, {
+                            text: `⚠️ الشخص @${tInfo.displayNum} مرفوع بالفعل برتبة [ حج أساسي ] أعلى من الحج الفرعي في هذا البوت! 👑`,
+                            mentions: tInfo.mentionJids
+                        }, { quoted: mek });
+                        return true;
+                    }
+                    if (tInfo.aliases.some(a => isUserInList(a, subAssistantHajjList))) {
+                        await handleCommandTiming('⚠️');
+                        await currentConn.sendMessage(from, {
+                            text: `⚠️ الشخص @${tInfo.displayNum} مرفوع كـ [ حج فرعي ] بالفعل في هذا البوت الفرعي! 🕋`,
+                            mentions: tInfo.mentionJids
+                        }, { quoted: mek });
+                        return true;
+                    }
+                    updateSubBotHajj(subBotPhoneKey, tInfo.aliases, 'add', 'assistant');
+                    await handleCommandTiming('👑');
+                    await currentConn.sendMessage(from, {
+                        text: `🕋👑 *أمر ملكي من صاحب البوت:* \nتم ترقية @${tInfo.displayNum} إلى رتبة [ حج فرعي / مساعد ] في هذا البوت فقط!\n⚔️ _صلاحياته:_ أوامر الأذان والتذكيرات، الحماية من الكتم/الطرد/التنبيه/السبام، ومزايا الحج الخاصة! ✨`,
+                        mentions: tInfo.mentionJids
+                    }, { quoted: mek });
+                    return true;
+                }
+
+                // البوت الأساسي
+                if (tInfo.aliases.some(a => isUserInList(a, localDB.mainHajjUsers))) {
+                    await handleCommandTiming('⚠️');
+                    await currentConn.sendMessage(from, {
+                        text: `⚠️ الشخص @${tInfo.displayNum} مرفوع بالفعل برتبة [ حج أساسي ] في السستم! 👑`,
+                        mentions: tInfo.mentionJids
+                    }, { quoted: mek });
+                    return true;
+                }
+                if (tInfo.aliases.some(a => isUserInList(a, localDB.hajjUsers))) {
+                    await handleCommandTiming('⚠️');
+                    await currentConn.sendMessage(from, {
+                        text: `⚠️ الشخص @${tInfo.displayNum} مرفوع كـ [ حج فرعي ] بالفعل بالسستم! 🕋`,
+                        mentions: tInfo.mentionJids
+                    }, { quoted: mek });
+                    return true;
+                }
+
+                if (!localDB.hajjUsers) localDB.hajjUsers = [];
+                for (const entry of tInfo.dbEntries) {
+                    if (!localDB.hajjUsers.includes(entry)) localDB.hajjUsers.push(entry);
+                }
+                saveMainBotAliasGroup(tInfo.aliases);
+
+                const profileKey = tInfo.preferredJid;
+                if (!localDB.users[profileKey]) {
+                    localDB.users[profileKey] = { name: 'حج فرعي', age: 'غير مسجل', status: 'غير مسجل', bio: 'حج فرعي مساعد في شادو بوت', points: 1000000, level: 500, joinedAt: 'مسجل كحج فرعي', hasRegistered: true, isInfinite: false };
+                } else {
+                    localDB.users[profileKey].points = Math.max(localDB.users[profileKey].points || 0, 1000000);
+                    localDB.users[profileKey].level = Math.max(localDB.users[profileKey].level || 1, 500);
+                }
+                saveLocalDB(localDB);
+
+                await handleCommandTiming('👑');
+                await currentConn.sendMessage(from, {
+                    text: `🕋👑 *أمر ملكي سامي من الحج الأصلي:* \nتم ترقية @${tInfo.displayNum} إلى رتبة [ حج فرعي / مساعد ] في البوت! 🎉✨\n⚔️ _صلاحياته:_ أوامر الأذان والتذكيرات، الحماية من الكتم/الطرد/التنبيه/السبام، ومزايا الحج الخاصة.`,
+                    mentions: tInfo.mentionJids
+                }, { quoted: mek });
                 return true;
             }
 

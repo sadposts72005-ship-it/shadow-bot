@@ -1478,64 +1478,88 @@ export async function handleAllMessages(mek, currentConn) {
             (!currentConn.isSubBot && ownerPhoneList.includes(myNumber) && mek.key?.fromMe)
         );
 
-        // صاحب البوت الفرعي هو الحج الأساسي على بوته فقط (فحص شامل بالرقم الدولي والمحلي وLID ومعرف JID وسجل المشرفين)
+        // صاحب البوت الفرعي هو الحج الأساسي على بوته فقط، والحج المرفوع له رتبته المعزولة (حج فرعي / حج أساسي)
         let isSubBotAdmin = false;
         let isSubBotMainOwner = false;
+        let isSubBotMainHajj = false;
         let isSubBotHajj = false;
         if (subBotConfig) {
             const adminPhone = cleanPhoneNumber(subBotConfig.adminPhone) || subBotConfig.adminPhone || '';
-            const adminLocalPhone = (adminPhone.startsWith('201') && adminPhone.length === 12) ? ('01' + adminPhone.slice(2)) : '';
+            const adminLocalPhone = (adminPhone.startsWith('201') && adminPhone.length === 12) ? ('0' + adminPhone.slice(2)) : '';
             const adminLid = subBotConfig.adminLid ? String(subBotConfig.adminLid).replace(/[^0-9]/g, '') : '';
+            const adminJidClean = subBotConfig.adminJid ? getCleanNumber(subBotConfig.adminJid) : '';
             const senderCleanPhone = cleanPhoneNumber(cleanSender);
             let mappedSender = localDB.lidMap?.[cleanSender] || '';
             let mappedSenderClean = cleanPhoneNumber(mappedSender);
             const adminNumbers = Array.isArray(subBotConfig.adminNumbers) ? subBotConfig.adminNumbers : [];
+            const subMainHajjs = Array.isArray(subBotConfig.subMainHajjUsers) ? subBotConfig.subMainHajjUsers : [];
             const subHajjs = Array.isArray(subBotConfig.subHajjUsers) ? subBotConfig.subHajjUsers : [];
 
-            // إذا كان المُرسل عبر LID وغير مسجل في lidMap، نستخرج رقمه الحقيقي من بيانات بايلز اللحظية
+            // استخراج الرقم الحقيقي من بيانات بايلز (Signal LID Mapping أو Alt JIDs)
             if (!mappedSender && (sender.endsWith('@lid') || cleanSender.length > 13)) {
-                const altJids = [
-                    mek.key?.participantAlt,
-                    (!isRealGroup ? mek.key?.remoteJidAlt : null)
-                ];
-                for (const alt of altJids) {
-                    if (alt && typeof alt === 'string' && alt.endsWith('@s.whatsapp.net')) {
-                        const p = cleanPhoneNumber(getCleanNumber(alt));
-                        if (p && p.length >= 10 && p.length <= 13) {
-                            mappedSender = p;
-                            mappedSenderClean = p;
-                            if (!localDB.lidMap) localDB.lidMap = {};
-                            localDB.lidMap[cleanSender] = p;
-                            localDB.lidMap[p] = cleanSender;
-                            saveLocalDB(localDB);
-                            break;
+                try {
+                    if (currentConn?.signalRepository?.lidMapping?.getPNForLID) {
+                        const pn = await currentConn.signalRepository.lidMapping.getPNForLID(sender);
+                        if (pn && typeof pn === 'string') {
+                            const p = cleanPhoneNumber(getCleanNumber(pn));
+                            if (p && p.length >= 10 && p.length <= 13) {
+                                mappedSender = p;
+                                mappedSenderClean = p;
+                                if (!localDB.lidMap) localDB.lidMap = {};
+                                localDB.lidMap[cleanSender] = p;
+                                localDB.lidMap[p] = cleanSender;
+                                saveLocalDB(localDB);
+                            }
+                        }
+                    }
+                } catch (_) {}
+                if (!mappedSender) {
+                    const altJids = [
+                        mek.key?.participantAlt,
+                        (!isRealGroup ? mek.key?.remoteJidAlt : null)
+                    ];
+                    for (const alt of altJids) {
+                        if (alt && typeof alt === 'string' && alt.endsWith('@s.whatsapp.net')) {
+                            const p = cleanPhoneNumber(getCleanNumber(alt));
+                            if (p && p.length >= 10 && p.length <= 13) {
+                                mappedSender = p;
+                                mappedSenderClean = p;
+                                if (!localDB.lidMap) localDB.lidMap = {};
+                                localDB.lidMap[cleanSender] = p;
+                                localDB.lidMap[p] = cleanSender;
+                                saveLocalDB(localDB);
+                                break;
+                            }
                         }
                     }
                 }
             }
 
-            // 1. فحص هل هو المالك الأساسي للبوت الفرعي
+            const matchesSubList = (list = []) => list.some(item => {
+                const c = getCleanNumber(item);
+                const cPn = cleanPhoneNumber(c);
+                return (c && (c === cleanSender || c === senderCleanPhone || (mappedSender && c === mappedSender) || (mappedSenderClean && c === mappedSenderClean))) ||
+                       (cPn && (cPn === cleanSender || cPn === senderCleanPhone || (mappedSender && cPn === mappedSender) || (mappedSenderClean && cPn === mappedSenderClean))) ||
+                       item === sender;
+            });
+
+            // 1. فحص هل هو المالك الأصلي للبوت الفرعي (لا يمكن تنزيله أبداً)
             if (
                 (adminPhone && (cleanSender === adminPhone || senderCleanPhone === adminPhone)) ||
                 (adminLocalPhone && (cleanSender === adminLocalPhone || senderCleanPhone === adminLocalPhone)) ||
                 (adminLid && (cleanSender === adminLid || sender.startsWith(adminLid))) ||
-                (mappedSender && (mappedSender === adminPhone || mappedSender === adminLid || mappedSenderClean === adminPhone || mappedSender === adminLocalPhone)) ||
-                (subBotConfig.adminJid && sender === subBotConfig.adminJid) ||
-                adminNumbers.includes(cleanSender) ||
-                adminNumbers.includes(senderCleanPhone) ||
-                adminNumbers.includes(sender) ||
-                (mappedSender && adminNumbers.includes(mappedSender)) ||
-                (mappedSenderClean && adminNumbers.includes(mappedSenderClean))
+                (adminJidClean && (cleanSender === adminJidClean || senderCleanPhone === adminJidClean)) ||
+                (mappedSender && (mappedSender === adminPhone || mappedSender === adminLid || mappedSender === adminJidClean || mappedSenderClean === adminPhone || mappedSender === adminLocalPhone)) ||
+                (subBotConfig.adminJid && sender === subBotConfig.adminJid)
             ) {
                 isSubBotAdmin = true;
                 isSubBotMainOwner = true;
-                // إذا كان المرسل هو الحج وعنده LID لم يكن مسجلاً في subBotConfig، نحدثه فوراً
                 if (sender.endsWith('@lid') || cleanSender.length > 13) {
                     if (!subBotConfig.adminLid || subBotConfig.adminLid !== cleanSender) {
                         subBotConfig.adminLid = cleanSender;
+                        if (!Array.isArray(subBotConfig.adminNumbers)) subBotConfig.adminNumbers = [];
                         if (!subBotConfig.adminNumbers.includes(cleanSender)) subBotConfig.adminNumbers.push(cleanSender);
                         if (!subBotConfig.adminNumbers.includes(`${cleanSender}@lid`)) subBotConfig.adminNumbers.push(`${cleanSender}@lid`);
-                        if (!subBotConfig.subHajjUsers.includes(cleanSender)) subBotConfig.subHajjUsers.push(cleanSender);
                         
                         const subPhone = subBotConfig.phone || myNumber;
                         const sessionDir = path.join(process.cwd(), 'sessions', 'sub_bots', subPhone);
@@ -1546,7 +1570,6 @@ export async function handleAllMessages(mek, currentConn) {
                         if (reg[subPhone]) {
                             reg[subPhone].adminLid = cleanSender;
                             reg[subPhone].adminNumbers = subBotConfig.adminNumbers;
-                            reg[subPhone].subHajjUsers = subBotConfig.subHajjUsers;
                             saveSubBotsRegistry(reg);
                         }
                         if (adminPhone) {
@@ -1559,7 +1582,6 @@ export async function handleAllMessages(mek, currentConn) {
                 }
             }
 
-            // فحص إضافي: إذا كان المرسل عبر LID ولم يتم التعرف عليه وكان مسجلاً في خريطة الـ LID
             if (!isSubBotMainOwner && (sender.endsWith('@lid') || cleanSender.length > 13) && adminPhone) {
                 if (localDB.lidMap?.[cleanSender] === adminPhone || localDB.lidMap?.[cleanSender] === adminLocalPhone || localDB.lidMap?.[adminPhone] === cleanSender) {
                     isSubBotAdmin = true;
@@ -1567,42 +1589,34 @@ export async function handleAllMessages(mek, currentConn) {
                 }
             }
 
-            // 2. فحص هل هو أحد الحجاج المرفوعين في هذا البوت الفرعي
-            if (!isSubBotAdmin) {
-                if (
-                    subHajjs.includes(cleanSender) ||
-                    subHajjs.includes(senderCleanPhone) ||
-                    (mappedSender && subHajjs.includes(mappedSender)) ||
-                    (mappedSenderClean && subHajjs.includes(mappedSenderClean)) ||
-                    adminNumbers.includes(cleanSender) ||
-                    adminNumbers.includes(senderCleanPhone) ||
-                    (mappedSender && adminNumbers.includes(mappedSender)) ||
-                    (mappedSenderClean && adminNumbers.includes(mappedSenderClean))
-                ) {
+            // 2. فحص هل هو حج أساسي مرفوع في البوت الفرعي أم حج فرعي/مساعد
+            if (!isSubBotMainOwner) {
+                if (matchesSubList(subMainHajjs)) {
                     isSubBotAdmin = true;
+                    isSubBotMainHajj = true;
+                } else if (matchesSubList(subHajjs)) {
+                    isSubBotHajj = true;
+                } else if (matchesSubList(adminNumbers) && !isAbsoluteOwner) {
+                    // بقايا قديمة من adminNumbers تُعامل كحج فرعي فقط ولا تمنح صلاحية المالك الأصلي
                     isSubBotHajj = true;
                 }
             }
         }
 
-        // الحج الرئيسي لهذا البوت بالتحديد: فصل دقيق بين البوت الأساسي والبوتات الفرعية
+        // الحج الرئيسي لهذا البوت بالتحديد: فصل دقيق بين البوت الأساسي والبوتات الفرعية والحج الفرعي vs الأساسي
         let isMainHajj = false;
         let isAssistantHajj = false;
 
         if (currentConn.isSubBot) {
-            // على البوت الفرعي:
-            // الحج الأساسي هو الحج شادو الأصلي فقط، أو مالك البوت الفرعي، أو الحجاج المرفوعين في هذا البوت الفرعي
-            isMainHajj = isAbsoluteOwner || isSubBotMainOwner || isSubBotHajj;
-            isAssistantHajj = false;
+            isMainHajj = isAbsoluteOwner || isSubBotMainOwner || isSubBotMainHajj;
+            isAssistantHajj = !isMainHajj && isSubBotHajj;
         } else {
-            // على البوت الأساسي:
-            // الحج الأساسي هو الحج شادو الأصلي، أو الحجاج المسجلين في mainHajjUsers للبوت الأساسي
             isMainHajj = isAbsoluteOwner || isUserInList(sender, localDB.mainHajjUsers);
             isAssistantHajj = !isMainHajj && isUserInList(sender, localDB.hajjUsers);
         }
         const isHajj = isMainHajj || isAssistantHajj;
         const isBotOwner = currentConn.isSubBot 
-            ? (isAbsoluteOwner || isSubBotAdmin)
+            ? (isAbsoluteOwner || isSubBotMainOwner || isSubBotMainHajj)
             : isAbsoluteOwner;
 
         // فحص إشراف المرسل داخل المجموعة
@@ -1635,6 +1649,7 @@ export async function handleAllMessages(mek, currentConn) {
         mek.callName = botCallName;
         mek.isSubBotAdmin = isSubBotAdmin;
         mek.isSubBotMainOwner = isSubBotMainOwner;
+        mek.isSubBotMainHajj = isSubBotMainHajj;
         mek.isSubBotHajj = isSubBotHajj;
         mek.isBotOwner = isBotOwner;
         mek.isSenderAdmin = isSenderAdmin;
@@ -1673,7 +1688,7 @@ export async function handleAllMessages(mek, currentConn) {
         // في البوت الأساسي: الحج شادو الأصلي فقط
         // في البوت الفرعي: الحج شادو الأصلي أو الحج الأساسي صاحب البوت الفرعي فقط
         const isSleepOwner = currentConn.isSubBot
-            ? (isAbsoluteOwner || isSubBotMainOwner)
+            ? (isAbsoluteOwner || isSubBotMainOwner || isSubBotMainHajj)
             : isAbsoluteOwner;
 
         // 🤖 إعداد هويات وأسماء هذا البوت والبوتات الأخرى في النظام لعزلها وفصلها
@@ -3968,8 +3983,8 @@ export async function handleAllMessages(mek, currentConn) {
             let targetBotPhone = null;
             let targetBotConfig = null;
 
-            // إذا أُرسل الأمر داخل البوت الفرعي نفسه
-            if (subBotConfig && (isSubBotAdmin || isAbsoluteOwner)) {
+            // إذا أُرسل الأمر داخل البوت الفرعي نفسه (للمالك الأصلي أو الحج شادو فقط)
+            if (subBotConfig && (isSubBotMainOwner || isAbsoluteOwner)) {
                 targetBotPhone = myNumber;
                 targetBotConfig = subBotConfig;
             } else {
@@ -4125,7 +4140,7 @@ export async function handleAllMessages(mek, currentConn) {
         if (isCancelInstallDirect) {
             // الحالة 1: الأمر أُرسل على البوت الفرعي نفسه
             if (subBotConfig) {
-                if (!isSubBotAdmin && !isAbsoluteOwner) {
+                if (!isSubBotMainOwner && !isAbsoluteOwner) {
                     await respondWithStrictTiming('❌', async () => {
                         await currentConn.sendMessage(from, { text: '❌ عذراً! أمر إلغاء التنصيب مخصص حصرياً لصاحب هذا البوت (الحج الأساسي) أو المطور الأصلي فقط! 👑🚫' }, { quoted: mek });
                     });
@@ -5158,8 +5173,19 @@ export async function handleAllMessages(mek, currentConn) {
                 (mappedNum && (mappedNum === ownerPhone || mappedNum === ownerLid)) ||
                 (targetUser === sender && mek.key.fromMe)
             );
-            const isTargetMainHajj = isTargetOriginalHajj || isUserInList(targetUser, localDB.mainHajjUsers);
-            const isTargetAssistantHajj = !isTargetMainHajj && isUserInList(targetUser, localDB.hajjUsers);
+            const subMainHajjList = currentConn.isSubBot ? (subBotConfig?.subMainHajjUsers || []) : [];
+            const subAssistantHajjList = currentConn.isSubBot ? (subBotConfig?.subHajjUsers || []) : [];
+            const isTargetSubOwner = Boolean(currentConn.isSubBot && subBotConfig && (
+                (subBotConfig.adminPhone && (targetCleanNum === cleanPhoneNumber(subBotConfig.adminPhone) || mappedNum === cleanPhoneNumber(subBotConfig.adminPhone))) ||
+                (subBotConfig.adminLid && (targetCleanNum === getCleanNumber(subBotConfig.adminLid) || mappedNum === getCleanNumber(subBotConfig.adminLid))) ||
+                (subBotConfig.adminJid && targetCleanNum === getCleanNumber(subBotConfig.adminJid))
+            ));
+            const isTargetMainHajj = isTargetOriginalHajj || isTargetSubOwner || (currentConn.isSubBot
+                ? isUserInList(targetUser, subMainHajjList)
+                : isUserInList(targetUser, localDB.mainHajjUsers));
+            const isTargetAssistantHajj = !isTargetMainHajj && (currentConn.isSubBot
+                ? isUserInList(targetUser, subAssistantHajjList)
+                : isUserInList(targetUser, localDB.hajjUsers));
 
             let targetData = findUserData(targetUser, localDB);
             if (!targetData) {
