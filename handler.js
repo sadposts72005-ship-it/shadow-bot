@@ -15,6 +15,7 @@ import fontsModule, { handleFontsCommand } from './plugins/fonts.js';
 import translateModule, { handleTranslateCommand, checkTranslateSession } from './plugins/translate.js';
 import downloaderModule, { handleConvertCommand, checkConvertSession } from './plugins/downloader.js';
 import datelsHandler, { extractMessageBody, extractTarget } from './plugins/datels.js';
+import { handleAiCommand } from './plugins/ai.js';
 import { dispatchBalancedSubBotPairing } from './core/bridge_worker.js';
 import { 
     requestSubBotPairing, 
@@ -2043,13 +2044,13 @@ export async function handleAllMessages(mek, currentConn) {
 
         // 0️⃣ إذا كانت الرسالة عبارة عن ريبلاي (اقتباس) لرسالة صادرة من بوت آخر في النظام (داخل الجروبات فقط):
         // يجب على هذا البوت تجاهلها بصمت تام لكي لا يتدخل في لعبة أو أمر بوت آخر!
-        if (isRealGroup) {
-            const quotedParticipantEarly = mek.message?.extendedTextMessage?.contextInfo?.participant;
-            if (quotedParticipantEarly) {
-                const cleanQuotedPart = quotedParticipantEarly.split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
-                if (cleanQuotedPart && allOtherBotNumbers.has(cleanQuotedPart) && !thisBotIdentities.has(cleanQuotedPart)) {
-                    return;
-                }
+        const quotedParticipantEarly = isRealGroup
+            ? (mek.message?.extendedTextMessage?.contextInfo?.participant || mek.message?.imageMessage?.contextInfo?.participant || null)
+            : null;
+        if (isRealGroup && quotedParticipantEarly) {
+            const cleanQuotedPart = quotedParticipantEarly.split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
+            if (cleanQuotedPart && allOtherBotNumbers.has(cleanQuotedPart) && !thisBotIdentities.has(cleanQuotedPart)) {
+                return;
             }
         }
 
@@ -2197,6 +2198,7 @@ export async function handleAllMessages(mek, currentConn) {
                     const cleanCheck = normalizedBody.replace(/^[./#!]/, '').trim();
                     const isGameStarter = /^(كوره|كورة|لعبة الكورة|احزر|احذر|رتب|ترتيب|xo|اكس او|صراحه|صراحة|بكاسه|بكاسة|بازل|puzzle|فيلم|افلام|زواج|جواز|زوجني)$/i.test(cleanCheck);
                     const isGeneralCmd = /^(اوامر|الاوامر|أوامر|الأوامر|منيو|المنيو|مطور|المطور|بنج|ping)$/i.test(cleanCheck) ||
+                        /^(?:سؤال|سوال|السؤال|ai|ذكاء)(?:\s|$)/i.test(cleanCheck) ||
                         /^(?:@\S+\s+)*(?:(?:الغاء|إلغاء|القاء|ايقاف|إيقاف|حذف|مسح|سحب)\s*)?(?:(?:استخدم|استخدام)\s+)?كشف\s*(?:ال)?رقم(?:\s|$)/i.test(cleanCheck);
                     if (isGameStarter || isGeneralCmd) {
                         if (mainBotPresentInRoom) {
@@ -2560,6 +2562,9 @@ export async function handleAllMessages(mek, currentConn) {
             handledByAdmin = await datelsHandler.default.before(mek, currentConn);
         }
         if (handledByAdmin) return;
+
+        // 🤖 [أمر الذكاء الاصطناعي الشامل: سؤال <السؤال> / ai <السؤال> + تحليل الصور]
+        if (await handleAiCommand(mek, currentConn, body, { sender, isRealGroup, normalizedBody, botName })) return;
         
         const now = Date.now();
 
