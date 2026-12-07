@@ -754,6 +754,7 @@ function parseControlAction(text, myNames = [], otherNames = []) {
         'حمايه', 'الجروب', 'الجروبات', 'الروم', 'الرومات', 'الشات', 'المجموعه',
         'الترحيب', 'ترحيب', 'مسلم', 'مصلم', 'الاذان', 'الاذكار', 'اذان', 'اذكار',
         'طلبات', 'الطلبات', 'تنصيب', 'تليجرام', 'مواعيد', 'المواعيد', 'الوقتيه', 'وقتيه',
+        'وقتي', 'الوقتي', 'اغنيه', 'اغنية', 'الاغاني',
         'كوره', 'التبنيد', 'التشغيل', 'لينك', 'اللينك', 'الروابط'
     ];
     if (tokens.some(t => featureCommandNouns.includes(t)) || raw.includes('ضد التبنيد') || raw.includes('ايقاف التشغيل')) {
@@ -761,10 +762,10 @@ function parseControlAction(text, myNames = [], otherNames = []) {
     }
 
     const stopPhrases = ['وضع الخمول', 'ايقاف مؤقت', 'إيقاف مؤقت'];
-    const wakePhrases = ['الغاء الخمول', 'إلغاء الخمول', 'فك الكتم', 'فك الصمت', 'الغاء الكتم', 'الغاء الصمت'];
+    const wakePhrases = ['الغاء الخمول', 'إلغاء الخمول', 'فك الكتم', 'فك الصمت', 'الغاء الكتم', 'الغاء الصمت', 'افتح البوت', 'فتح البوت', 'افتح يا بوت'];
 
     const stopKeywords = ['وقف', 'وقفي', 'نام', 'نامي', 'خمول'];
-    const wakeKeywords = ['شغل', 'شغلي', 'تشغيل', 'اصحي', 'اصحى', 'اصحيي', 'اصحا', 'صحي', 'صحى', 'استيقظ', 'قوم', 'قومي', 'اتكلم', 'اتكلمي', 'افتح', 'افتحي', 'فتح'];
+    const wakeKeywords = ['شغل', 'شغلي', 'تشغيل', 'اصحي', 'اصحى', 'اصحيي', 'اصحا', 'صحي', 'صحى', 'استيقظ', 'قوم', 'قومي', 'اتكلم', 'اتكلمي'];
     const muteKeywords = ['اسكت', 'اسكتي', 'اخرس', 'اخرسي', 'صمت'];
 
     let action = null;
@@ -779,7 +780,7 @@ function parseControlAction(text, myNames = [], otherNames = []) {
         }
     }
 
-    const isAll = tokens.includes('الكل') || tokens.includes('الجميع') || ['نامو', 'اصحو', 'شغلو', 'اتكلمو', 'وقفو', 'اسكتو', 'افتحو'].includes(raw);
+    const isAll = tokens.includes('الكل') || tokens.includes('الجميع') || ['نامو', 'اصحو', 'شغلو', 'اتكلمو', 'وقفو', 'اسكتو'].includes(raw);
 
     if (!action) {
         for (const kw of [...stopKeywords, ...wakeKeywords, ...muteKeywords]) {
@@ -800,7 +801,7 @@ function parseControlAction(text, myNames = [], otherNames = []) {
         target = 'all';
     } else {
         const kwParts = matchedKw ? matchedKw.split(/\s+/) : [];
-        const remWords = tokens.filter(t => t !== matchedKw && !kwParts.includes(t) && t !== 'يا' && t !== 'خاص' && t !== 'في' && t !== 'خاصه' && t !== 'البوت' && t !== 'بوت');
+        const remWords = tokens.filter(t => t !== matchedKw && !kwParts.includes(t) && t !== 'يا' && t !== 'خاص' && t !== 'الخاص' && t !== 'في' && t !== 'خاصه' && t !== 'البوت' && t !== 'بوت');
         const remJoined = remWords.join(' ');
 
         const matchesList = (list) => {
@@ -808,7 +809,7 @@ function parseControlAction(text, myNames = [], otherNames = []) {
             return list.some(n => {
                 if (!n) return false;
                 const cleanN = normalizeArabic(n.toLowerCase().trim());
-                return cleanN && (remJoined === cleanN || remWords.includes(cleanN) || remJoined.includes(cleanN));
+                return cleanN && remJoined === cleanN;
             });
         };
 
@@ -817,7 +818,8 @@ function parseControlAction(text, myNames = [], otherNames = []) {
         } else if (matchesList(otherNames)) {
             target = 'other';
         } else if (remWords.length > 0) {
-            target = 'other';
+            // الكلمات الإضافية لا تطابق اسم هذا البوت ولا أي بوت آخر (مثل: شغل عمرو دياب / وقف التنبيه / نام بدري)
+            return null;
         }
     }
 
@@ -1732,7 +1734,7 @@ export async function handleAllMessages(mek, currentConn) {
         const isCurrentRoomMuted = botMuteMap.get(roomKey) || false;
 
         // 🎮 [أوامر التحكم الشاملة: وقف / شغل / نام / اصحي / اسكت / اتكلم مع التخصيص بالاسم وعزل البوتات]
-        const ctrlAction = parseControlAction(normalizedBody, myNames, otherBotNames);
+        const ctrlAction = parseControlAction(normalizedBody, myNames, [...otherBotNames, ...otherCallNames]);
 
         // 🤫 إذا كان البوت مكتوماً بأمر (اسكت): يفتح ويستجيب لأي أمر إيقاظ/تشغيل/فتح/اتكلم من المالك أو الحج (ويصمت عن الباقي)
         if (isCurrentRoomMuted) {
@@ -2142,6 +2144,8 @@ export async function handleAllMessages(mek, currentConn) {
         const otherNames = otherBotNames.concat(otherCallNames).filter(n => n && !cleanMyNames.includes(n));
 
         // فحص هل الرسالة موجهة صراحةً لبوت آخر في أولها أو في آخرها؟
+        // استثناء الأوامر التي تأخذ محتوى أو نصاً حراً من فحص الاسم في نهايتها بدون (يا) حتى لا تتأثر مثل: (سؤال عن قمر / زخرفة شادو)
+        const isContentTakingCmd = /^(?:سؤال|سوال|السؤال|ai|ذكاء|خط|زخرف[هة]|خطوط|سرق[هة]|اسرق|استيكر|ستيكر|قول|انطق|فويس|اغني[هة]|شغل|ترجم[هة]|ترجم|تحويل|تحميل|تنزيل|صور[هة]?|قران|قرآن|سور[هة])(?:\s|$)/i.test(normalizedBody);
         let isTargetedToOther = false;
         for (const other of otherNames) {
             if (
@@ -2149,7 +2153,7 @@ export async function handleAllMessages(mek, currentConn) {
                 normalizedBody === `يا ${other}` ||
                 normalizedBody.startsWith(other + ' ') ||
                 normalizedBody.startsWith(`يا ${other} `) ||
-                normalizedBody.endsWith(' ' + other) ||
+                (!isContentTakingCmd && normalizedBody.endsWith(' ' + other)) ||
                 normalizedBody.endsWith(' يا ' + other)
             ) {
                 isTargetedToOther = true;
@@ -2180,7 +2184,7 @@ export async function handleAllMessages(mek, currentConn) {
                     matchedTarget = { type: 'end', len: (' يا ' + my).length, name: my };
                     break;
                 }
-                if (normalizedBody.endsWith(' ' + my)) {
+                if (!isContentTakingCmd && normalizedBody.endsWith(' ' + my)) {
                     matchedTarget = { type: 'end', len: (' ' + my).length, name: my };
                     break;
                 }
@@ -4425,11 +4429,7 @@ export async function handleAllMessages(mek, currentConn) {
         // =========================================================================
         
         // 🪙 [أمر إعطاء النقاط الملكي - للحج الأصلي والحجاج المرفوعين وملاك البوتات]
-        if (
-            normalizedBody.startsWith('اعطي ') || normalizedBody.startsWith('اعطي') ||
-            normalizedBody.startsWith('اعطاء ') || normalizedBody.startsWith('اعطاء') ||
-            normalizedBody.startsWith('زيد ') || normalizedBody.startsWith('زيد')
-        ) {
+        if (/^(?:اعطي|اعطاء|زيد)(?:\s|$)/i.test(normalizedBody)) {
             const canGivePoints = isAbsoluteOwner || (currentConn.isSubBot && isSubBotMainOwner);
             if (!canGivePoints) {
                 if (isRealGroup) return; // صامت في الجروب لعدم التضارب مع البوتات الأخرى
@@ -4499,10 +4499,7 @@ export async function handleAllMessages(mek, currentConn) {
         }
 
         // 💸 [أمر سحب النقاط الملكي المطوّر - للحج الأصلي والمساعدين]
-        if (
-            normalizedBody.startsWith('سحب ') || normalizedBody.startsWith('سحب') ||
-            normalizedBody.startsWith('اخصم ') || normalizedBody.startsWith('اخصم')
-        ) {
+        if (/^(?:سحب|اخصم)(?:\s|$)/i.test(normalizedBody)) {
             const canWithdrawPoints = isAbsoluteOwner || (currentConn.isSubBot && isSubBotMainOwner);
             if (!canWithdrawPoints) {
                 if (isRealGroup) return; // صامت في الجروب لعدم التضارب مع البوتات الأخرى
@@ -5047,7 +5044,7 @@ export async function handleAllMessages(mek, currentConn) {
             saveLocalDB(localDB);
         }
 
-        if (normalizedBody.startsWith('سجل') || normalizedBody.startsWith('تسجيل')) {
+        if (/^(?:سجل|تسجيل)(?:\s|$)/i.test(normalizedBody)) {
             const registrationData = body.replace(/^(سجل|تسجيل)\s*/i, '').trim();
             let parts = registrationData ? registrationData.split(/[\|\-\/\,\،]+/).map(p => p.trim()).filter(Boolean) : [];
             if (parts.length < 2 && registrationData) {

@@ -1811,6 +1811,7 @@ const datelsHandler = {
             const otherNames = otherBotNames.concat(otherCallNames).filter(n => n && !cleanMyNames.includes(n));
 
             // 1. فحص هل الأمر موجه لبوت آخر في أول الرسالة أو في آخرها؟
+            const isContentTakingCmd = /^(?:سؤال|سوال|السؤال|ai|ذكاء|خط|زخرف[هة]|خطوط|سرق[هة]|اسرق|استيكر|ستيكر|قول|انطق|فويس|اغني[هة]|شغل|ترجم[هة]|ترجم|تحويل|تحميل|تنزيل|صور[هة]?|قران|قرآن|سور[هة])(?:\s|$)/i.test(normalizedBody);
             let isTargetedToOther = false;
             for (const other of otherNames) {
                 if (
@@ -1818,7 +1819,7 @@ const datelsHandler = {
                     normalizedBody === `يا ${other}` ||
                     normalizedBody.startsWith(other + ' ') ||
                     normalizedBody.startsWith(`يا ${other} `) ||
-                    normalizedBody.endsWith(' ' + other) ||
+                    (!isContentTakingCmd && normalizedBody.endsWith(' ' + other)) ||
                     normalizedBody.endsWith(' يا ' + other)
                 ) {
                     isTargetedToOther = true;
@@ -1844,15 +1845,14 @@ const datelsHandler = {
                 }
             }
             // فحص من النهاية (مثال: اقفل ترحيبات شادو / قفل الاذان يا شادو / قفل الروم شادو)
-            // ملاحظة: استثناء الأوامر التي تأخذ نصوصاً ومدخلات مثل (خط شادو / سرقه شادو / قول شادو / انطق شادو) لمنع قص الاسم المطلوب
-            const isContentTakingCmd = /^(?:خط|زخرفة|زخرفه|خطوط|سرق[هة]|اسرق|استيكر|ستيكر|قول|انطق|اغني[هة]|اغنية|شغل|ترجم[هة]|تحويل|تحميل)(\s|$)/i.test(normalizedBody);
-            if (!matchedBotName && !isContentTakingCmd) {
+            // ملاحظة: استثناء الأوامر التي تأخذ نصوصاً ومدخلات بدون (يا) لمنع قص الاسم المطلوب
+            if (!matchedBotName) {
                 for (const my of cleanMyNames) {
                     if (normalizedBody.endsWith(' يا ' + my)) {
                         matchedBotName = { type: 'end', len: (' يا ' + my).length, name: my };
                         break;
                     }
-                    if (normalizedBody.endsWith(' ' + my)) {
+                    if (!isContentTakingCmd && normalizedBody.endsWith(' ' + my)) {
                         matchedBotName = { type: 'end', len: (' ' + my).length, name: my };
                         break;
                     }
@@ -3119,8 +3119,20 @@ const datelsHandler = {
                     return true;
                 }
 
-                // تنزيل أدمن
-                if ((normalizedBody.startsWith('نزل ادمن') || normalizedBody.startsWith('نزل مشرف') || normalizedBody.startsWith('تنزيل ادمن') || normalizedBody.startsWith('تنزيل مشرف') || normalizedBody.startsWith('تنزيل') || normalizedBody.startsWith('سحب الاشراف')) && !normalizedBody.includes('حج') && !normalizedBody.includes('تنبيه')) {
+                // تنزيل أدمن (مع استبعاد روابط التحميل وأوامر التحميل مثل تنزيل https://...)
+                const hasUrlInBody = /(https?:\/\/|www\.|\.com|\.net|\.org|youtu\.be|tiktok|insta|fb\.watch|x\.com)/i.test(body);
+                const isExplicitDownloadMedia = /^تنزيل\s+(?:فيديو|صوت|اغني|مقطع|صوره|رابط|لينك|ملف)/i.test(normalizedBody);
+                const isBareOrMentionDemote =
+                    normalizedBody === 'تنزيل' ||
+                    /^تنزيل(?:\s+@\d+)+$/i.test(normalizedBody) ||
+                    (Boolean(mek.message?.extendedTextMessage?.contextInfo?.mentionedJid?.length) && /^تنزيل(?:\s+@|\s*$)/i.test(normalizedBody));
+                const isExplicitAdminDemote =
+                    normalizedBody.startsWith('نزل ادمن') ||
+                    normalizedBody.startsWith('نزل مشرف') ||
+                    normalizedBody.startsWith('تنزيل ادمن') ||
+                    normalizedBody.startsWith('تنزيل مشرف') ||
+                    normalizedBody.startsWith('سحب الاشراف');
+                if ((isExplicitAdminDemote || (isBareOrMentionDemote && !hasUrlInBody && !isExplicitDownloadMedia)) && !normalizedBody.includes('حج') && !normalizedBody.includes('تنبيه')) {
                     if (!isActualRoomAdminOrOwner) {
                         await handleCommandTiming('❌');
                         await currentConn.sendMessage(from, { text: '❌ هذا الأمر مخصص لمشرفين الجروب وللحج فقط! 🛡️' }, { quoted: mek });
