@@ -54,25 +54,13 @@ export default {
             return true;
         }
 
-        // 🤬 6. فلتر الشتايم والردود (محترم vs قليل الأدب)
+        // 🤬 6. فلتر الشتايم الصريحة بحدود الكلمات (تجنباً للتداخل مع الكلمات العادية، وقليل الأدب يعالَج في handler.js عند استهداف البوت فقط)
         const isBad = (currentConn.personality === 'bad' || currentConn.subBotConfig?.personality === 'bad');
-        if (textLower.includes('كسمك') || textLower.includes('خول') || textLower.includes('عرص') || textLower.includes('متناك') || textLower.includes('بضان') || textLower.includes('شرموط') || textLower.includes('منيوك') || textLower.includes('قحبة')) {
-            if (isBad) {
-                const savageReplies = [
-                    'كسمك انت يابن المتناكة 🖕🔥',
-                    'غور يا كسمك من هنا يلا بدل ما افشخك 🤬🖕',
-                    'امك عارفة انك خول كده في الشاتات؟ 🖕😂',
-                    'ملكش دعوة بيا يا عيل بضان يلا طير 🖕😏',
-                    'شكلك عايز تتهان وتاخد على قفاك يا ابن الشرموطة 🖕🔥'
-                ];
-                const reply = savageReplies[Math.floor(Math.random() * savageReplies.length)];
-                await currentConn.sendMessage(from, { text: reply }, { quoted: mek });
-                return true;
-            } else {
-                state[sender] = 'waiting_for_shatema_clarification';
-                await currentConn.sendMessage(from, { text: 'انا ولا مين؟ 🤨' }, { quoted: mek });
-                return true;
-            }
+        const explicitCurseBoundary = /(?:^|[\s.,!?،؛:\-_"'()/\\])(?:و|ف|ب)?(?:يا\s+)?(?:كسمك|كسم|كس\s+امك|كس\s+اختك|كسختك|كسامك|كسمكم|كسمكوا|كسمينك|كسمين|كسك|خول|خوله|معرص|معرصه|عرص|عرصه|متناك|متناكه|منيوك|منيوكه|منيكه|منيك|شرموط|شرموطه|شرمطه|قحبه|بضان|مبضون|زاني|زانيه|انيك|انيكك|نيكو|نيك|اركبك|طيزك|طيز|زبك|ابن\s+الكلب|ابن\s+الوسخه|ابن\s+المتناكه|ابن\s+الشرموطه|ابن\s+القحبه|يلعن\s+امك|يلعن\s+ابوك|يلعن\s+ميتينك|يلعن\s+دينك|كول\s+خرا|كل\s+خرا)(?=$|[\s.,!?،؛:\-_"'()/\\])/i;
+        if (!isBad && explicitCurseBoundary.test(normalizedBody)) {
+            state[sender] = 'waiting_for_shatema_clarification';
+            await currentConn.sendMessage(from, { text: 'انا ولا مين؟ 🤨' }, { quoted: mek });
+            return true;
         }
 
         return false;

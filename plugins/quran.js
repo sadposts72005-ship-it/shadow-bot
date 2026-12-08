@@ -261,47 +261,82 @@ export async function handleQuranCommand(normalizedBody, rawBody, currentConn, f
 
     let textMsg = '';
     if (fullAyahsText) {
-        textMsg = `${captionHeader}${basmalaHeader}${fullAyahsText}\n\n🤍 *صدق الله العظيم*\n\n🎧 _جاري إرسال فويس تلاوة سورة ${surah.name} بصوت الشيخ المنشاوي الآن..._`;
+        textMsg = `${captionHeader}${basmalaHeader}${fullAyahsText}\n\n🤍 *صدق الله العظيم*\n\n🎧 _جاري إرسال تلاوة سورة ${surah.name} MP3 بصوت الشيخ المنشاوي الآن..._`;
     } else {
-        textMsg = `${captionHeader}✨ *سورة ${surah.name} كاملة بصوت الشيخ محمد صديق المنشاوي*\n\n🎧 _جاري إرسال فويس التلاوة الآن..._`;
+        textMsg = `${captionHeader}✨ *سورة ${surah.name} كاملة بصوت الشيخ محمد صديق المنشاوي*\n\n🎧 _جاري إرسال ملف التلاوة MP3 الآن..._`;
     }
 
     // إرسال النص أولاً
     await currentConn.sendMessage(from, { text: textMsg }, { quoted: mek });
 
-    // 2️⃣ إرسال فويس تلاوة الشيخ المنشاوي مباشرة
+    // 2️⃣ جلب وإرسال تلاوة الشيخ المنشاوي بصيغة MP3 مضمونة التحميل والتشغيل (audio/mpeg مع ptt: false)
     const audioUrls = getMinshawiAudioUrls(surah.num);
     const audioTitle = `سورة_${surah.name}_المنشاوي.mp3`;
+    const candidateUrls = [audioUrls.primary, audioUrls.fallback1, audioUrls.fallback2];
 
     let audioSent = false;
-    const sendAudioAttempt = async (url) => {
-        return await currentConn.sendMessage(from, {
-            audio: { url },
-            mimetype: 'audio/mp4',
-            ptt: true,
-            fileName: audioTitle
-        }, { quoted: mek });
-    };
+    let firstWorkingUrl = null;
 
-    try {
-        await sendAudioAttempt(audioUrls.primary);
-        audioSent = true;
-    } catch (err1) {
+    for (const url of candidateUrls) {
+        if (audioSent) break;
         try {
-            await sendAudioAttempt(audioUrls.fallback1);
-            audioSent = true;
-        } catch (err2) {
+            // فحص الحجم أولاً لتفادي تعليق السور الطويلة جداً (> 40MB)
+            let contentLength = 0;
             try {
-                await sendAudioAttempt(audioUrls.fallback2);
-                audioSent = true;
+                const headRes = await axios.head(url, {
+                    timeout: 8000,
+                    maxRedirects: 5,
+                    headers: { 'User-Agent': 'Mozilla/5.0' }
+                });
+                contentLength = Number(headRes.headers?.['content-length']) || 0;
+                if (!firstWorkingUrl && headRes.status >= 200 && headRes.status < 400) {
+                    firstWorkingUrl = url;
+                }
             } catch (_) {}
+
+            if (contentLength > 40 * 1024 * 1024) {
+                // السور الطويلة جداً (مثل البقرة) تُرسل كملف صوتي MP3 مباشر لتجنب فشل التحميل في واتساب
+                await currentConn.sendMessage(from, {
+                    document: { url },
+                    mimetype: 'audio/mpeg',
+                    fileName: audioTitle,
+                    caption: `🎧 تلاوة سورة *${surah.name}* كاملة بصوت الشيخ محمد صديق المنشاوي (MP3) 🤍`
+                }, { quoted: mek });
+                audioSent = true;
+                break;
+            }
+
+            const res = await axios.get(url, {
+                responseType: 'arraybuffer',
+                timeout: 45000,
+                maxRedirects: 5,
+                maxContentLength: 45 * 1024 * 1024,
+                headers: {
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+                }
+            });
+            const audioBuf = Buffer.from(res.data);
+            const headStr = audioBuf.subarray(0, 120).toString('utf8').toLowerCase();
+            if (audioBuf.length > 5000 && !headStr.includes('<!doctype') && !headStr.includes('<html')) {
+                if (!firstWorkingUrl) firstWorkingUrl = url;
+                await currentConn.sendMessage(from, {
+                    audio: audioBuf,
+                    mimetype: 'audio/mpeg',
+                    ptt: false,
+                    fileName: audioTitle
+                }, { quoted: mek });
+                audioSent = true;
+                break;
+            }
+        } catch (err) {
+            console.error(`⚠️ [Quran Audio Error] (${url}):`, err?.message || err);
         }
     }
 
-    // إذا فشل الإرسال المباشر للـ PTT لأي سبب بالشبكة، يتم إرسال الرابط المباشر
+    // إذا تعذر الإرسال لأي سبب بالشبكة، يتم إرسال الرابط المباشر الصالح
     if (!audioSent) {
         await currentConn.sendMessage(from, { 
-            text: `🎧 *رابط تلاوة سورة ${surah.name} بصوت الشيخ المنشاوي مباشرة:*\n${audioUrls.primary}` 
+            text: `🎧 *رابط تلاوة سورة ${surah.name} بصوت الشيخ المنشاوي مباشرة (MP3):*\n${firstWorkingUrl || audioUrls.primary}` 
         }, { quoted: mek });
     }
 

@@ -2186,6 +2186,7 @@ export async function handleAllMessages(mek, currentConn) {
 
         // فحص هل الرسالة موجهة لهذا البوت تحديداً (في أولها أو في آخرها) وقص الاسم
         let matchedTarget = null;
+        let wasExplicitlyTargetedAtMe = false;
         for (const my of cleanMyNames) {
             if (normalizedBody.startsWith(`يا ${my} `)) {
                 matchedTarget = { type: 'start', len: `يا ${my} `.length, name: my };
@@ -2210,6 +2211,7 @@ export async function handleAllMessages(mek, currentConn) {
         }
 
         if (matchedTarget) {
+            wasExplicitlyTargetedAtMe = true;
             if (matchedTarget.type === 'start') {
                 normalizedBody = normalizedBody.slice(matchedTarget.len).trim();
                 textLower = textLower.slice(matchedTarget.len).trim();
@@ -4323,33 +4325,31 @@ export async function handleAllMessages(mek, currentConn) {
             return;
         }
 
-        // مصفوفة الشتائم الموحدة والتعابير النمطية المتقدمة للكشف عن الشتائم
-        const curseWords = [
-            'كسمك', 'كسم', 'كسختك', 'كسامك', 'كسمكم', 'كسمكوا', 'كسمينك', 'كسمين امك',
-            'خول', 'خولة', 'يا خول', 'معرص', 'معرصة', 'عرص', 'عرصة', 'يا عرص', 'يا معرص',
-            'متناك', 'متناكة', 'يا متناك', 'يا متناكة',
-            'منيوك', 'منيوكة', 'يا منيوك', 'منيكة',
-            'شرموط', 'شرموطة', 'يا شرموط', 'يا شرموطة', 'شرمطة',
-            'قحبة', 'يا قحبة',
-            'بضان', 'يا بضان', 'انت بضان', 'مبضون', 'تبضن', 'ابضن',
-            'عبيط', 'يا عبيط', 'اهبل', 'يا اهبل', 'جزمه', 'يا جزمه', 'عره', 'يا عره',
-            'زاني', 'زانية', 'كلب', 'يا كلب', 'ابن الكلب', 'وسخ', 'وسخة', 'يا وسخ', 'يا وسخة', 'ابن الوسخة',
-            'انيك', 'انيكك', 'نيكو', 'نيك', 'اركبك',
-            'زباله', 'يا زبالة', 'دمج', 'يا دمج', 'حيوان', 'يا حيوان', 'ابن الحيوان',
-            'قليل الادب', 'متربتش', 'حقير', 'يا حقير', 'واطي', 'يا واطي', 'نجس', 'يا نجس',
-            'طيز', 'طيزك', 'زب', 'كس', 'كسك',
-            'حمار', 'يا حمار', 'بغل', 'يا بغل', 'طور', 'يا طور',
-            'يلعن', 'يلعنك', 'يلعن ميتينك', 'يلعن ابوك', 'يلعن امك', 'يلعن دينك', 'انعل',
-            'غور', 'كول خرا', 'كل خرا', 'خرا'
+        // مصفوفة الشتائم الصريحة فقط (مع حدود كلمات دقيقة لتجنب التقاط كلمات عادية بالخطأ)
+        const explicitCurseWords = [
+            'كسمك', 'كسم', 'كس امك', 'كس اختك', 'كسختك', 'كسامك', 'كسمكم', 'كسمكوا', 'كسمينك', 'كسمين امك', 'كسمين', 'كسك',
+            'خول', 'خوله', 'معرص', 'معرصه', 'عرص', 'عرصه',
+            'متناك', 'متناكه', 'منيوك', 'منيوكه', 'منيكه', 'منيك',
+            'شرموط', 'شرموطه', 'شرمطه', 'قحبه',
+            'بضان', 'مبضون',
+            'زاني', 'زانيه', 'انيك', 'انيكك', 'نيكو', 'نيك', 'اركبك',
+            'طيزك', 'طيز', 'زبك',
+            'ابن الكلب', 'ابن الوسخه', 'ابن المتناكه', 'ابن الشرموطه', 'ابن القحبه', 'ابن الزانيه', 'ابن الخول', 'ابن العرص',
+            'يلعن امك', 'يلعن ابوك', 'يلعن ميتينك', 'يلعن دينك', 'انعل امك', 'انعل ابوك',
+            'كول خرا', 'كل خرا'
         ];
-
-        const curseRegex = /(كسم|كسخت|كسام|متناك|متناكه|منيوك|منيوكه|منيك|خول|خوله|عرص|عرصه|معرص|معرصه|شرموط|شرموطه|شرمط|قحب|قحبه|بضان|مبضون|تبضن|ابضن|عبيط|اهبل|جزمه|عره|زاني|كلب|وسخ|وسخه|انيك|انيكك|اركبك|نيك|زباله|حيوان|متربتش|حقير|دمج|طيز|طيزك|زب|نجس|واطي|يلعن|انعل|كول\s*خرا|كل\s*خرا|ابن\s*(الكلب|الوسخ|الوسخه|المتناك|المتناكه|الشرموط|الشرموطه|الحيوان|القحبه|الزانيه|الهبله)|يا\s*(ابن|كلب|خول|عرص|معرص|متناك|شرموط|وسخ|بضان|منيوك|حمار|حيوان|واطي|نجس|قذر|زباله|عبيط|اهبل|جزمه|عره|شحات))/i;
-
-        const isExactShatema = curseWords.includes(normalizedBody);
-        const isCursePresent = isExactShatema || 
-            curseWords.some(w => normalizedBody.includes(w)) || 
-            curseRegex.test(normalizedBody) ||
-            curseRegex.test(textLower);
+        const cleanCurseText = normalizeArabic((textLower || '').replace(/[\u064B-\u065F\u0670]/g, ''));
+        const escapedCurses = explicitCurseWords
+            .map(w => normalizeArabic(w).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+'))
+            .join('|');
+        const explicitCurseBoundaryRegex = new RegExp(
+            `(?:^|[\\s.,!?،؛:\\-_"'()/\\\\])(?:و|ف|ب)?(?:يا\\s+)?(?:${escapedCurses})(?=$|[\\s.,!?،؛:\\-_"'()/\\\\])`,
+            'i'
+        );
+        const isExactShatema = explicitCurseWords.some(w => normalizedBody === normalizeArabic(w) || normalizedBody === `يا ${normalizeArabic(w)}`);
+        const isCursePresent = isExactShatema ||
+            explicitCurseBoundaryRegex.test(normalizedBody) ||
+            explicitCurseBoundaryRegex.test(cleanCurseText);
 
         const isBadPersonality = Boolean(
             currentConn.personality === 'bad' || 
@@ -4377,12 +4377,19 @@ export async function handleAllMessages(mek, currentConn) {
             return cleanJid && thisBotIdentities.has(cleanJid);
         });
 
-        const hasBotKeyword = normalizedBody.includes('بوت') || 
-            (botName && normalizedBody.includes(normalizeArabic(botName.toLowerCase()))) || 
-            (botCallName && normalizedBody.includes(normalizeArabic(botCallName.toLowerCase())));
+        const escapeRx = (s) => String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const targetKeywords = ['بوت'];
+        if (botName) targetKeywords.push(normalizeArabic(botName.toLowerCase()));
+        if (botCallName) targetKeywords.push(normalizeArabic(botCallName.toLowerCase()));
+        if (!currentConn.isSubBot) targetKeywords.push('شادو');
+        const botKeywordRegex = new RegExp(
+            `(?:^|[\\s.,!?،؛:])(?:يا\\s+)?(?:${Array.from(new Set(targetKeywords.filter(Boolean))).map(escapeRx).join('|')})(?=$|[\\s.,!?،؛:])`,
+            'i'
+        );
+        const hasBotKeyword = botKeywordRegex.test(normalizedBody);
 
-        // الشتيمة موجهة للبوت إذا كان ريبلاي عليه، أو منشن له، أو كتب اسم البوت مع الشتيمة، أو في الخاص
-        const isCurseTargetingBot = isCursePresent && (isQuotedToMe || isMentioned || hasBotKeyword || !isRealGroup);
+        // الشتيمة موجهة للبوت إذا كان ريبلاي عليه، أو منشن له، أو نودي بالاسم مع الشتيمة، أو في الخاص
+        const isCurseTargetingBot = isCursePresent && (wasExplicitlyTargetedAtMe || isQuotedToMe || isMentioned || hasBotKeyword || !isRealGroup);
 
         // 🔥 لو البوت قليل الأدب ووصله شتيمة موجهة له (ريبلاي عليه أو منشن أو مع كلمة بوت): يشتم ويرد بقسوة!
         // استثناء: الحج شادو أو صاحب البوت الفرعي (أبوه) مبيشتمهمش وبيقولهم عشان انت ابويا مسموحلك

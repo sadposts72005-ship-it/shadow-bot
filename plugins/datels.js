@@ -1,6 +1,8 @@
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import axios from 'axios';
+import { ytmp3 } from 'ytdl-lite';
 import { spawn } from 'child_process';
 import { downloadContentFromMessage } from '@whiskeysockets/baileys';
 import { loadSubBotsRegistry, saveSubBotsRegistry, updateSubBotHajj, activeSubBots, cleanPhoneNumber } from '../core/subbot.js';
@@ -848,6 +850,65 @@ async function searchYouTubeSong(query) {
         }
     } catch (e) {
         console.error('YouTube search error:', e?.message || e);
+    }
+    return null;
+}
+
+async function fetchFullSongMp3Buffer(youtubeUrl, songTitle) {
+    const isValidAudioBuffer = (buf) => {
+        if (!buf || buf.length < 32 * 1024) return false;
+        const headText = buf.subarray(0, 200).toString('utf8').toLowerCase();
+        return !headText.includes('<!doctype') && !headText.includes('<html');
+    };
+
+    const downloadFromDirectUrl = async (dlUrl) => {
+        if (!dlUrl) return null;
+        try {
+            const res = await axios.get(dlUrl, {
+                responseType: 'arraybuffer',
+                timeout: 60000,
+                maxRedirects: 5,
+                maxContentLength: 60 * 1024 * 1024,
+                headers: {
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+                }
+            });
+            const buf = Buffer.from(res.data);
+            if (isValidAudioBuffer(buf)) return buf;
+        } catch (e) {
+            console.error('⚠️ [Song MP3 Buffer Error]:', e?.message || e);
+        }
+        return null;
+    };
+
+    // 1. المحاولة الأساسية: ytdl-lite (جلب الأغنية كاملة بصيغة MP3 من يوتيوب)
+    if (youtubeUrl) {
+        try {
+            const res = await ytmp3(youtubeUrl);
+            if (res && res.status && res.url) {
+                const buf = await downloadFromDirectUrl(res.url);
+                if (buf) return { buffer: buf, isFull: true };
+            }
+        } catch (e) {
+            console.error('⚠️ [Song ytmp3 Error]:', e?.message || e);
+        }
+
+        // 2. بديل SaveFrom المباشر للأغنية الكاملة
+        try {
+            const sf = await axios.get(`https://api.siputzx.my.id/api/d/savefrom?url=${encodeURIComponent(youtubeUrl)}`, { timeout: 25000 });
+            const urls = sf.data?.data?.[0]?.data?.[0]?.url || [];
+            const audioObj = urls.find(u => u.type === 'mp3' || u.ext === 'mp3' || u.audio === true);
+            if (audioObj?.url) {
+                const buf = await downloadFromDirectUrl(audioObj.url);
+                if (buf) return { buffer: buf, isFull: true };
+            }
+        } catch (_) {}
+    }
+
+    // 3. احتياطي أخير لو فشل جلب الأغنية الكاملة: جلب البافر من البحث الصوتي
+    const fallbackBuf = await fetchAudioBufferForSong(songTitle);
+    if (isValidAudioBuffer(fallbackBuf)) {
+        return { buffer: fallbackBuf, isFull: false };
     }
     return null;
 }
@@ -2516,38 +2577,37 @@ const datelsHandler = {
                     const songData = await searchYouTubeSong(songName);
                     if (songData && songData.url) {
                         const activeBotTitle = botName || currentConn.botName || 'شادو';
-                        const isUnder10Min = songData.durationSec > 0 && songData.durationSec <= 600;
 
-                        const caption = `🎶 *تم العثور على الأغنية:* ✨\n\n📌 *العنوان:* ${songData.title}\n🎙️ *الفنان / القناة:* ${songData.channel}\n⏱️ *المدة:* ${songData.duration}\n\n🔗 *رابط الأغنية على يوتيوب:*\n${songData.url}\n\n🎧 _استماع ممتع مع ${activeBotTitle}!_ 🐥💫`;
+                        const caption = `🎶 *تم العثور على الأغنية:* ✨\n\n📌 *العنوان:* ${songData.title}\n🎙️ *الفنان / القناة:* ${songData.channel}\n⏱️ *المدة:* ${songData.duration}\n\n🔗 *رابط الأغنية على يوتيوب:*\n${songData.url}\n\n🎧 _جاري إرسال الأغنية كاملة بصيغة MP3 مع ${activeBotTitle}..._ 🎵`;
 
-                        // إرسال البوستر مع معلومات الأغنية
+                        // إرسال البوستر مع معلومات الأغنية ورابطها
                         await currentConn.sendMessage(from, {
                             image: { url: songData.thumbnail },
                             caption: caption
                         }, { quoted: mek });
 
-                        // إذا كانت مدة الأغنية 10 دقائق أو أقل، يتم إرسال فويس للأغنية
-                        if (isUnder10Min) {
-                            try {
-                                const songAudioBuffer = await fetchAudioBufferForSong(songData.title);
-                                if (songAudioBuffer && songAudioBuffer.length > 0) {
-                                    const opusSongBuffer = await convertMp3ToOpus(songAudioBuffer);
-                                    if (opusSongBuffer && opusSongBuffer.length > 0) {
-                                        await currentConn.sendMessage(from, {
-                                            audio: opusSongBuffer,
-                                            mimetype: 'audio/ogg; codecs=opus',
-                                            ptt: true
-                                        }, { quoted: mek });
-                                    } else {
-                                        await currentConn.sendMessage(from, {
-                                            audio: songAudioBuffer,
-                                            mimetype: 'audio/mpeg'
-                                        }, { quoted: mek });
-                                    }
+                        // إرسال الأغنية كاملة كملف موسيقى MP3 (وليس فويس PTT قصير)
+                        try {
+                            const mp3Res = await fetchFullSongMp3Buffer(songData.url, songData.title);
+                            if (mp3Res && mp3Res.buffer && mp3Res.buffer.length > 0) {
+                                const safeFileTitle = (songData.title || songName).replace(/[\\/:*?"<>|]/g, '_').slice(0, 70);
+                                if (mp3Res.buffer.length > 45 * 1024 * 1024) {
+                                    await currentConn.sendMessage(from, {
+                                        document: mp3Res.buffer,
+                                        mimetype: 'audio/mpeg',
+                                        fileName: `${safeFileTitle}.mp3`
+                                    }, { quoted: mek });
+                                } else {
+                                    await currentConn.sendMessage(from, {
+                                        audio: mp3Res.buffer,
+                                        mimetype: 'audio/mpeg',
+                                        ptt: false,
+                                        fileName: `${safeFileTitle}.mp3`
+                                    }, { quoted: mek });
                                 }
-                            } catch (audioErr) {
-                                console.error('Audio stream fetch error:', audioErr?.message || audioErr);
                             }
+                        } catch (audioErr) {
+                            console.error('Audio MP3 fetch error:', audioErr?.message || audioErr);
                         }
                     } else {
                         await currentConn.sendMessage(from, { text: `❌ لم يتم العثور على نتائج للأغنية: *${songName}*، تأكد من كتابة الاسم بشكل صحيح.` }, { quoted: mek });
