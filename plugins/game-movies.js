@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { execFile } from 'child_process';
 import { downloadContentFromMessage } from '@whiskeysockets/baileys';
+import { sendCommandPoll, getConnBotIdKey } from '../core/polls.js';
 
 // ⏱️ دالة تأخير لمنع الحظر ومحاكاة الكتابة الطبيعية للإنسان
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -202,6 +203,17 @@ const handler = async (m, conn) => {
             `❌ *[ الغاء افلام ]* : لإلغاء الجولة (لمنشئها)`;
 
         await conn.sendMessage(id, { text: introCard });
+        await delay(500);
+        await sendCommandPoll(conn, id, {
+            title: '🎬 مساعدات لعبة الأفلام:',
+            options: [
+                { label: '💡 تلميح افلام', command: 'تلميح افلام' },
+                { label: '🛑 انسحاب افلام (كشف الفيلم)', command: 'انسحاب افلام' },
+                { label: '❌ إلغاء افلام', command: 'الغاء افلام' },
+                { label: '📖 شرح لعبة افلام', command: 'شرح لعبة افلام' }
+            ],
+            botIdKey: getConnBotIdKey(conn)
+        });
         return true;
     }
 

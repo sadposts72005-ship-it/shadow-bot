@@ -2,6 +2,7 @@
 import { shadowTheme as theme } from '../core/theme.js';                               
 import fs from 'fs';
 import path from 'path';
+import { sendCommandPoll, getConnBotIdKey } from '../core/polls.js';
 
 // 📂 إعداد ملف التخزين المحلي الخاص باللعبة لضمان عدم ضياع النقاط
 const dbPath = path.join(process.cwd(), 'scramble_db.json');
@@ -205,6 +206,16 @@ const handler = async (m, conn) => {
         { type: 'line', text: '💡 لطلب تلميح حروف اكتب: تلميح رتب 💡' },
         { type: 'line', text: '💡 للاستسلام اكتب: غلب حماري 🛑' }
     ]) }, { quoted: m });
+    await sendCommandPoll(conn, id, {
+        title: '📝 مساعدات لعبة رتب الحروف:',
+        options: [
+            { label: '💡 تلميح رتب', command: 'تلميح رتب' },
+            { label: '🤣 غلب حماري (كشف الكلمة)', command: 'غلب حماري' },
+            { label: '❌ إلغاء رتب', command: 'الغاء رتب' },
+            { label: '📖 كيف تلعب رتب', command: 'كيف لعب رتب' }
+        ],
+        botIdKey: getConnBotIdKey(conn)
+    });
 };
 
 handler.before = async (m, conn) => {

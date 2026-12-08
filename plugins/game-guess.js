@@ -2,6 +2,7 @@
 import fs from 'fs';
 import path from 'path';
 import { modifyUserPoints, getUserPoints } from '../core/points.js';
+import { sendCommandPoll, getConnBotIdKey } from '../core/polls.js';
 
 // 📂 إعداد ملف التخزين المحلي الخاص بلعبة احزر لضمان عدم ضياع النقاط
 const dbPath = path.join(process.cwd(), 'guess_db.json');
@@ -206,6 +207,17 @@ const handler = async (m, conn) => {
                          `🛑 للاستسلام اكتب: *انسحاب احزر*\n` +
                          `❌ _لإلغاء السؤال اكتب: *الغاء احزر* (لمنشئ الجولة)_`
             }, { quoted: m });
+            await delay(500);
+            await sendCommandPoll(conn, id, {
+                title: '🎭 مساعدات لعبة احزر:',
+                options: [
+                    { label: '💡 تلميح احزر', command: 'تلميح احزر' },
+                    { label: '🛑 انسحاب احزر (كشف الحل)', command: 'انسحاب احزر' },
+                    { label: '❌ إلغاء احزر', command: 'الغاء احزر' },
+                    { label: '📖 كيف تلعب احزر', command: 'كيف لعب احزر' }
+                ],
+                botIdKey: getConnBotIdKey(conn)
+            });
 
         } catch (e) {
             console.error('Error in game-guess:', e);

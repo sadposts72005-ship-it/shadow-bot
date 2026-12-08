@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { modifyUserPoints } from '../core/points.js';
+import { sendCommandPoll, getConnBotIdKey } from '../core/polls.js';
 
 // ⏱️ دالة التأخير المخصصة
 const gameDelay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -155,7 +156,20 @@ const puzzleHandler = {
             txt += `🔍 *(تلميح بازل)*: البوت يعطيك حركة ذكية تساعدك (متاح 3 مرات).\n`;
             txt += `🛑 *(الغاء بازل)*: لإنهاء الجيم الحالي فوراً في أي وقت.`;
             
-            return await client.sendMessage(from, { text: txt }, { quoted: m });
+            await client.sendMessage(from, { text: txt }, { quoted: m });
+            await gameDelay(500);
+            return await sendCommandPoll(client, from, {
+                title: '🧩 تحكم البازل — اضغط للتحريك:',
+                options: [
+                    { label: '⬆️ حرك فوق', command: 'فوق' },
+                    { label: '⬇️ حرك تحت', command: 'تحت' },
+                    { label: '➡️ حرك يمين', command: 'يمين' },
+                    { label: '⬅️ حرك شمال', command: 'شمال' },
+                    { label: '💡 تلميح بازل', command: 'تلميح بازل' },
+                    { label: '🛑 إلغاء بازل', command: 'الغاء بازل' }
+                ],
+                botIdKey: getConnBotIdKey(client)
+            });
         }
 
         // التأكد من وجود جيم شغال للجروب
@@ -259,7 +273,16 @@ const puzzleHandler = {
                     winMsg += `👤 العبقري الفائز: @${sender.split('@')[0]}\n`;
                     winMsg += `📊 إجمالي الحركات: *${game.moves}* حركة.\n`;
                     winMsg += `💰 جائزة الذكاء: *500 نقطة* تم إضافتها لحسابك تلقائياً! 👑✨`;
-                    return await client.sendMessage(from, { text: winMsg, mentions: [sender] }, { quoted: m });
+                    await client.sendMessage(from, { text: winMsg, mentions: [sender] }, { quoted: m });
+                    await gameDelay(500);
+                    return await sendCommandPoll(client, from, {
+                        title: '🏆 مبروك الفوز! العب تاني:',
+                        options: [
+                            { label: '🔄 بازل جديدة', command: 'بازل' },
+                            { label: '🎮 قائمة الألعاب', command: 'قسم 1' }
+                        ],
+                        botIdKey: getConnBotIdKey(client)
+                    });
                 } else {
                     let updateMsg = `🧩 *الحركة رقم: ${game.moves}*\n`;
                     updateMsg += `-------------------------\n`;
@@ -269,8 +292,21 @@ const puzzleHandler = {
                     updateMsg += `🏆 *الهدف المطلوب تقليده:*\n`;
                     updateMsg += renderTargetBoard(game.mode, game.shapes);
                     updateMsg += `\n-------------------------\n`;
-                    updateMsg += `🎮 تابع التحريك واكتب الاتجاه القادم مباشرة...`;
-                    return await client.sendMessage(from, { text: updateMsg }, { quoted: m });
+                    updateMsg += `🎮 تابع التحريك بالكتابة أو بالضغط على الاستطلاع أسفله...`;
+                    await client.sendMessage(from, { text: updateMsg }, { quoted: m });
+                    await gameDelay(500);
+                    return await sendCommandPoll(client, from, {
+                        title: `🧩 الحركة القادمة (رقم ${game.moves + 1}):`,
+                        options: [
+                            { label: '⬆️ فوق', command: 'فوق' },
+                            { label: '⬇️ تحت', command: 'تحت' },
+                            { label: '➡️ يمين', command: 'يمين' },
+                            { label: '⬅️ شمال', command: 'شمال' },
+                            { label: '💡 تلميح بازل', command: 'تلميح بازل' },
+                            { label: '🛑 إلغاء بازل', command: 'الغاء بازل' }
+                        ],
+                        botIdKey: getConnBotIdKey(client)
+                    });
                 }
             }
         }

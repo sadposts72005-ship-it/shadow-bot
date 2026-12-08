@@ -1,6 +1,7 @@
 // plugins/game-saraha.js
 import fs from 'fs';
 import path from 'path';
+import { sendCommandPoll, getConnBotIdKey } from '../core/polls.js';
 
 // 📂 إعداد مسار قاعدة البيانات المحلية
 const dbPath = path.join(process.cwd(), 'scramble_db.json');
@@ -949,6 +950,17 @@ const gameSaraha = async (mek, { conn }) => {
                 `⚠️ اللعبة ستلغى تلقائياً إذا لم تبدأ خلال 5 دقائق.`;
             await triggerEffects();
             await conn.sendMessage(rawId, { text: msg }, { quoted: mek });
+            await delay(500);
+            await sendCommandPoll(conn, rawId, {
+                title: '🔥 غرفة لعبة الصراحة — انضمام أو بدء:',
+                options: [
+                    { label: '✋ انضمام للعبة', command: 'انضمام' },
+                    { label: '🚀 ابدأ الصراحة الآن', command: 'ابدأ' },
+                    { label: '🛑 إيقاف صراحة', command: 'قف صراحه' },
+                    { label: '📖 شرح لعبة صراحة', command: 'كيف لعب صراحه' }
+                ],
+                botIdKey: getConnBotIdKey(conn)
+            });
             return true;
         }
 
@@ -1012,6 +1024,15 @@ const gameSaraha = async (mek, { conn }) => {
                 `رد على الطلب بكتابة كلمة (*نعم*) للموافقة أو (*لا*) للرفض.\n` +
                 `⏰ مدة التصويت: *دقيقتين (2)* القرار للأغلبية، وعند التعادل نفتح دقيقة لتبديل الآراء أو قرعة البوت الحرة!`;
             await conn.sendMessage(rawId, { text: voteMsg, mentions: [sender] }, { quoted: mek });
+            await delay(500);
+            await sendCommandPoll(conn, rawId, {
+                title: '🗳️ تصويت دخول لاعب جديد للصراحة:',
+                options: [
+                    { label: '✅ نعم أوافق على انضمامه', command: 'نعم' },
+                    { label: '❌ لا أرفض انضمامه', command: 'لا' }
+                ],
+                botIdKey: getConnBotIdKey(conn)
+            });
 
             game.voteTimeout = setTimeout(async () => {
                 if (conn.sarahaGames[id] && conn.sarahaGames[id].voting) {

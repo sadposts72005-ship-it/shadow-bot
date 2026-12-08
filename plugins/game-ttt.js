@@ -1,6 +1,7 @@
 // plugins/game-ttt.js
 import { shadowTheme } from '../core/theme.js';
 import { modifyUserPoints } from '../core/points.js';
+import { sendCommandPoll, getConnBotIdKey } from '../core/polls.js';
 
 // دالة للتأخير المخصص
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -51,6 +52,35 @@ async function sendBoard(conn, id, board, m, mode, result = null) {
     }
 
     await conn.sendMessage(id, { text: shadowTheme.build(sections) }, { quoted: m });
+
+    const botIdKey = getConnBotIdKey(conn);
+    if (result) {
+        await delay(500);
+        await sendCommandPoll(conn, id, {
+            title: '🎮 انتهت جولة XO — ماذا تريد الآن؟',
+            options: [
+                { label: '🔄 العب XO ضد البوت مجدداً', command: 'اكس او' },
+                { label: '⚔️ تحدي XO مع شخص', command: 'اكس او شخص' },
+                { label: '🎮 قائمة الألعاب', command: 'قسم 1' }
+            ],
+            botIdKey
+        });
+    } else {
+        const numEmojis = ['1️⃣','2️⃣','3️⃣','4️⃣','5️⃣','6️⃣','7️⃣','8️⃣','9️⃣'];
+        const moveOptions = [];
+        board.forEach((v, i) => {
+            if (v === null) {
+                moveOptions.push({ label: `${numEmojis[i]} اختر المربع ${i + 1}`, command: String(i + 1) });
+            }
+        });
+        moveOptions.push({ label: '🏳️ إلغاء لعبة XO', command: 'الغاء اكس او' });
+        await delay(500);
+        await sendCommandPoll(conn, id, {
+            title: '❌⭕ اضغط على المربع اللي عايز تلعب فيه:',
+            options: moveOptions,
+            botIdKey
+        });
+    }
 }
 
 const wins = [[0,1,2],[3,4,5],[6,7,8],[0,3,6],[1,4,7],[2,5,8],[0,4,8],[2,4,6]];
@@ -215,6 +245,15 @@ const handler = async (m, conn) => {
         ]);
         await waitAndReact(conn, id, m);
         await conn.sendMessage(id, { text: pvpWaitMsg }, { quoted: m });
+        await delay(500);
+        await sendCommandPoll(conn, id, {
+            title: '⚔️ غرفة تحدي XO — اضغط للانضمام:',
+            options: [
+                { label: '✋ انضمام للتحدي الآن', command: 'انضمام' },
+                { label: '🏳️ إلغاء الغرفة', command: 'الغاء اكس او' }
+            ],
+            botIdKey: getConnBotIdKey(conn)
+        });
         return true;
     }
     return false;

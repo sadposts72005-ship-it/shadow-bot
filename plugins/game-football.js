@@ -2,6 +2,7 @@
 import fs from 'fs';
 import path from 'path';
 import { modifyUserPoints } from '../core/points.js';
+import { sendCommandPoll, getConnBotIdKey } from '../core/polls.js';
 
 // 📂 إعداد ملف التخزين المحلي الخاص باللعبة لضمان عدم ضياع النقاط
 const dbPath = path.join(process.cwd(), 'scramble_db.json');
@@ -159,6 +160,16 @@ const handler = async (m, conn) => {
                 }
             }, 2 * 60 * 1000)
         };
+        await delay(500);
+        await sendCommandPoll(conn, id, {
+            title: '⚽ مساعدات لعبة الكورة:',
+            options: [
+                { label: '💡 تلميح كوره', command: 'تلميح كوره' },
+                { label: '❌ إلغاء كوره', command: 'الغاء كوره' },
+                { label: '📖 كيف تلعب كوره', command: 'كيف لعب كوره' }
+            ],
+            botIdKey: getConnBotIdKey(conn)
+        });
         return true;
     }
 

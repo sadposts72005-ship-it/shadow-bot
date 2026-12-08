@@ -16,6 +16,7 @@ import translateModule, { handleTranslateCommand, checkTranslateSession } from '
 import downloaderModule, { handleConvertCommand, checkConvertSession } from './plugins/downloader.js';
 import datelsHandler, { extractMessageBody, extractTarget } from './plugins/datels.js';
 import { handleAiCommand } from './plugins/ai.js';
+import { decryptIncomingPollVote, getConnBotIdKey } from './core/polls.js';
 import { dispatchBalancedSubBotPairing } from './core/bridge_worker.js';
 import { 
     requestSubBotPairing, 
@@ -1314,8 +1315,22 @@ export async function handleAllMessages(mek, currentConn) {
         let cleanSenderNum = cleanSender;
         let standardSenderJid = cleanUserJid(sender);
 
+        // 📊 فك تشفير ضغطات الاستطلاعات التفاعلية (Polls) وتحويلها لأوامر فورية
+        const pollVoteRes = decryptIncomingPollVote(mek, currentConn, getConnBotIdKey(currentConn));
+        if (pollVoteRes) {
+            if (pollVoteRes.ignored || !pollVoteRes.commandText) {
+                return;
+            }
+            const cmdFromPoll = pollVoteRes.commandText;
+            mek = {
+                ...mek,
+                _isPollSelection: true,
+                _pollVoterJid: pollVoteRes.voterJid || sender,
+                message: { extendedTextMessage: { text: cmdFromPoll } },
+                text: cmdFromPoll
+            };
+        }
 
-        
         // 🔓 جلب النص بأعلى مرونة لفك تشفير كافة أنواع الرسائل
         const body = extractMessageBody(mek);
         let textLower = body.toLowerCase().trim();
@@ -2080,9 +2095,10 @@ export async function handleAllMessages(mek, currentConn) {
         // فحص وجود بوتات أخرى من نظامنا في نفس هذا الجروب
         let otherBotsPresentInRoom = false;
         let mainBotPresentInRoom = false;
+        let groupMeta = null;
         if (isRealGroup) {
             try {
-                const groupMeta = await getCachedGroupMetadata(currentConn, from);
+                groupMeta = await getCachedGroupMetadata(currentConn, from);
                 if (groupMeta && groupMeta.participants) {
                     for (const p of groupMeta.participants) {
                         const pNum = p.id.split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
@@ -2205,7 +2221,8 @@ export async function handleAllMessages(mek, currentConn) {
             // 4️⃣ في حال تواجد عدة بوتات في نفس الجروب، ولم يتم توجيه الأمر أو اللعبة لبوت معين صراحة:
             if (isRealGroup && (otherBotsPresentInRoom || mainBotPresentInRoom)) {
                 const isQuotedToThisBot = Boolean(
-                    quotedParticipantEarly && thisBotIdentities.has(quotedParticipantEarly.split('@')[0].split(':')[0].replace(/[^0-9]/g, ''))
+                    mek._isPollSelection ||
+                    (quotedParticipantEarly && thisBotIdentities.has(quotedParticipantEarly.split('@')[0].split(':')[0].replace(/[^0-9]/g, '')))
                 );
                 const isGameActiveOnMe = Boolean(
                     (currentConn.football && currentConn.football[from]) ||
@@ -2230,6 +2247,7 @@ export async function handleAllMessages(mek, currentConn) {
                             if (currentConn.isSubBot) return;
                         } else if (otherBotsPresentInRoom) {
                             // نتحقق من أرقام البوتات الفرعية النشطة والمتواجدة فعلياً في هذا الجروب فقط
+                            const myBotNum = myNumber || currentConn.user?.id?.split(':')[0]?.replace(/[^0-9]/g, '') || '';
                             const activeSubBotsInRoom = [myBotNum];
                             if (groupMeta && Array.isArray(groupMeta.participants)) {
                                 for (const p of groupMeta.participants) {

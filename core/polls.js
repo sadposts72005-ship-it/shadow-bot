@@ -1,0 +1,333 @@
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import { decryptPollVote, getKeyAuthor, jidNormalizedUser } from '@whiskeysockets/baileys';
+
+const POLL_TTL_MS = 24 * 60 * 60 * 1000; // 24 ساعة صلاحية للاستطلاع التفاعلي
+const MAX_STORED_POLLS = 1000;
+const sentPollsStore = new Map();
+let cacheLoadedFromDisk = false;
+
+function getCacheFilePath() {
+    return path.join(process.cwd(), 'sessions', 'poll_cache.json');
+}
+
+function loadPollCacheOnce() {
+    if (cacheLoadedFromDisk) return;
+    cacheLoadedFromDisk = true;
+    try {
+        const cachePath = getCacheFilePath();
+        if (!fs.existsSync(cachePath)) return;
+        const raw = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+        const now = Date.now();
+        if (raw && typeof raw === 'object') {
+            for (const [pollId, rec] of Object.entries(raw)) {
+                if (!rec || !rec.messageSecretB64 || !rec.optionMap) continue;
+                if (now - (rec.createdAt || 0) > POLL_TTL_MS) continue;
+                sentPollsStore.set(pollId, rec);
+            }
+        }
+    } catch (_) {}
+}
+
+function savePollCacheSafe() {
+    try {
+        const sessionsDir = path.join(process.cwd(), 'sessions');
+        if (!fs.existsSync(sessionsDir)) return;
+        const now = Date.now();
+        const serializable = {};
+        for (const [pollId, rec] of sentPollsStore.entries()) {
+            if (now - (rec.createdAt || 0) <= POLL_TTL_MS) {
+                serializable[pollId] = rec;
+            }
+        }
+        fs.writeFileSync(getCacheFilePath(), JSON.stringify(serializable), 'utf8');
+    } catch (_) {}
+}
+
+function pruneOldPolls() {
+    const now = Date.now();
+    for (const [pollId, rec] of sentPollsStore.entries()) {
+        if (now - (rec.createdAt || 0) > POLL_TTL_MS) {
+            sentPollsStore.delete(pollId);
+        }
+    }
+    while (sentPollsStore.size > MAX_STORED_POLLS) {
+        const oldestKey = sentPollsStore.keys().next().value;
+        if (!oldestKey) break;
+        sentPollsStore.delete(oldestKey);
+    }
+}
+
+export function cleanPhoneNum(jid) {
+    return String(jid || '').split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
+}
+
+export function getConnBotIdKey(conn) {
+    if (!conn) return 'main_bot';
+    if (conn.isSubBot || conn.subBotPhone || conn.subBotConfig) {
+        const subPhone = cleanPhoneNum(conn.subBotConfig?.phone || conn.subBotPhone || conn.user?.id);
+        return subPhone || 'sub';
+    }
+    return 'main_bot';
+}
+
+export function hashPollOption(optionName) {
+    return crypto.createHash('sha256').update(Buffer.from(String(optionName || ''), 'utf8')).digest('hex');
+}
+
+function unwrapMessageContent(message) {
+    let msg = message;
+    let guard = 0;
+    while (msg && guard < 6 && (msg.ephemeralMessage || msg.viewOnceMessage || msg.viewOnceMessageV2 || msg.documentWithCaptionMessage)) {
+        msg = msg.ephemeralMessage?.message ||
+              msg.viewOnceMessage?.message ||
+              msg.viewOnceMessageV2?.message ||
+              msg.documentWithCaptionMessage?.message ||
+              msg;
+        guard++;
+    }
+    return msg;
+}
+
+/**
+ * إرسال استطلاع واتساب تفاعلي آمن 100% ومربوط بأوامر البوت
+ */
+export async function sendCommandPoll(conn, jid, { title, options = [], selectableCount = 1, quoted = null, botIdKey = null } = {}) {
+    if (!conn || typeof conn.sendMessage !== 'function' || !jid) return null;
+    loadPollCacheOnce();
+
+    const cleanOptions = [];
+    const seenLabels = new Set();
+    for (const opt of options) {
+        if (!opt || !opt.label || !opt.command) continue;
+        let label = String(opt.label).trim().slice(0, 95);
+        if (!label) continue;
+        let suffix = 2;
+        const baseLabel = label;
+        while (seenLabels.has(label)) {
+            label = `${baseLabel} (${suffix++})`;
+        }
+        seenLabels.add(label);
+        cleanOptions.push({ label, command: String(opt.command).trim() });
+        if (cleanOptions.length >= 12) break; // الحد الأقصى المعتمد من واتساب لكل استطلاع هو 12 اختيار
+    }
+
+    if (cleanOptions.length === 0) return null;
+
+    const messageSecret = crypto.randomBytes(32);
+    const resolvedBotIdKey = botIdKey || getConnBotIdKey(conn);
+    const optionMap = {};
+    const values = [];
+    for (const item of cleanOptions) {
+        values.push(item.label);
+        optionMap[hashPollOption(item.label)] = {
+            label: item.label,
+            command: item.command
+        };
+    }
+
+    const sendOpts = quoted ? { quoted } : {};
+    let sentMsg = null;
+    try {
+        sentMsg = await conn.sendMessage(jid, {
+            poll: {
+                name: String(title || 'اختر أمراً:').slice(0, 240),
+                values,
+                selectableCount: Math.max(1, Math.min(selectableCount, values.length)),
+                messageSecret
+            }
+        }, sendOpts);
+    } catch (err) {
+        console.error('⚠️ [Polls] تعذر إرسال الاستطلاع التفاعلي:', err?.message || err);
+        return null;
+    }
+
+    const pollMsgId = sentMsg?.key?.id;
+    if (!pollMsgId) return sentMsg;
+
+    const creatorCandidates = [];
+    try {
+        if (sentMsg?.key?.participant) creatorCandidates.push(jidNormalizedUser(sentMsg.key.participant));
+        if (conn.user?.id) creatorCandidates.push(jidNormalizedUser(conn.user.id));
+        if (conn.user?.lid) creatorCandidates.push(jidNormalizedUser(conn.user.lid));
+        if (jid && !jid.endsWith('@g.us')) creatorCandidates.push(jidNormalizedUser(conn.user?.id || jid));
+    } catch (_) {}
+
+    const record = {
+        pollMsgId,
+        botIdKey: resolvedBotIdKey,
+        chatJid: jid,
+        creatorJids: Array.from(new Set(creatorCandidates.filter(Boolean))),
+        messageSecretB64: messageSecret.toString('base64'),
+        optionMap,
+        createdAt: Date.now()
+    };
+
+    sentPollsStore.set(pollMsgId, record);
+    pruneOldPolls();
+    savePollCacheSafe();
+    return sentMsg;
+}
+
+/**
+ * إرسال استطلاع مقسم تلقائياً لصفحات إذا زاد عدد الأوامر عن 12 خياراً
+ */
+export async function sendCommandPollPages(conn, jid, { title, options = [], quoted = null, botIdKey = null, backOption = null } = {}) {
+    if (!Array.isArray(options) || options.length === 0) return [];
+    const results = [];
+
+    if (options.length <= 12) {
+        const res = await sendCommandPoll(conn, jid, { title, options, quoted, botIdKey });
+        if (res) results.push(res);
+        return results;
+    }
+
+    const pageSize = backOption ? 11 : 12;
+    const totalPages = Math.ceil(options.length / pageSize);
+
+    for (let i = 0; i < totalPages; i++) {
+        const slice = options.slice(i * pageSize, (i + 1) * pageSize);
+        if (backOption && !slice.some(o => o.command === backOption.command)) {
+            slice.push(backOption);
+        }
+        const pageTitle = `${title} (${i + 1}/${totalPages})`;
+        const res = await sendCommandPoll(conn, jid, {
+            title: pageTitle,
+            options: slice,
+            quoted: i === 0 ? quoted : null,
+            botIdKey
+        });
+        if (res) results.push(res);
+        if (i < totalPages - 1) {
+            await new Promise((r) => setTimeout(r, 700));
+        }
+    }
+    return results;
+}
+
+/**
+ * فك تشفير ضغطة المستخدم على استطلاع تفاعلي وتحويلها لأمر نصي جاهز للتنفيذ
+ */
+export function decryptIncomingPollVote(mek, conn, botIdKey = null) {
+    if (!mek || !mek.message) return null;
+    const unwrapped = unwrapMessageContent(mek.message);
+    const pollUpdate = unwrapped?.pollUpdateMessage;
+    if (!pollUpdate || !pollUpdate.pollCreationMessageKey || !pollUpdate.vote) {
+        return null;
+    }
+
+    loadPollCacheOnce();
+
+    const creationKey = pollUpdate.pollCreationMessageKey;
+    const pollMsgId = creationKey.id;
+    if (!pollMsgId) return { ignored: true };
+
+    const record = sentPollsStore.get(pollMsgId);
+    if (!record) {
+        // استطلاع عادي من عضو في الجروب لا يخص البوت
+        return { ignored: true };
+    }
+
+    const myBotKey = botIdKey || getConnBotIdKey(conn);
+    if (record.botIdKey && myBotKey && record.botIdKey !== myBotKey) {
+        // الاستطلاع يخص بوت آخر في نفس الجروب (منع التكرار وتضارب البوتات)
+        return { ignored: true };
+    }
+    if (Array.isArray(record.creatorJids) && record.creatorJids.length > 0 && conn?.user?.id) {
+        const myPhone = cleanPhoneNum(conn.user.id);
+        const myLidPhone = cleanPhoneNum(conn.user.lid);
+        const matchesCreator = record.creatorJids.some(c => {
+            const cp = cleanPhoneNum(c);
+            return cp && (cp === myPhone || (myLidPhone && cp === myLidPhone));
+        });
+        if (!matchesCreator) {
+            return { ignored: true };
+        }
+    }
+
+    const pollEncKey = Buffer.from(record.messageSecretB64, 'base64');
+    const mePn = conn?.user?.id ? jidNormalizedUser(conn.user.id) : '';
+    const meLid = conn?.user?.lid ? jidNormalizedUser(conn.user.lid) : '';
+
+    const creatorSet = new Set(record.creatorJids || []);
+    if (creationKey.participant) {
+        try { creatorSet.add(jidNormalizedUser(creationKey.participant)); } catch (_) {}
+    }
+    if (mePn) creatorSet.add(mePn);
+    if (meLid) creatorSet.add(meLid);
+    if (mek.key?.remoteJid && !mek.key.remoteJid.endsWith('@g.us')) {
+        if (mePn) creatorSet.add(mePn);
+    }
+
+    const voterSet = new Set();
+    const pushVoter = (v) => {
+        if (!v) return;
+        try { voterSet.add(jidNormalizedUser(v)); } catch (_) { voterSet.add(v); }
+    };
+    if (mePn) {
+        try { pushVoter(getKeyAuthor(mek.key, mePn)); } catch (_) {}
+    }
+    if (meLid) {
+        try { pushVoter(getKeyAuthor(mek.key, meLid)); } catch (_) {}
+    }
+    pushVoter(mek.key?.participant);
+    pushVoter(mek.key?.participantAlt);
+    pushVoter(mek.key?.remoteJidAlt);
+    if (!mek.key?.remoteJid?.endsWith('@g.us')) {
+        if (mek.key?.fromMe) {
+            pushVoter(mePn);
+            pushVoter(meLid);
+        } else {
+            pushVoter(mek.key?.remoteJid);
+        }
+    }
+
+    let decryptedVote = null;
+    let matchedVoterJid = '';
+
+    for (const pollCreatorJid of creatorSet) {
+        for (const voterJid of voterSet) {
+            try {
+                const candidate = decryptPollVote(pollUpdate.vote, {
+                    pollEncKey,
+                    pollCreatorJid,
+                    pollMsgId,
+                    voterJid
+                });
+                if (candidate) {
+                    decryptedVote = candidate;
+                    matchedVoterJid = voterJid;
+                    break;
+                }
+            } catch (_) {}
+        }
+        if (decryptedVote) break;
+    }
+
+    if (!decryptedVote) {
+        return { ignored: true };
+    }
+
+    const selectedOptions = Array.isArray(decryptedVote.selectedOptions) ? decryptedVote.selectedOptions : [];
+    if (selectedOptions.length === 0) {
+        // قام المستخدم بإلغاء تحديد اختياره فقط بدون اختيار أمر جديد
+        return { ignored: true };
+    }
+
+    for (let i = selectedOptions.length - 1; i >= 0; i--) {
+        const hashHex = Buffer.from(selectedOptions[i]).toString('hex');
+        const matchedOpt = record.optionMap?.[hashHex];
+        if (matchedOpt && matchedOpt.command) {
+            return {
+                ignored: false,
+                commandText: matchedOpt.command,
+                selectedLabel: matchedOpt.label,
+                voterJid: matchedVoterJid,
+                record
+            };
+        }
+    }
+
+    return { ignored: true };
+}

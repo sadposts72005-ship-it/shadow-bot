@@ -1,4 +1,5 @@
 import { modifyUserPoints, getUserPoints, getCleanNumber, cleanUserJid } from '../core/points.js';
+import { sendCommandPoll, getConnBotIdKey } from '../core/polls.js';
 
 // 📦 قاعدة بيانات الكلمات (500 كلمة مقسمة على 10 أقسام)
 const categories = {
@@ -186,7 +187,19 @@ const handler = async (mek, currentConn) => {
         }
         menuText += `\n🎲 أو اكتب *عشوائي* لاختيار كلمات من جميع الأقسام.\n\n` +
             `💡 _تقدر تكتب الرقم على طول (مثلاً: 1) أو اسم القسم (مثلاً: ملابس)_`;
-        return currentConn.sendMessage(from, { text: menuText }, { quoted: mek });
+        await currentConn.sendMessage(from, { text: menuText }, { quoted: mek });
+        const catOptions = Object.keys(categories).map(id => ({
+            label: `${id}️⃣ ${categories[id].name}`,
+            command: id
+        }));
+        catOptions.push({ label: '🎲 عشوائي من كل الأقسام', command: 'عشوائي' });
+        catOptions.push({ label: '🛑 إلغاء بكاسة', command: 'بكاسة قف' });
+        await delay(500);
+        return sendCommandPoll(currentConn, from, {
+            title: '🕵️‍♂️ اختر قسم لعبة بكاسة:',
+            options: catOptions,
+            botIdKey: getConnBotIdKey(currentConn)
+        });
     }
 
     // اختيار القسم أثناء مرحلة choosing_category (أو تغيير القسم)
@@ -203,7 +216,17 @@ const handler = async (mek, currentConn) => {
                 `• عدد المشتركين الحالي: *${game.players.length}* (أقل عدد للبدء: 3 لاعبين).\n\n` +
                 `⚠️ *تنبيه ضروري:* لازم كل لاعب ينضم يبعت نقطة (.) للبوت على الخاص عشان يقدر يبعتله الكلمة السرية في السر!\n\n` +
                 `🚀 بعد اكتمال اللاعبين اكتبوا: *ابدأ*`;
-            return currentConn.sendMessage(from, { text: joinMsg }, { quoted: mek });
+            await currentConn.sendMessage(from, { text: joinMsg }, { quoted: mek });
+            await delay(500);
+            return sendCommandPoll(currentConn, from, {
+                title: '🕵️‍♂️ تحكم روم بكاسة — انضمام أو بدء:',
+                options: [
+                    { label: '✋ انضمام للعبة', command: 'انضمام' },
+                    { label: '🚀 ابدأ الجيم (بعد 3 لاعبين)', command: 'ابدأ' },
+                    { label: '🛑 إيقاف بكاسة', command: 'بكاسة قف' }
+                ],
+                botIdKey: getConnBotIdKey(currentConn)
+            });
         }
     }
 
@@ -325,6 +348,18 @@ const handler = async (mek, currentConn) => {
             `• الحرامي لما يخلص يكتب: *بكاسة خلصت*`;
 
         await currentConn.sendMessage(from, { text: orderText, mentions: game.players }, { quoted: mek });
+        const votePollOpts = game.players.map((p, idx) => ({
+            label: `🗳️ تصويت ضد اللاعب ${idx + 1}`,
+            command: `تصويت ${idx + 1}`
+        })).slice(0, 10);
+        votePollOpts.push({ label: '🕵️‍♂️ بكاسة خلصت (للحرامي فقط)', command: 'بكاسة خلصت' });
+        votePollOpts.push({ label: '🛑 إيقاف بكاسة', command: 'بكاسة قف' });
+        await delay(500);
+        await sendCommandPoll(currentConn, from, {
+            title: '🗳️ التصويت على الحرامي أو إنهاء النقاش:',
+            options: votePollOpts,
+            botIdKey: getConnBotIdKey(currentConn)
+        });
 
         // إرسال الكلمات السرية في الخاص
         for (let playerJID of game.players) {
@@ -458,7 +493,17 @@ const handler = async (mek, currentConn) => {
 
         game.roundPointsSummary = pointsSummaryList;
 
-        return currentConn.sendMessage(from, { text: voteSummary, mentions: game.players }, { quoted: mek });
+        await currentConn.sendMessage(from, { text: voteSummary, mentions: game.players }, { quoted: mek });
+        const guessOpts = game.options.map((w, i) => ({
+            label: `${i + 1}️⃣ ${w}`,
+            command: String(i + 1)
+        }));
+        await delay(500);
+        return sendCommandPoll(currentConn, from, {
+            title: '🕵️‍♂️ يا حرامي — اضغط على تخمينك للكلمة:',
+            options: guessOpts,
+            botIdKey: getConnBotIdKey(currentConn)
+        });
     }
 
     // --- 7. تخمين الحرامي للكلمة السرية ---

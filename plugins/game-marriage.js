@@ -1,4 +1,5 @@
 // plugins/game-marriage.js
+import { sendCommandPoll, getConnBotIdKey } from '../core/polls.js';
 
 /**
  * لعبة الزواج الكوميدية في الجروبات 💍😂
@@ -129,6 +130,15 @@ export async function handleMarriageCommand(mek, conn, from, isRealGroup, sender
             text: weddingMsg,
             mentions: [personA, personB]
         }, { quoted: mek });
+
+        await sendCommandPoll(conn, from, {
+            title: '💍 فرح جديد؟ اختر إجراء:',
+            options: [
+                { label: '💍 زواج عشوائي جديد', command: 'زواج' },
+                { label: '🎮 قائمة الألعاب', command: 'قسم 1' }
+            ],
+            botIdKey: getConnBotIdKey(conn)
+        });
 
         return true;
     } catch (err) {

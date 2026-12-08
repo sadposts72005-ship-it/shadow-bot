@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import { sendCommandPoll, sendCommandPollPages, getConnBotIdKey } from '../core/polls.js';
 
 // دالة تنظيف النص العربي
 function normalizeArabic(text) {
@@ -303,6 +304,241 @@ export function getMenuSection(section, botName = 'شادو', isSubBot = false) 
     return null;
 }
 
+export function getMenuPollSpec(section, botName = 'شادو', isSubBot = false) {
+    const backOpt = { label: '↩️ رجوع للقائمة الرئيسية', command: 'منيو' };
+
+    if (!section || section === 0 || section === 'main') {
+        return {
+            title: `🤖 قائمة أوامر (${botName}) — اضغط على القسم المطلوب:`,
+            options: [
+                { label: '1️⃣ قسم الألعاب والترفيه 🎮', command: 'قسم 1' },
+                { label: '2️⃣ قسم البروفايل والنقاط 🪪', command: 'قسم 2' },
+                { label: '3️⃣ قسم الإشراف والجروب 🛡️', command: 'قسم 3' },
+                { label: '4️⃣ قسم التنبيهات والإنذارات ⚠️', command: 'قسم 4' },
+                { label: '5️⃣ قسم التنصيب والبوتات الفرعية 🤖', command: 'قسم 5' },
+                { label: '6️⃣ قسم صلاحيات الحج والمالك 👑', command: 'قسم 6' },
+                { label: '7️⃣ قسم الميديا والذكاء والملصقات 🎵', command: 'قسم 7' },
+                { label: '8️⃣ قسم الردود السريعة والدردشة 💬', command: 'قسم 8' },
+                { label: '9️⃣ قناة المطور والموقع الرسمي 📢', command: 'قسم 9' },
+                { label: '📋 عرض جميع الأوامر دفعة واحدة', command: 'اوامر الكل' }
+            ]
+        };
+    }
+
+    const sec = String(section).toLowerCase();
+
+    if (sec === '1' || sec === 'games') {
+        return {
+            title: `🎮 [ قسم الألعاب والترفيه ] — اختر اللعبة للبدء فوراً:`,
+            backOption: backOpt,
+            options: [
+                { label: '🕵️‍♂️ لعبة بكاسة (الحرامي)', command: 'بكاسة' },
+                { label: '🧩 لعبة بازل (الأرقام والأشكال)', command: 'بازل' },
+                { label: '❌⭕ إكس أو (ضد البوت)', command: 'اكس او' },
+                { label: '⚔️ إكس أو (تحدي شخصين)', command: 'اكس او شخص' },
+                { label: '⚽ لعبة كوره (اللاعبين)', command: 'كوره' },
+                { label: '🎭 لعبة احزر (الشخصيات)', command: 'احزر' },
+                { label: '📝 لعبة رتب (الحروف)', command: 'رتب' },
+                { label: '🎬 لعبة افلام (صوتي)', command: 'افلام' },
+                { label: '🔥 لعبة صراحة', command: 'صراحة' },
+                { label: '💍 لعبة زواج (الجروبات)', command: 'زواج' },
+                backOpt
+            ]
+        };
+    }
+
+    if (sec === '2' || sec === 'profile') {
+        return {
+            title: `🪪 [ قسم البروفايل والنقاط ] — اضغط لتنفيذ الأمر:`,
+            options: [
+                { label: '🪪 عرض بروفايلي وبطاقتي', command: 'بروفايل' },
+                { label: '📝 تسجيل / تعديل بياناتي', command: 'سجل' },
+                { label: '🖼️ جلب صورة البروفايل', command: 'بروف' },
+                backOpt
+            ]
+        };
+    }
+
+    if (sec === '3' || sec === 'admin') {
+        return {
+            title: `🛡️ [ قسم الإشراف والجروب ] — اختر الأمر المطلوب:`,
+            backOption: backOpt,
+            options: [
+                { label: '🔒 قفل الجروب', command: 'قفل' },
+                { label: '🔓 فتح الجروب', command: 'فتح' },
+                { label: '👋 تفعيل الترحيب', command: 'تفعيل الترحيب' },
+                { label: '🚫 الغاء الترحيب', command: 'الغاء الترحيب' },
+                { label: '🕌 تشغيل مسلم (الأذكار والأذان)', command: 'تشغيل مسلم' },
+                { label: '🛑 وقف مسلم', command: 'وقف مسلم' },
+                { label: '🔗 استخراج رابط الجروب', command: 'لينك' },
+                { label: '📋 معلومات الروم والجروب', command: 'معلومات الجروب' },
+                { label: '👥 عدد الأعضاء بالجروب', command: 'عدد الناس' },
+                { label: '📢 منشن جماعي ظاهر', command: 'منشن' },
+                { label: '👻 منشن جماعي مخفي', command: 'مخفي' },
+                { label: '🔇 قائمة المكتومين', command: 'المكتومين' },
+                { label: '🛡️ حالة حماية الجروب', command: 'حماية الجروب' },
+                { label: '⏱️ عرض المواعيد الوقتية', command: 'مواعيد وقتيه' },
+                { label: '🗑️ الغاء المواعيد الوقتية', command: 'الغاء المواعيد الوقتية' },
+                { label: '✅ اقبل طلبات الانضمام', command: 'اقبل طلبات' },
+                { label: '🇪🇬 اقبل طلبات مصري فقط', command: 'اقبل طلبات مصري' },
+                { label: '🛑 وقف قبول الطلبات', command: 'وقف طلبات' },
+                { label: '🕵️‍♂️ لاست ركوست (آخر من قبل)', command: 'لاست ركوست' },
+                { label: '👑 رفع ادمن (بالريبلاي)', command: 'رفع ادمن' },
+                { label: '📉 نزل ادمن (بالريبلاي)', command: 'نزل ادمن' },
+                { label: '🚪 طرد عضو (بالريبلاي)', command: 'طرد' },
+                { label: '🔇 كتم عضو (بالريبلاي)', command: 'كتم' },
+                { label: '🔊 فك كتم عضو (بالريبلاي)', command: 'فك كتم' },
+                { label: '🗑️ حذف رسالة (بالريبلاي)', command: 'حذف' },
+                { label: '➕ إضافة عضو (.ضيفف)', command: '.ضيفف' }
+            ]
+        };
+    }
+
+    if (sec === '4' || sec === 'warns') {
+        return {
+            title: `⚠️ [ قسم التنبيهات والإنذارات ] — اختر الأمر:`,
+            options: [
+                { label: '⚠️ فحص تنبيهاتي الشخصية', command: 'تنبيهاتي' },
+                { label: '🚨 إعطاء تنبيه لعضو', command: 'تنبيه' },
+                { label: '🔄 تصفير وإلغاء التنبيهات', command: 'الغي التنبيهات' },
+                { label: '🛡️ رفع أدمن تنبيه', command: 'رفع تنبيه' },
+                { label: '📉 تنزيل أدمن تنبيه', command: 'نزل تنبيه' },
+                backOpt
+            ]
+        };
+    }
+
+    if (sec === '5' || sec === 'subbot') {
+        return {
+            title: `🤖 [ قسم التنصيب والبوتات الفرعية ] — اختر الأمر:`,
+            backOption: backOpt,
+            options: [
+                { label: '🤖 بدء التنصيب (في الخاص)', command: 'تنصيب' },
+                { label: '✏️ تعديل اسم البوت', command: 'تعديل' },
+                { label: '💤 وضع الخمول (نام)', command: 'نام' },
+                { label: '⚡ استيقاظ البوت (اصحي)', command: 'اصحي' },
+                { label: '🤫 كتم البوت في الجروب (اسكت)', command: 'اسكت' },
+                { label: '🗣️ فك الكتم / فتح البوت', command: 'افتح البوت' },
+                { label: '🤐 كتم خاص (اسكت خاص)', command: 'اسكت خاص' },
+                { label: '⚡ تشغيل خاص (اصحي خاص)', command: 'اصحي خاص' },
+                { label: '❤️ نداء ابني', command: 'ابني' },
+                { label: '🌸 نداء بنتي', command: 'بنتي' },
+                { label: '🙏 مصالحة البوت (متزعلش)', command: 'متزعلش' },
+                { label: '👑 رفع حج اساسي بالفرعي', command: 'رفع حج اساسي' },
+                { label: '🚀 ادخل جروب (برابط)', command: 'ادخل' },
+                { label: '🚪 غادر الجروب', command: 'غادر الجروب' },
+                { label: '🗑️ الغاء تنصيب البوت', command: 'الغاء تنصيب' }
+            ]
+        };
+    }
+
+    if (sec === '6' || sec === 'owner') {
+        const ownerOpts = [
+            { label: '💤 تفعيل الخمول (نام)', command: 'نام' },
+            { label: '⚡ استيقاظ البوت (اصحي)', command: 'اصحي' },
+            { label: '🤫 كتم البوت (اسكت)', command: 'اسكت' },
+            { label: '🗣️ فك الكتم (اتكلم)', command: 'اتكلم' },
+            { label: '🚫 حظر مستخدم', command: 'حظر مستخدم' },
+            { label: '✅ فك حظر مستخدم', command: 'فك حظر مستخدم' },
+            { label: '👑 رفع حج (مساعد)', command: 'رفع حج' },
+            { label: '📉 نزل حج (مساعد)', command: 'نزل حج' },
+            { label: '👑 رفع حج اساسي', command: 'رفع حج اساسي' },
+            { label: '📉 نزل حج اساسي', command: 'نزل حج اساسي' },
+            { label: '🪙 اعطي نقاط / فلوس', command: 'اعطي' },
+            { label: '💸 سحب نقاط / فلوس', command: 'سحب' },
+            { label: '📴 الغاء ترحيب كل الرومات', command: 'الغاء ترحيب كل الرومات' },
+            { label: '👋 تفعيل ترحيب كل الرومات', command: 'تفعيل ترحيب كل الرومات' },
+            { label: '🛑 الغاء مسلم كل الرومات', command: 'الغاء مسلم كل الرومات' },
+            { label: '🕌 تفعيل مسلم كل الرومات', command: 'تفعيل مسلم كل الرومات' },
+            { label: '🚪 غادر الجروب', command: 'غادر' }
+        ];
+        if (!isSubBot) {
+            ownerOpts.push({ label: '📊 إحصائيات البوتات (كام تنصيب)', command: 'كام تنصيب' });
+            ownerOpts.push({ label: '🛡️ استثناء عشان انت الحج', command: 'عشان انت الحج' });
+        }
+        return {
+            title: `👑 [ قسم صلاحيات الحج والمالك ] — اختر الأمر:`,
+            backOption: backOpt,
+            options: ownerOpts
+        };
+    }
+
+    if (sec === '7' || sec === 'media' || sec === 'audio' || sec === 'sticker') {
+        return {
+            title: `🎵 [ قسم الميديا والذكاء الاصطناعي والملصقات ]:`,
+            backOption: backOpt,
+            options: [
+                { label: '🧠 سؤال للذكاء الاصطناعي (AI)', command: 'سؤال' },
+                { label: '🎨 توليد صورة بالذكاء (AI)', command: 'صوره ai' },
+                { label: '🖼️ بحث صورة من الويب', command: 'صوره' },
+                { label: '📸 تحويل صورة لاستيكر', command: 'استيكر' },
+                { label: '🔊 استيكر فيديو بالصوت', command: 'استيكر صوت' },
+                { label: '🎬 استيكر فيديو بدون صوت', command: 'استيكر فيديو' },
+                { label: '🕵️‍♂️ سرقة حقوق استيكر', command: 'سرقه' },
+                { label: '🎵 تشغيل / بحث أغنية', command: 'اغنية' },
+                { label: '📥 تحويل / تنزيل رابط', command: 'تحويل' },
+                { label: '🎙️ تحويل النص لصوت (انطق)', command: 'انطق' },
+                { label: '✍️ زخرفة وخطوط الأسماء', command: 'خط' },
+                { label: '🌐 ترجمة رسالة (ترجمه)', command: 'ترجمه' },
+                { label: '📖 القرآن الكريم (قران)', command: 'قران' }
+            ]
+        };
+    }
+
+    if (sec === '8' || sec === 'chats') {
+        return {
+            title: `💬 [ قسم الردود السريعة والدردشة والذكر ]:`,
+            backOption: backOpt,
+            options: [
+                { label: '🕌 مواقيت الصلاة اليوم', command: 'مواقيت الصلاة' },
+                { label: '🕋 سماع صوت الأذان', command: 'صوت الاذان' },
+                { label: '🌸 صلوا على النبي', command: 'صلوا على النبي' },
+                { label: '📖 قراءة وسماع القرآن', command: 'قران' },
+                { label: '🗣️ كرر كلامي (قول)', command: 'قول' },
+                { label: '🤖 مناداة البوت', command: 'بوت' },
+                { label: '👑 ابوك مين', command: 'ابوك مين' },
+                { label: '😂 بموت', command: 'بموت' },
+                { label: '💍 جوزوني', command: 'جوزوني' },
+                { label: '🤝 اخويا', command: 'اخويا' },
+                { label: '📞 اتصل بمين', command: 'اتصل بمين' },
+                backOpt
+            ]
+        };
+    }
+
+    if (sec === '9' || sec === 'channel' || sec === 'قناة' || sec === 'قناه') {
+        return {
+            title: `📢 [ روابط المطور والتحديثات ] — اختر إجراءً:`,
+            options: [
+                { label: '👑 تواصل مع المطور (الحج شادو)', command: 'المطور' },
+                { label: '🎮 دخول قسم الألعاب', command: 'قسم 1' },
+                { label: '📋 عرض جميع الأوامر', command: 'اوامر الكل' },
+                backOpt
+            ]
+        };
+    }
+
+    if (sec === 'all') {
+        return {
+            title: `📋 [ تنقل سريع بين الأقسام ] — اضغط لفتح أي قسم:`,
+            options: [
+                { label: '1️⃣ قسم الألعاب والترفيه 🎮', command: 'قسم 1' },
+                { label: '2️⃣ قسم البروفايل والنقاط 🪪', command: 'قسم 2' },
+                { label: '3️⃣ قسم الإشراف والجروب 🛡️', command: 'قسم 3' },
+                { label: '4️⃣ قسم التنبيهات والإنذارات ⚠️', command: 'قسم 4' },
+                { label: '5️⃣ قسم التنصيب والبوتات الفرعية 🤖', command: 'قسم 5' },
+                { label: '6️⃣ قسم صلاحيات الحج والمالك 👑', command: 'قسم 6' },
+                { label: '7️⃣ قسم الميديا والذكاء والملصقات 🎵', command: 'قسم 7' },
+                { label: '8️⃣ قسم الردود السريعة والدردشة 💬', command: 'قسم 8' },
+                { label: '9️⃣ قناة المطور والموقع الرسمي 📢', command: 'قسم 9' },
+                backOpt
+            ]
+        };
+    }
+
+    return null;
+}
+
 const handler = async (m, conn, targetSection = null) => {
     try {
         let from = m.key?.remoteJid || m.chat || '';
@@ -330,7 +566,10 @@ const handler = async (m, conn, targetSection = null) => {
             }
         }
 
+        const isMainMenu = !targetSection || targetSection === 0 || targetSection === 'main';
         const menuText = getMenuSection(targetSection, botName, isSubBot) || getMenuSection('main', botName, isSubBot);
+        const pollSpec = getMenuPollSpec(isMainMenu ? 'main' : targetSection, botName, isSubBot);
+        const botIdKey = getConnBotIdKey(conn);
 
         // تسجيل هذا الشات كأنه طلب المنيو مؤخراً
         recentMenuChats.set(from, Date.now());
@@ -340,7 +579,30 @@ const handler = async (m, conn, targetSection = null) => {
         } catch (e) {}
 
         await delay(1000);
+
+        if (isMainMenu && pollSpec) {
+            const sentPoll = await sendCommandPoll(conn, from, {
+                title: pollSpec.title,
+                options: pollSpec.options,
+                quoted: m,
+                botIdKey
+            });
+            if (!sentPoll) {
+                await conn.sendMessage(from, { text: menuText }, { quoted: m }).catch(() => {});
+            }
+            return;
+        }
+
         await conn.sendMessage(from, { text: menuText }, { quoted: m }).catch(() => {});
+        if (pollSpec) {
+            await delay(700);
+            await sendCommandPollPages(conn, from, {
+                title: pollSpec.title,
+                options: pollSpec.options,
+                backOption: pollSpec.backOption || null,
+                botIdKey
+            });
+        }
     } catch (err) {
         console.log('خطأ في معالجة المنيو:', err);
     }
