@@ -14,12 +14,12 @@ const dbPath = path.join(process.cwd(), 'scramble_db.json');
 // 📸 كاش فوري لتخزين رسائل الـ View-Once فور استلامها لكشفها فوراً وبدون تعليق
 const viewOnceCache = global.viewOnceCache || new Map();
 
-// ⏱️ فترات التأخير المضبوطة بالملي ثانية للحماية من الحظر
+// ⏱️ فترات التأخير المضبوطة بالملي ثانية للحماية من الحظر (مخففة ثانية لسرعة الاستجابة)
 const DELAYS = {
-    commandReact: 1500,     // وقت الرياكت الطبيعي
-    textReply: 1500,        // التأخير قبل التنفيذ والرد
-    welcomeDelay: 3000,     // ترحيب الأعضاء الجدد
-    actionExecute: 2000     // التأخير قبل الطرد أو الخروج
+    commandReact: 1000,     // وقت الرياكت الطبيعي
+    textReply: 1000,        // التأخير قبل التنفيذ والرد
+    welcomeDelay: 2500,     // ترحيب الأعضاء الجدد
+    actionExecute: 1500     // التأخير قبل الطرد أو الخروج
 };
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));

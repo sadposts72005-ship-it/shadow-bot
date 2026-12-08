@@ -18,15 +18,16 @@ const DELETED_BOTS_FILE = path.join(BOT_ROOT, 'sessions', 'deleted_sub_bots.json
 const SUB_BOTS_DIR = path.join(BOT_ROOT, 'sessions', 'sub_bots');
 
 // 🗄️ مخزن مؤقت متوافق مع CacheStore في Baileys 7 للجلسات وإعادة المحاولات (بدون حزم إضافية)
-export function createTtlCacheStore(ttlSeconds = 300) {
+export function createTtlCacheStore(ttlSeconds = 300, maxSize = 3000) {
     const map = new Map();
+    const limit = Math.max(50, Number(maxSize) || 3000);
     const cleanup = () => {
-        if (map.size <= 3000) return;
+        if (map.size <= limit) return;
         const now = Date.now();
         for (const [k, v] of map.entries()) {
             if (!v || v.exp <= now) map.delete(k);
         }
-        while (map.size > 3000) {
+        while (map.size > limit) {
             map.delete(map.keys().next().value);
         }
     };
@@ -160,22 +161,41 @@ export function purgeDeadSubBot(cleanPhone, sessionDirOverride = null) {
     }
 }
 
+export const MAX_WORKING_SUBBOTS = 60;
+
+let _deletedCache = { sig: '', set: null };
+let _registryCache = { sig: '', at: 0, data: null };
+
+function getFileMtimeMs(fp) {
+    try { return fs.statSync(fp).mtimeMs || 0; } catch (_) { return 0; }
+}
+
+export function invalidateSubBotsRegistryCache() {
+    _registryCache = { sig: '', at: 0, data: null };
+}
+
 /**
  * تحميل قائمة أرقام البوتات المحذوفة نهائياً لمنع استرجاعها بعد التحديثات
  */
 export function loadDeletedSubBots() {
+    const sig = `${DELETED_BOTS_FILE}|${getFileMtimeMs(DELETED_BOTS_FILE)}`;
+    if (_deletedCache.set && _deletedCache.sig === sig) {
+        return new Set(_deletedCache.set);
+    }
+    let result = new Set();
     try {
         if (fs.existsSync(DELETED_BOTS_FILE)) {
             const content = fs.readFileSync(DELETED_BOTS_FILE, 'utf8').trim();
             if (content && content !== '[]') {
                 const arr = JSON.parse(content);
                 if (Array.isArray(arr)) {
-                    return new Set(arr.map(p => cleanPhoneNumber(p)).filter(Boolean));
+                    result = new Set(arr.map(p => cleanPhoneNumber(p)).filter(Boolean));
                 }
             }
         }
     } catch (_) {}
-    return new Set();
+    _deletedCache = { sig, set: result };
+    return new Set(result);
 }
 
 /**
@@ -190,6 +210,8 @@ export function recordDeletedSubBot(phone) {
         const dir = path.dirname(DELETED_BOTS_FILE);
         if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
         fs.writeFileSync(DELETED_BOTS_FILE, JSON.stringify([...deleted], null, 2), 'utf8');
+        _deletedCache = { sig: `${DELETED_BOTS_FILE}|${getFileMtimeMs(DELETED_BOTS_FILE)}`, set: new Set(deleted) };
+        invalidateSubBotsRegistryCache();
     } catch (e) {
         console.error('❌ خطأ في تسجيل البوت المحذوف:', e?.message || e);
     }
@@ -208,14 +230,22 @@ export function unmarkDeletedSubBot(phone) {
             const dir = path.dirname(DELETED_BOTS_FILE);
             if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
             fs.writeFileSync(DELETED_BOTS_FILE, JSON.stringify([...deleted], null, 2), 'utf8');
+            _deletedCache = { sig: `${DELETED_BOTS_FILE}|${getFileMtimeMs(DELETED_BOTS_FILE)}`, set: new Set(deleted) };
+            invalidateSubBotsRegistryCache();
         }
     } catch (_) {}
 }
 
 /**
- * تحميل سجل البوتات الفرعية مع الحماية من استرجاع البوتات المحذوفة
+ * تحميل سجل البوتات الفرعية مع الحماية من استرجاع البوتات المحذوفة (وكاش خفيف بالذاكرة لتخفيف الضغط عن القرص)
  */
 export function loadSubBotsRegistry() {
+    const sig = `${getFileMtimeMs(PRIMARY_REGISTRY_FILE)}|${getFileMtimeMs(REGISTRY_FILE)}|${getFileMtimeMs(DELETED_BOTS_FILE)}`;
+    const now = Date.now();
+    if (_registryCache.data && _registryCache.sig === sig && (now - _registryCache.at) < 3000) {
+        return _registryCache.data;
+    }
+
     let registry = {};
     const deletedList = loadDeletedSubBots();
 
@@ -312,7 +342,39 @@ export function loadSubBotsRegistry() {
     } catch (e) {
         console.error('❌ خطأ في قراءة سجل البوتات الفرعية:', e?.message || e);
     }
+    _registryCache = {
+        sig: `${getFileMtimeMs(PRIMARY_REGISTRY_FILE)}|${getFileMtimeMs(REGISTRY_FILE)}|${getFileMtimeMs(DELETED_BOTS_FILE)}`,
+        at: Date.now(),
+        data: registry
+    };
     return registry;
+}
+
+/**
+ * حساب عدد البوتات الفرعية الشغالة حالياً (الحد الأقصى 60 لتخفيف الحمل)
+ */
+export function getWorkingSubBotsCount(excludePhone = null) {
+    const excludeClean = excludePhone ? cleanPhoneNumber(excludePhone) : '';
+    const working = new Set();
+    try {
+        for (const p of activeSubBots.keys()) {
+            const c = cleanPhoneNumber(p);
+            if (c) working.add(c);
+        }
+        for (const p of activePairingSockets.keys()) {
+            const c = cleanPhoneNumber(p);
+            if (c) working.add(c);
+        }
+        const reg = loadSubBotsRegistry() || {};
+        for (const [p, cfg] of Object.entries(reg)) {
+            const c = cleanPhoneNumber(p || cfg?.phone);
+            if (c && cfg && cfg.status === 'active') {
+                working.add(c);
+            }
+        }
+        if (excludeClean) working.delete(excludeClean);
+    } catch (_) {}
+    return working.size;
 }
 
 /**
@@ -337,6 +399,11 @@ export function saveSubBotsRegistry(data) {
         fs.writeFileSync(PRIMARY_REGISTRY_FILE, JSON.stringify(cleanData, null, 2), 'utf8');
         fs.writeFileSync(BACKUP_REGISTRY_FILE, JSON.stringify(cleanData, null, 2), 'utf8');
         fs.writeFileSync(REGISTRY_FILE, JSON.stringify(cleanData, null, 2), 'utf8');
+        _registryCache = {
+            sig: `${getFileMtimeMs(PRIMARY_REGISTRY_FILE)}|${getFileMtimeMs(REGISTRY_FILE)}|${getFileMtimeMs(DELETED_BOTS_FILE)}`,
+            at: Date.now(),
+            data: cleanData
+        };
         return true;
     } catch (e) {
         console.error('❌ خطأ في حفظ سجل البوتات الفرعية:', e?.message || e);
@@ -538,8 +605,8 @@ async function createSubBotSocket(phone, sessionDir) {
     const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
     const version = await getCachedBaileysVersion();
 
-    const signalKeyCache = createTtlCacheStore(300);
-    const msgRetryCounterCache = createTtlCacheStore(3600);
+    const signalKeyCache = createTtlCacheStore(300, 600);
+    const msgRetryCounterCache = createTtlCacheStore(1800, 300);
 
     const sock = makeWASocket({
         version,
@@ -555,7 +622,7 @@ async function createSubBotSocket(phone, sessionDir) {
         markOnlineOnConnect: false,
         generateHighQualityLinkPreview: false,
         syncFullHistory: false,
-        fireInitQueries: true,
+        fireInitQueries: false,
         shouldSyncHistoryMessage: () => false,
         shouldIgnoreJid: () => false,
         defaultQueryTimeoutMs: 60000,
@@ -708,7 +775,7 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
             if (m && m.message && m.key?.id) {
                 if (!sock._msgStore) sock._msgStore = new Map();
                 sock._msgStore.set(m.key.id, m.message);
-                if (sock._msgStore.size > 50) {
+                if (sock._msgStore.size > 20) {
                     const fk = sock._msgStore.keys().next().value;
                     sock._msgStore.delete(fk);
                 }
@@ -737,7 +804,7 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
                 if (m.key?.id) {
                     if (sock._processedMsgIds.has(m.key.id)) continue;
                     sock._processedMsgIds.add(m.key.id);
-                    if (sock._processedMsgIds.size > 1500) {
+                    if (sock._processedMsgIds.size > 400) {
                         sock._processedMsgIds.delete(sock._processedMsgIds.values().next().value);
                     }
                 }
@@ -1218,6 +1285,14 @@ export async function requestSubBotPairing(targetPhone, botName, callName, admin
 
     if (!cleanPhone || cleanPhone.length < 10 || cleanPhone.length > 13) {
         await sendNotify(`❌ رقم هاتف البوت غير صالح (+${cleanPhone})! برجاء كتابة رقم هاتف واتساب بالأرقام مع كود الدولة (مثال: 01012345678 أو 201012345678).`, quotedMek);
+        return false;
+    }
+
+    if (getWorkingSubBotsCount(cleanPhone) >= MAX_WORKING_SUBBOTS) {
+        await sendNotify(
+            `🚫 *البوت غير متاح حالياً!*\n\nتم الوصول للحد الأقصى للبوتات الشغالة على السيرفر (${MAX_WORKING_SUBBOTS} تنصيب شغال) للحفاظ على سرعة واستقرار الخدمة.\n⏳ يرجى المحاولة مرة أخرى لاحقاً.`,
+            quotedMek
+        );
         return false;
     }
 

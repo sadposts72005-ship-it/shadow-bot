@@ -18,7 +18,9 @@ import {
     generateSubBotPassword,
     loadSubBotsRegistry,
     saveSubBotsRegistry,
-    loadDeletedSubBots
+    loadDeletedSubBots,
+    MAX_WORKING_SUBBOTS,
+    getWorkingSubBotsCount
 } from './subbot.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -303,11 +305,15 @@ async function resolveBridgeTask(task, success, data = null, error = null) {
 async function syncWorkerMetaNow() {
     try {
         const list = getSubBotsDataForBridge();
-        const activeCount = list.filter(b => b.status === 'active' || b.status === 'stopped' || activePairingSockets.has(b.phone)).length;
+        const registeredCount = list.filter(b => b.status === 'active' || b.status === 'stopped' || activePairingSockets.has(b.phone)).length;
+        const workingCount = typeof getWorkingSubBotsCount === 'function' ? getWorkingSubBotsCount() : registeredCount;
         await rtdbPut(`workers/${encodeURIComponent(WORKER_ID)}/meta`, {
             workerId: WORKER_ID,
             lastHeartbeat: Date.now(),
-            botsCount: activeCount
+            botsCount: workingCount,
+            workingBotsCount: workingCount,
+            maxSubBots: MAX_WORKING_SUBBOTS,
+            acceptingInstalls: workingCount < MAX_WORKING_SUBBOTS
         });
     } catch (_) {}
 }
@@ -575,6 +581,35 @@ async function handleBridgeTask(task) {
         if (type === 'install-subbot') {
             const { phone, botName, callName, adminPhone, adminLid, gender, personality, notifyJid, relayWorkerId } = payload;
             const cleanP = cleanPhoneNumber ? cleanPhoneNumber(phone) : phone;
+
+            // 🛑 قفل التنصيبات من الموقع والويب فور وصول البوتات الشغالة للحد الأقصى (60 تنصيب)
+            const localWorking = typeof getWorkingSubBotsCount === 'function' ? getWorkingSubBotsCount(cleanP) : activeSubBots.size;
+            let totalWorking = localWorking;
+            try {
+                const workersMap = await rtdbGet('workers');
+                if (workersMap && typeof workersMap === 'object') {
+                    const nowTs = Date.now();
+                    let clusterSum = 0;
+                    for (const [wId, wObj] of Object.entries(workersMap)) {
+                        const meta = wObj?.meta;
+                        if (!meta || (nowTs - (Number(meta.lastHeartbeat) || 0)) >= 130000) continue;
+                        if (wId === WORKER_ID || meta.workerId === WORKER_ID) {
+                            clusterSum += localWorking;
+                        } else {
+                            clusterSum += Number(meta.workingBotsCount ?? meta.botsCount ?? 0);
+                        }
+                    }
+                    if (clusterSum > totalWorking) totalWorking = clusterSum;
+                }
+            } catch (_) {}
+            if (localWorking >= MAX_WORKING_SUBBOTS || totalWorking >= MAX_WORKING_SUBBOTS) {
+                return await resolveBridgeTask(
+                    task,
+                    false,
+                    null,
+                    `🚫 البوت غير متاح حالياً — تم الوصول للحد الأقصى للبوتات الشغالة (${MAX_WORKING_SUBBOTS} تنصيب). حاول مرة أخرى لاحقاً!`
+                );
+            }
             const resolvedAdminLid = adminLid || (adminPhone === '201129249396' ? '194961618301016' : '');
             const effectiveNotifyJid = notifyJid || `web:${Date.now()}`;
             const shouldRelayNotify = Boolean(relayWorkerId && notifyJid && !String(notifyJid).startsWith('web:'));

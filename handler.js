@@ -40,7 +40,9 @@ import {
     formatGenderText,
     activeSubBots,
     subBotSentMsgIds,
-    broadcastUpdateToSubBots
+    broadcastUpdateToSubBots,
+    MAX_WORKING_SUBBOTS,
+    getWorkingSubBotsCount
 } from './core/subbot.js';
 import { 
     startTelegramBot, 
@@ -1682,13 +1684,13 @@ export async function handleAllMessages(mek, currentConn) {
         currentConn.isSubBot = Boolean(subBotConfig);
         currentConn.subBotConfig = subBotConfig;
 
-        // ⏱️ دالة التوقيت الصارمة للحماية من حظر واتساب (محاكاة حركة بشرية)
+        // ⏱️ دالة التوقيت المضبوطة للحماية من حظر واتساب (مخففة ثانية لسرعة الاستجابة)
         const respondWithStrictTiming = async (reactChar, actionFunction) => {
-            await delay(2500);
+            await delay(2000);
             try {
                 if (reactChar) await currentConn.sendMessage(from, { react: { text: reactChar, key: mek.key } }).catch(() => {});
             } catch (e) {}
-            await delay(3000);
+            await delay(2500);
             try {
                 await actionFunction();
             } catch (err) {
@@ -3447,6 +3449,16 @@ export async function handleAllMessages(mek, currentConn) {
 
                 await respondWithStrictTiming('⚠️', async () => {
                     await currentConn.sendMessage(from, { text: subBotNotice }, { quoted: mek });
+                });
+                return;
+            }
+
+            // فحص الحد الأقصى للتنصيبات الشغالة (60 بوت) لمنع البطء
+            if (getWorkingSubBotsCount() >= MAX_WORKING_SUBBOTS) {
+                await respondWithStrictTiming('🚫', async () => {
+                    await currentConn.sendMessage(from, {
+                        text: `🚫 *البوت غير متاح حالياً للتنصيب!*\n\nتم الوصول للحد الأقصى للبوتات الشغالة على السيرفر (${MAX_WORKING_SUBBOTS} تنصيب شغال) للحفاظ على سرعة واستقرار الخدمة.\n⏳ يرجى المحاولة مرة أخرى لاحقاً.`
+                    }, { quoted: mek });
                 });
                 return;
             }

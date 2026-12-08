@@ -9,14 +9,34 @@ const BACKUP_PATHS = [
     path.join(process.cwd(), 'sessions', 'scramble_db_backup.json')
 ];
 
+let _dbCache = {
+    path: '',
+    sig: '',
+    data: null
+};
+
+function getSafeMtime(filePath) {
+    try {
+        return fs.statSync(filePath).mtimeMs || 0;
+    } catch (_) {
+        return 0;
+    }
+}
+
 export function loadLocalDB() {
+    const activeDbPath = path.join(process.cwd(), 'scramble_db.json');
+    const mainSig = `${activeDbPath}|${getSafeMtime(activeDbPath)}|${getSafeMtime(BACKUP_PATHS[0])}|${getSafeMtime(BACKUP_PATHS[1])}`;
+    if (_dbCache.data && _dbCache.path === activeDbPath && _dbCache.sig === mainSig) {
+        return _dbCache.data;
+    }
+
     let db = null;
     let backupDb = null;
 
     // 1. قراءة قاعدة البيانات الأساسية إن وجدت
     try {
-        if (fs.existsSync(dbPath)) {
-            const raw = fs.readFileSync(dbPath, 'utf-8');
+        if (fs.existsSync(activeDbPath)) {
+            const raw = fs.readFileSync(activeDbPath, 'utf-8');
             if (raw && raw.trim() !== '') {
                 db = JSON.parse(raw);
             }
@@ -49,7 +69,7 @@ export function loadLocalDB() {
         if (!db || backupTime > dbTime) {
             db = backupDb;
             try {
-                fs.writeFileSync(dbPath, JSON.stringify(db, null, 2), 'utf-8');
+                fs.writeFileSync(activeDbPath, JSON.stringify(db, null, 2), 'utf-8');
                 console.log('🛡️ [Database Safety] تم استرجاع أحدث بيانات قاعدة البيانات والحجاج من النسخة المحمية بنجاح!');
             } catch (_) {}
         } else if (db) {
@@ -140,11 +160,20 @@ export function loadLocalDB() {
         db.telegramToken = '9240074974:AAF8OWaXmW1ET_BqucTgkZ4qa0uMQWzJGNA';
     }
 
+    _dbCache = {
+        path: activeDbPath,
+        sig: `${activeDbPath}|${getSafeMtime(activeDbPath)}|${getSafeMtime(BACKUP_PATHS[0])}|${getSafeMtime(BACKUP_PATHS[1])}`,
+        data: db
+    };
+
     return db;
 }
 
+let _lastBackupFlushAt = 0;
+
 export function saveLocalDB(data) {
     if (!data || typeof data !== 'object') return;
+    const activeDbPath = path.join(process.cwd(), 'scramble_db.json');
     try {
         if (!data.telegramToken || data.telegramToken.startsWith('9183897015') || data.telegramToken.includes('AAF80Wa')) {
             data.telegramToken = '9240074974:AAF8OWaXmW1ET_BqucTgkZ4qa0uMQWzJGNA';
@@ -153,16 +182,26 @@ export function saveLocalDB(data) {
         const jsonStr = JSON.stringify(data, null, 2);
 
         // حفظ في المسار الرئيسي
-        fs.writeFileSync(dbPath, jsonStr, 'utf-8');
+        fs.writeFileSync(activeDbPath, jsonStr, 'utf-8');
 
-        // حفظ متزامن في المجلدات المحمية من تحديثات Git
-        for (const bp of BACKUP_PATHS) {
-            try {
-                const dir = path.dirname(bp);
-                if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-                fs.writeFileSync(bp, jsonStr, 'utf-8');
-            } catch (_) {}
+        // حفظ في النسخ المحمية كل 5 ثوانٍ كحد أقصى أو في بيئة غير مكتظة لتخفيف الضغط على القرص
+        const now = Date.now();
+        if (now - _lastBackupFlushAt >= 5000 || !fs.existsSync(BACKUP_PATHS[0])) {
+            _lastBackupFlushAt = now;
+            for (const bp of BACKUP_PATHS) {
+                try {
+                    const dir = path.dirname(bp);
+                    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+                    fs.writeFileSync(bp, jsonStr, 'utf-8');
+                } catch (_) {}
+            }
         }
+
+        _dbCache = {
+            path: activeDbPath,
+            sig: `${activeDbPath}|${getSafeMtime(activeDbPath)}|${getSafeMtime(BACKUP_PATHS[0])}|${getSafeMtime(BACKUP_PATHS[1])}`,
+            data
+        };
     } catch (e) {
         console.error("خطأ في حفظ قاعدة البيانات:", e?.message || e);
     }
