@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import axios from 'axios';
-import { ytmp3 } from 'ytdl-lite';
+import { ytmp3, ytmp4 } from 'ytdl-lite';
 import { spawn } from 'child_process';
 import { downloadContentFromMessage } from '@whiskeysockets/baileys';
 import { loadSubBotsRegistry, saveSubBotsRegistry, updateSubBotHajj, activeSubBots, cleanPhoneNumber } from '../core/subbot.js';
@@ -854,37 +854,80 @@ async function searchYouTubeSong(query) {
     return null;
 }
 
-async function fetchFullSongMp3Buffer(youtubeUrl, songTitle) {
+function convertMp4BufferToMp3(mp4Buffer) {
+    return new Promise((resolve) => {
+        const randId = Math.random().toString(36).substring(2, 8);
+        const tmpInput = path.join(os.tmpdir(), `song_in_${Date.now()}_${randId}.mp4`);
+        const tmpOutput = path.join(os.tmpdir(), `song_out_${Date.now()}_${randId}.mp3`);
+        try {
+            fs.writeFileSync(tmpInput, mp4Buffer);
+            const ff = spawn('ffmpeg', [
+                '-y',
+                '-i', tmpInput,
+                '-vn',
+                '-c:a', 'libmp3lame',
+                '-b:a', '128k',
+                tmpOutput
+            ]);
+            ff.on('close', (code) => {
+                try { if (fs.existsSync(tmpInput)) fs.unlinkSync(tmpInput); } catch (_) {}
+                if (code === 0 && fs.existsSync(tmpOutput)) {
+                    try {
+                        const outBuf = fs.readFileSync(tmpOutput);
+                        try { fs.unlinkSync(tmpOutput); } catch (_) {}
+                        if (outBuf && outBuf.length > 32 * 1024) return resolve(outBuf);
+                    } catch (_) {}
+                }
+                try { if (fs.existsSync(tmpOutput)) fs.unlinkSync(tmpOutput); } catch (_) {}
+                resolve(null);
+            });
+            ff.on('error', () => {
+                try { if (fs.existsSync(tmpInput)) fs.unlinkSync(tmpInput); } catch (_) {}
+                try { if (fs.existsSync(tmpOutput)) fs.unlinkSync(tmpOutput); } catch (_) {}
+                resolve(null);
+            });
+        } catch (_) {
+            try { if (fs.existsSync(tmpInput)) fs.unlinkSync(tmpInput); } catch (_) {}
+            try { if (fs.existsSync(tmpOutput)) fs.unlinkSync(tmpOutput); } catch (_) {}
+            resolve(null);
+        }
+    });
+}
+
+async function fetchFullSongMp3Buffer(youtubeUrl, songTitle, videoId = null) {
     const isValidAudioBuffer = (buf) => {
         if (!buf || buf.length < 32 * 1024) return false;
         const headText = buf.subarray(0, 200).toString('utf8').toLowerCase();
         return !headText.includes('<!doctype') && !headText.includes('<html');
     };
 
-    const downloadFromDirectUrl = async (dlUrl) => {
+    const downloadFromDirectUrl = async (dlUrl, minBytes = 64 * 1024) => {
         if (!dlUrl) return null;
         try {
             const res = await axios.get(dlUrl, {
                 responseType: 'arraybuffer',
-                timeout: 60000,
+                timeout: 90000,
                 maxRedirects: 5,
-                maxContentLength: 60 * 1024 * 1024,
+                maxContentLength: 65 * 1024 * 1024,
                 headers: {
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+                    'Referer': 'https://y2down.cc/'
                 }
             });
             const buf = Buffer.from(res.data);
-            if (isValidAudioBuffer(buf)) return buf;
+            if (buf.length >= minBytes && isValidAudioBuffer(buf)) return buf;
         } catch (e) {
             console.error('⚠️ [Song MP3 Buffer Error]:', e?.message || e);
         }
         return null;
     };
 
-    // 1. المحاولة الأساسية: ytdl-lite (جلب الأغنية كاملة بصيغة MP3 من يوتيوب)
-    if (youtubeUrl) {
+    const canonicalUrl = videoId ? `https://www.youtube.com/watch?v=${videoId}` : youtubeUrl;
+
+    // 1. المحاولة الأساسية: ytdl-lite ytmp3 (الأغنية كاملة بصيغة MP3 من يوتيوب)
+    if (canonicalUrl) {
         try {
-            const res = await ytmp3(youtubeUrl);
+            const res = await ytmp3(canonicalUrl, 'best', { timeout: 25000, maxWaitMs: 90000, retries: 2 });
             if (res && res.status && res.url) {
                 const buf = await downloadFromDirectUrl(res.url);
                 if (buf) return { buffer: buf, isFull: true };
@@ -893,9 +936,25 @@ async function fetchFullSongMp3Buffer(youtubeUrl, songTitle) {
             console.error('⚠️ [Song ytmp3 Error]:', e?.message || e);
         }
 
-        // 2. بديل SaveFrom المباشر للأغنية الكاملة
+        // 2. بديل: سحب الفيديو وتحويله لـ MP3 كامل عبر ffmpeg (لا يقص الأغنية أبداً)
         try {
-            const sf = await axios.get(`https://api.siputzx.my.id/api/d/savefrom?url=${encodeURIComponent(youtubeUrl)}`, { timeout: 25000 });
+            const vRes = await ytmp4(canonicalUrl, '360', { timeout: 25000, maxWaitMs: 90000, retries: 2 });
+            if (vRes && vRes.status && vRes.url) {
+                const mp4Buf = await downloadFromDirectUrl(vRes.url);
+                if (mp4Buf) {
+                    const mp3FromVid = await convertMp4BufferToMp3(mp4Buf);
+                    if (isValidAudioBuffer(mp3FromVid)) {
+                        return { buffer: mp3FromVid, isFull: true };
+                    }
+                }
+            }
+        } catch (e) {
+            console.error('⚠️ [Song ytmp4->mp3 fallback Error]:', e?.message || e);
+        }
+
+        // 3. بديل SaveFrom المباشر للأغنية الكاملة
+        try {
+            const sf = await axios.get(`https://api.siputzx.my.id/api/d/savefrom?url=${encodeURIComponent(canonicalUrl)}`, { timeout: 30000 });
             const urls = sf.data?.data?.[0]?.data?.[0]?.url || [];
             const audioObj = urls.find(u => u.type === 'mp3' || u.ext === 'mp3' || u.audio === true);
             if (audioObj?.url) {
@@ -905,11 +964,6 @@ async function fetchFullSongMp3Buffer(youtubeUrl, songTitle) {
         } catch (_) {}
     }
 
-    // 3. احتياطي أخير لو فشل جلب الأغنية الكاملة: جلب البافر من البحث الصوتي
-    const fallbackBuf = await fetchAudioBufferForSong(songTitle);
-    if (isValidAudioBuffer(fallbackBuf)) {
-        return { buffer: fallbackBuf, isFull: false };
-    }
     return null;
 }
 
@@ -2588,7 +2642,7 @@ const datelsHandler = {
 
                         // إرسال الأغنية كاملة كملف موسيقى MP3 (وليس فويس PTT قصير)
                         try {
-                            const mp3Res = await fetchFullSongMp3Buffer(songData.url, songData.title);
+                            const mp3Res = await fetchFullSongMp3Buffer(songData.url, songData.title, songData.videoId);
                             if (mp3Res && mp3Res.buffer && mp3Res.buffer.length > 0) {
                                 const safeFileTitle = (songData.title || songName).replace(/[\\/:*?"<>|]/g, '_').slice(0, 70);
                                 if (mp3Res.buffer.length > 45 * 1024 * 1024) {
@@ -2605,6 +2659,10 @@ const datelsHandler = {
                                         fileName: `${safeFileTitle}.mp3`
                                     }, { quoted: mek });
                                 }
+                            } else {
+                                await currentConn.sendMessage(from, {
+                                    text: '⚠️ تعذر تحميل ملف الـ MP3 الكامل حالياً، يمكنك فتح الأغنية كاملة من رابط يوتيوب أعلاه.'
+                                }, { quoted: mek });
                             }
                         } catch (audioErr) {
                             console.error('Audio MP3 fetch error:', audioErr?.message || audioErr);

@@ -1,11 +1,111 @@
+import fs from 'fs';
+import path from 'path';
 import { downloadContentFromMessage } from '@whiskeysockets/baileys';
 
-const VIEW_ONCE_TTL_MS = 30 * 60 * 1000; // 30 دقيقة (ميتاداتا خفيفة فقط بدون بافر في الرام)
+const VIEW_ONCE_TTL_MS = 24 * 60 * 60 * 1000; // 24 ساعة صلاحية ميتاداتا رسائل المرة الواحدة
 const MAX_VIEW_ONCE_ENTRIES = 150;
 
 // تخزين ميتاداتا رسائل الـ View-Once فقط (حجم مهمل بالكيلوبايت ومحدود بـ 150 رسالة)
 const viewOnceMetaCache = new Map();
 const latestViewOnceByChat = new Map();
+let voCacheLoaded = false;
+
+function getViewOnceCachePath() {
+    return path.join(process.cwd(), 'sessions', 'viewonce_cache.json');
+}
+
+function encodeBinFields(obj) {
+    if (!obj || typeof obj !== 'object') return obj;
+    const out = {};
+    for (const [k, v] of Object.entries(obj)) {
+        if (Buffer.isBuffer(v) || v instanceof Uint8Array) {
+            out[k] = { __b64: Buffer.from(v).toString('base64') };
+        } else if (Array.isArray(v)) {
+            out[k] = v;
+        } else if (v && typeof v === 'object' && !Array.isArray(v)) {
+            const keys = Object.keys(v);
+            if (keys.length > 0 && keys.every(n => /^\d+$/.test(n))) {
+                out[k] = { __b64: Buffer.from(Object.values(v)).toString('base64') };
+            } else {
+                out[k] = v;
+            }
+        } else {
+            out[k] = v;
+        }
+    }
+    return out;
+}
+
+function decodeMediaMsg(obj) {
+    if (!obj || typeof obj !== 'object') return obj;
+    const out = { ...obj };
+    for (const binKey of ['mediaKey', 'fileSha256', 'fileEncSha256', 'jpegThumbnail']) {
+        const val = out[binKey];
+        if (!val) continue;
+        if (Buffer.isBuffer(val)) continue;
+        if (val instanceof Uint8Array) {
+            out[binKey] = Buffer.from(val);
+        } else if (typeof val === 'string') {
+            out[binKey] = Buffer.from(val, 'base64');
+        } else if (val && typeof val === 'object') {
+            if (typeof val.__b64 === 'string') {
+                out[binKey] = Buffer.from(val.__b64, 'base64');
+            } else if (Array.isArray(val.data)) {
+                out[binKey] = Buffer.from(val.data);
+            } else {
+                const keys = Object.keys(val);
+                if (keys.length > 0 && keys.every(n => /^\d+$/.test(n))) {
+                    out[binKey] = Buffer.from(Object.values(val));
+                }
+            }
+        }
+    }
+    return out;
+}
+
+function loadVoCacheOnce() {
+    if (voCacheLoaded) return;
+    voCacheLoaded = true;
+    try {
+        const p = getViewOnceCachePath();
+        if (!fs.existsSync(p)) return;
+        const parsed = JSON.parse(fs.readFileSync(p, 'utf8') || '{}');
+        const now = Date.now();
+        if (parsed && typeof parsed === 'object') {
+            for (const [id, entry] of Object.entries(parsed)) {
+                if (!entry?.info?.mediaMsg || (now - (entry.capturedAt || 0)) > VIEW_ONCE_TTL_MS) continue;
+                viewOnceMetaCache.set(id, {
+                    ...entry,
+                    info: {
+                        ...entry.info,
+                        mediaMsg: decodeMediaMsg(entry.info.mediaMsg)
+                    }
+                });
+                if (entry.chatJid) latestViewOnceByChat.set(entry.chatJid, id);
+            }
+        }
+    } catch (_) {}
+}
+
+function saveVoCacheSafe() {
+    try {
+        const sessionsDir = path.join(process.cwd(), 'sessions');
+        if (!fs.existsSync(sessionsDir)) return;
+        const now = Date.now();
+        const serializable = {};
+        for (const [id, entry] of viewOnceMetaCache.entries()) {
+            if (!entry || (now - (entry.capturedAt || 0)) > VIEW_ONCE_TTL_MS) continue;
+            serializable[id] = {
+                ...entry,
+                info: {
+                    ...entry.info,
+                    mediaMsg: encodeBinFields(entry.info.mediaMsg)
+                }
+            };
+        }
+        fs.writeFileSync(getViewOnceCachePath(), JSON.stringify(serializable), 'utf8');
+    } catch (_) {}
+}
 
 function pruneViewOnceCache() {
     const now = Date.now();
@@ -67,37 +167,50 @@ export function extractMediaFromMessage(rawMessage) {
             guard++;
             continue;
         }
+        if (current.message && typeof current.message === 'object') {
+            current = current.message;
+            guard++;
+            continue;
+        }
         break;
     }
 
     if (!current || typeof current !== 'object') return null;
 
     if (current.imageMessage) {
+        const mediaMsg = decodeMediaMsg(current.imageMessage);
         return {
             type: 'image',
-            mediaMsg: current.imageMessage,
-            caption: current.imageMessage.caption || '',
-            mimetype: current.imageMessage.mimetype || 'image/jpeg',
-            isViewOnce: isViewOnce || Boolean(current.imageMessage.viewOnce)
+            mediaMsg,
+            caption: mediaMsg.caption || '',
+            mimetype: mediaMsg.mimetype || 'image/jpeg',
+            isViewOnce: isViewOnce || Boolean(mediaMsg.viewOnce)
         };
     }
 
     if (current.videoMessage) {
+        const mediaMsg = decodeMediaMsg(current.videoMessage);
         return {
             type: 'video',
-            mediaMsg: current.videoMessage,
-            caption: current.videoMessage.caption || '',
-            mimetype: current.videoMessage.mimetype || 'video/mp4',
-            isViewOnce: isViewOnce || Boolean(current.videoMessage.viewOnce)
+            mediaMsg,
+            caption: mediaMsg.caption || '',
+            mimetype: mediaMsg.mimetype || 'video/mp4',
+            isViewOnce: isViewOnce || Boolean(mediaMsg.viewOnce)
         };
     }
 
     return null;
 }
 
+function hasDownloadableKeys(mediaInfo) {
+    const m = mediaInfo?.mediaMsg;
+    return Boolean(m && m.mediaKey && (m.url || m.directPath));
+}
+
 export async function captureViewOnceMessage(mek) {
     try {
         if (!mek || !mek.message || !mek.key?.id) return;
+        loadVoCacheOnce();
         const info = extractMediaFromMessage(mek.message);
         if (!info || !info.isViewOnce) return;
 
@@ -111,11 +224,13 @@ export async function captureViewOnceMessage(mek) {
             latestViewOnceByChat.set(mek.key.remoteJid, mek.key.id);
         }
         pruneViewOnceCache();
+        saveVoCacheSafe();
     } catch (_) {}
 }
 
 export async function resolveViewOnceMedia(mek, currentConn = null) {
     try {
+        loadVoCacheOnce();
         pruneViewOnceCache();
 
         const ctxInfo =
@@ -129,61 +244,64 @@ export async function resolveViewOnceMedia(mek, currentConn = null) {
         const quotedMessage = ctxInfo?.quotedMessage || null;
         const chatJid = mek?.key?.remoteJid || '';
 
-        let mediaInfo = null;
+        const candidates = [];
 
-        // 1. من الرسالة المقتبسة مباشرة (إن كانت مرفقة)
-        if (quotedMessage) {
-            const qInfo = extractMediaFromMessage(quotedMessage);
-            if (qInfo && (qInfo.type === 'image' || qInfo.type === 'video')) {
-                mediaInfo = qInfo;
-            }
-        }
-
-        // 2. من كاش الميتاداتا بالـ stanzaId (إذا أخفى واتساب تفاصيل الميديا في الاقتباس)
-        if (!mediaInfo && stanzaId) {
+        // 1. الأولوية القصوى: الكاش الكامل بالـ stanzaId (لأن واتساب يحذف المفاتيح/الروابط داخل quotedMessage للعرض مرة واحدة!)
+        if (stanzaId) {
             const cachedVo = viewOnceMetaCache.get(stanzaId);
-            if (cachedVo?.info) {
-                mediaInfo = cachedVo.info;
-            } else {
-                const storedRaw = currentConn?._msgStore?.get(stanzaId) || global.mainMsgStore?.get(stanzaId);
-                if (storedRaw) {
-                    const sInfo = extractMediaFromMessage(storedRaw);
-                    if (sInfo && (sInfo.type === 'image' || sInfo.type === 'video')) {
-                        mediaInfo = sInfo;
-                    }
+            if (hasDownloadableKeys(cachedVo?.info)) {
+                candidates.push(cachedVo.info);
+            }
+            const storedRaw = currentConn?._msgStore?.get(stanzaId) || global.mainMsgStore?.get(stanzaId);
+            if (storedRaw) {
+                const sInfo = extractMediaFromMessage(storedRaw);
+                if (hasDownloadableKeys(sInfo)) {
+                    candidates.push(sInfo);
                 }
             }
         }
 
-        // 3. في حال عدم الرد (ريبلاي): فحص آخر رسالة مرة واحدة وصلت في نفس الشات خلال المدة القريبة
-        if (!mediaInfo && !stanzaId && !quotedMessage && chatJid) {
-            const lastId = latestViewOnceByChat.get(chatJid);
-            const lastEntry = lastId ? viewOnceMetaCache.get(lastId) : null;
-            if (lastEntry?.info && (Date.now() - lastEntry.capturedAt) <= VIEW_ONCE_TTL_MS) {
-                mediaInfo = lastEntry.info;
+        // 2. الرسالة المقتبسة مباشرة إذا كانت تحتوي فعلاً على mediaKey و url/directPath
+        let qInfo = null;
+        if (quotedMessage) {
+            qInfo = extractMediaFromMessage(quotedMessage);
+            if (hasDownloadableKeys(qInfo)) {
+                candidates.push(qInfo);
             }
         }
 
-        if (!mediaInfo || !mediaInfo.mediaMsg || !mediaInfo.type) {
-            return null;
+        // 3. احتياطي: آخر رسالة مرة واحدة وصلت في نفس الشات (إذا لم يُذكر ريبلاي أو كان الريبلاي مجرد stub منزوع المفاتيح)
+        if (chatJid && (candidates.length === 0 && (!stanzaId && !quotedMessage || qInfo?.isViewOnce))) {
+            const lastId = latestViewOnceByChat.get(chatJid);
+            const lastEntry = lastId ? viewOnceMetaCache.get(lastId) : null;
+            if (hasDownloadableKeys(lastEntry?.info)) {
+                candidates.push(lastEntry.info);
+            }
         }
 
-        const stream = await downloadContentFromMessage(mediaInfo.mediaMsg, mediaInfo.type);
-        const chunks = [];
-        for await (const chunk of stream) {
-            chunks.push(chunk);
-        }
-        const buffer = Buffer.concat(chunks);
-        if (!buffer || buffer.length === 0) {
-            return null;
+        for (const mediaInfo of candidates) {
+            try {
+                const normalizedMedia = decodeMediaMsg(mediaInfo.mediaMsg);
+                const stream = await downloadContentFromMessage(normalizedMedia, mediaInfo.type);
+                const chunks = [];
+                for await (const chunk of stream) {
+                    chunks.push(chunk);
+                }
+                const buffer = Buffer.concat(chunks);
+                if (buffer && buffer.length > 0) {
+                    return {
+                        type: mediaInfo.type,
+                        buffer,
+                        caption: mediaInfo.caption || '',
+                        mimetype: mediaInfo.mimetype || (mediaInfo.type === 'video' ? 'video/mp4' : 'image/jpeg')
+                    };
+                }
+            } catch (dlErr) {
+                console.error('⚠️ [ViewOnce Candidate Error]:', dlErr?.message || dlErr);
+            }
         }
 
-        return {
-            type: mediaInfo.type,
-            buffer,
-            caption: mediaInfo.caption || '',
-            mimetype: mediaInfo.mimetype || (mediaInfo.type === 'video' ? 'video/mp4' : 'image/jpeg')
-        };
+        return null;
     } catch (err) {
         console.error('⚠️ [ViewOnce Reveal Error]:', err?.message || err);
         return null;
