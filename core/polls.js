@@ -91,11 +91,74 @@ function unwrapMessageContent(message) {
 }
 
 /**
+ * إغلاق وحذف استطلاعات البوت من الشات (حسب batchId أو pollMsgId أو scope)
+ */
+async function deletePollRecords(conn, recordsToClose = []) {
+    if (!recordsToClose.length) return;
+    for (const rec of recordsToClose) {
+        if (rec?.pollMsgId) sentPollsStore.delete(rec.pollMsgId);
+    }
+    savePollCacheSafe();
+    if (!conn || typeof conn.sendMessage !== 'function') return;
+    for (const rec of recordsToClose) {
+        if (rec?.chatJid && rec?.creationKey?.id) {
+            try {
+                await conn.sendMessage(rec.chatJid, { delete: rec.creationKey }).catch(() => {});
+            } catch (_) {}
+        }
+    }
+}
+
+export async function closePollsByScope(conn, chatJid, botIdKey = null, chatScopeKey = null) {
+    if (!chatJid || !chatScopeKey) return;
+    loadPollCacheOnce();
+    const resolvedBotIdKey = botIdKey || getConnBotIdKey(conn);
+    const toClose = [];
+    for (const rec of sentPollsStore.values()) {
+        if (rec.chatJid === chatJid && rec.chatScopeKey === chatScopeKey && (!resolvedBotIdKey || rec.botIdKey === resolvedBotIdKey)) {
+            toClose.push(rec);
+        }
+    }
+    if (toClose.length > 0) {
+        await deletePollRecords(conn, toClose);
+    }
+}
+
+export async function closePollsByBatch(conn, batchId, fallbackPollId = null) {
+    loadPollCacheOnce();
+    const toClose = [];
+    for (const rec of sentPollsStore.values()) {
+        if ((batchId && rec.batchId === batchId) || (fallbackPollId && rec.pollMsgId === fallbackPollId)) {
+            toClose.push(rec);
+        }
+    }
+    if (toClose.length > 0) {
+        await deletePollRecords(conn, toClose);
+    }
+}
+
+/**
  * إرسال استطلاع واتساب تفاعلي آمن 100% ومربوط بأوامر البوت
  */
-export async function sendCommandPoll(conn, jid, { title, options = [], selectableCount = 1, quoted = null, botIdKey = null } = {}) {
+export async function sendCommandPoll(conn, jid, {
+    title,
+    options = [],
+    selectableCount = 1,
+    quoted = null,
+    botIdKey = null,
+    deleteOnVote = true,
+    closeOnCommands = [],
+    batchId = null,
+    chatScopeKey = null,
+    _skipScopeCleanup = false
+} = {}) {
     if (!conn || typeof conn.sendMessage !== 'function' || !jid) return null;
     loadPollCacheOnce();
+
+    const resolvedBotIdKey = botIdKey || getConnBotIdKey(conn);
+    if (chatScopeKey && !_skipScopeCleanup) {
+        await closePollsByScope(conn, jid, resolvedBotIdKey, chatScopeKey);
+    }
 
     const cleanOptions = [];
     const seenLabels = new Set();
@@ -116,7 +179,6 @@ export async function sendCommandPoll(conn, jid, { title, options = [], selectab
     if (cleanOptions.length === 0) return null;
 
     const messageSecret = crypto.randomBytes(32);
-    const resolvedBotIdKey = botIdKey || getConnBotIdKey(conn);
     const optionMap = {};
     const values = [];
     for (const item of cleanOptions) {
@@ -154,8 +216,22 @@ export async function sendCommandPoll(conn, jid, { title, options = [], selectab
         if (jid && !jid.endsWith('@g.us')) creatorCandidates.push(jidNormalizedUser(conn.user?.id || jid));
     } catch (_) {}
 
+    const creationKey = {
+        remoteJid: sentMsg?.key?.remoteJid || jid,
+        fromMe: true,
+        id: pollMsgId
+    };
+    if (sentMsg?.key?.participant) {
+        creationKey.participant = sentMsg.key.participant;
+    }
+
     const record = {
         pollMsgId,
+        batchId: batchId || pollMsgId,
+        chatScopeKey: chatScopeKey || null,
+        deleteOnVote: deleteOnVote !== false,
+        closeOnCommands: Array.isArray(closeOnCommands) ? closeOnCommands : [],
+        creationKey,
         botIdKey: resolvedBotIdKey,
         chatJid: jid,
         creatorJids: Array.from(new Set(creatorCandidates.filter(Boolean))),
@@ -173,12 +249,37 @@ export async function sendCommandPoll(conn, jid, { title, options = [], selectab
 /**
  * إرسال استطلاع مقسم تلقائياً لصفحات إذا زاد عدد الأوامر عن 12 خياراً
  */
-export async function sendCommandPollPages(conn, jid, { title, options = [], quoted = null, botIdKey = null, backOption = null } = {}) {
+export async function sendCommandPollPages(conn, jid, {
+    title,
+    options = [],
+    quoted = null,
+    botIdKey = null,
+    backOption = null,
+    deleteOnVote = true,
+    closeOnCommands = [],
+    chatScopeKey = null
+} = {}) {
     if (!Array.isArray(options) || options.length === 0) return [];
     const results = [];
+    const batchId = `batch_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    const resolvedBotIdKey = botIdKey || getConnBotIdKey(conn);
+
+    if (chatScopeKey) {
+        await closePollsByScope(conn, jid, resolvedBotIdKey, chatScopeKey);
+    }
 
     if (options.length <= 12) {
-        const res = await sendCommandPoll(conn, jid, { title, options, quoted, botIdKey });
+        const res = await sendCommandPoll(conn, jid, {
+            title,
+            options,
+            quoted,
+            botIdKey: resolvedBotIdKey,
+            deleteOnVote,
+            closeOnCommands,
+            batchId,
+            chatScopeKey,
+            _skipScopeCleanup: true
+        });
         if (res) results.push(res);
         return results;
     }
@@ -196,7 +297,12 @@ export async function sendCommandPollPages(conn, jid, { title, options = [], quo
             title: pageTitle,
             options: slice,
             quoted: i === 0 ? quoted : null,
-            botIdKey
+            botIdKey: resolvedBotIdKey,
+            deleteOnVote,
+            closeOnCommands,
+            batchId,
+            chatScopeKey,
+            _skipScopeCleanup: true
         });
         if (res) results.push(res);
         if (i < totalPages - 1) {
@@ -319,11 +425,20 @@ export function decryptIncomingPollVote(mek, conn, botIdKey = null) {
         const hashHex = Buffer.from(selectedOptions[i]).toString('hex');
         const matchedOpt = record.optionMap?.[hashHex];
         if (matchedOpt && matchedOpt.command) {
+            const shouldCloseNow = Boolean(
+                record.deleteOnVote !== false ||
+                (Array.isArray(record.closeOnCommands) && record.closeOnCommands.includes(matchedOpt.command))
+            );
+            if (shouldCloseNow) {
+                // إغلاق وحذف الاستطلاع (وكافة صفحاته) فوراً لمنع الزحمة وتكرار الضغط في الجروب
+                void closePollsByBatch(conn, record.batchId, record.pollMsgId);
+            }
             return {
                 ignored: false,
                 commandText: matchedOpt.command,
                 selectedLabel: matchedOpt.label,
                 voterJid: matchedVoterJid,
+                closedPoll: shouldCloseNow,
                 record
             };
         }

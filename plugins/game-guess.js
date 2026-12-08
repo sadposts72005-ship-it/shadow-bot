@@ -2,7 +2,7 @@
 import fs from 'fs';
 import path from 'path';
 import { modifyUserPoints, getUserPoints } from '../core/points.js';
-import { sendCommandPoll, getConnBotIdKey } from '../core/polls.js';
+import { sendCommandPoll, closePollsByScope, getConnBotIdKey } from '../core/polls.js';
 
 // 📂 إعداد ملف التخزين المحلي الخاص بلعبة احزر لضمان عدم ضياع النقاط
 const dbPath = path.join(process.cwd(), 'guess_db.json');
@@ -189,6 +189,7 @@ const handler = async (m, conn) => {
                 creator: sender,
                 timer: setTimeout(async () => {
                     if (conn.obito[cleanId]) {
+                        await closePollsByScope(conn, id, getConnBotIdKey(conn), 'game_guess');
                         await delay(2500);
                         await conn.sendMessage(id, { text: `⏰ *انتهى الوقت* ⏰\n\nمحدش عرف الشخصية! 😴\n\n💡 الشخصية الصحيحة كانت: *${name}* من أنمي *( ${anime} )*\n\nاكتب *"احزر"* لتجربة جولة جديدة 🎮` });
                         delete conn.obito[cleanId];
@@ -216,7 +217,8 @@ const handler = async (m, conn) => {
                     { label: '❌ إلغاء احزر', command: 'الغاء احزر' },
                     { label: '📖 كيف تلعب احزر', command: 'كيف لعب احزر' }
                 ],
-                botIdKey: getConnBotIdKey(conn)
+                botIdKey: getConnBotIdKey(conn),
+                chatScopeKey: 'game_guess'
             });
 
         } catch (e) {

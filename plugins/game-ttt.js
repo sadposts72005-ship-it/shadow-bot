@@ -1,7 +1,7 @@
 // plugins/game-ttt.js
 import { shadowTheme } from '../core/theme.js';
 import { modifyUserPoints } from '../core/points.js';
-import { sendCommandPoll, getConnBotIdKey } from '../core/polls.js';
+import { sendCommandPoll, closePollsByScope, getConnBotIdKey } from '../core/polls.js';
 
 // دالة للتأخير المخصص
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -63,7 +63,8 @@ async function sendBoard(conn, id, board, m, mode, result = null) {
                 { label: '⚔️ تحدي XO مع شخص', command: 'اكس او شخص' },
                 { label: '🎮 قائمة الألعاب', command: 'قسم 1' }
             ],
-            botIdKey
+            botIdKey,
+            chatScopeKey: 'game_ttt'
         });
     } else {
         const numEmojis = ['1️⃣','2️⃣','3️⃣','4️⃣','5️⃣','6️⃣','7️⃣','8️⃣','9️⃣'];
@@ -78,7 +79,8 @@ async function sendBoard(conn, id, board, m, mode, result = null) {
         await sendCommandPoll(conn, id, {
             title: '❌⭕ اضغط على المربع اللي عايز تلعب فيه:',
             options: moveOptions,
-            botIdKey
+            botIdKey,
+            chatScopeKey: 'game_ttt'
         });
     }
 }
@@ -168,6 +170,7 @@ const handler = async (m, conn) => {
 
         if (game.timeout) clearTimeout(game.timeout);
         delete conn.gameSolo[id];
+        await closePollsByScope(conn, id, getConnBotIdKey(conn), 'game_ttt');
         await waitAndReact(conn, id, m);
         await conn.sendMessage(id, { text: shadowTheme.success('تم إلغاء لعبة XO بنجاح! 🚫') }, { quoted: m });
         return true;
@@ -252,7 +255,10 @@ const handler = async (m, conn) => {
                 { label: '✋ انضمام للتحدي الآن', command: 'انضمام' },
                 { label: '🏳️ إلغاء الغرفة', command: 'الغاء اكس او' }
             ],
-            botIdKey: getConnBotIdKey(conn)
+            botIdKey: getConnBotIdKey(conn),
+            deleteOnVote: false,
+            closeOnCommands: ['الغاء اكس او'],
+            chatScopeKey: 'game_ttt'
         });
         return true;
     }

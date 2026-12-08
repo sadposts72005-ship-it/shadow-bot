@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { modifyUserPoints } from '../core/points.js';
-import { sendCommandPoll, getConnBotIdKey } from '../core/polls.js';
+import { sendCommandPoll, closePollsByScope, getConnBotIdKey } from '../core/polls.js';
 
 // ⏱️ دالة التأخير المخصصة
 const gameDelay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -168,7 +168,8 @@ const puzzleHandler = {
                     { label: '💡 تلميح بازل', command: 'تلميح بازل' },
                     { label: '🛑 إلغاء بازل', command: 'الغاء بازل' }
                 ],
-                botIdKey: getConnBotIdKey(client)
+                botIdKey: getConnBotIdKey(client),
+                chatScopeKey: 'game_puzzle'
             });
         }
 
@@ -183,6 +184,7 @@ const puzzleHandler = {
                 return client.sendMessage(from, { text: "❌ معلش يا فنان.. اللي شغل اللعبة بس هو اللي يقدر يلغيها! 🤫" }, { quoted: m });
             }
             puzzleGames.delete(from);
+            await closePollsByScope(client, from, getConnBotIdKey(client), 'game_puzzle');
 
             await client.sendMessage(from, { react: { text: "🛑", key: m.key } }).catch(() => {});
             return await client.sendMessage(from, { text: "🛑 تم إلغاء جيم البازل بنجاح بناءً على طلبكم. نراكم في تحدي آخر! 🧩" }, { quoted: m });
@@ -264,6 +266,7 @@ const puzzleHandler = {
 
                 if (currentStatus === winningStatus) {
                     puzzleGames.delete(from);
+            await closePollsByScope(client, from, getConnBotIdKey(client), 'game_puzzle');
 
                     // إضافة 500 نقطة للفائز وتسجيلها فوراً في البروفايل
                     modifyUserPoints(sender, 500, m.pushName);
@@ -281,7 +284,8 @@ const puzzleHandler = {
                             { label: '🔄 بازل جديدة', command: 'بازل' },
                             { label: '🎮 قائمة الألعاب', command: 'قسم 1' }
                         ],
-                        botIdKey: getConnBotIdKey(client)
+                        botIdKey: getConnBotIdKey(client),
+                        chatScopeKey: 'game_puzzle'
                     });
                 } else {
                     let updateMsg = `🧩 *الحركة رقم: ${game.moves}*\n`;
@@ -305,7 +309,8 @@ const puzzleHandler = {
                             { label: '💡 تلميح بازل', command: 'تلميح بازل' },
                             { label: '🛑 إلغاء بازل', command: 'الغاء بازل' }
                         ],
-                        botIdKey: getConnBotIdKey(client)
+                        botIdKey: getConnBotIdKey(client),
+                        chatScopeKey: 'game_puzzle'
                     });
                 }
             }

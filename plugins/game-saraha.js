@@ -1,7 +1,7 @@
 // plugins/game-saraha.js
 import fs from 'fs';
 import path from 'path';
-import { sendCommandPoll, getConnBotIdKey } from '../core/polls.js';
+import { sendCommandPoll, closePollsByScope, getConnBotIdKey } from '../core/polls.js';
 
 // 📂 إعداد مسار قاعدة البيانات المحلية
 const dbPath = path.join(process.cwd(), 'scramble_db.json');
@@ -634,6 +634,7 @@ function getPushName(mek, conn, jid) {
 // دالة معالجة وفرز نتائج التصويت النهائي
 async function handleVoteResolution(id, conn, v) {
     if (!conn.sarahaGames) conn.sarahaGames = {};
+    await closePollsByScope(conn, id, getConnBotIdKey(conn), 'game_saraha_vote');
     let totalYes = v.yesVotes.length;
     let totalNo = v.noVotes.length;
     let candNum = v.candidate.split('@')[0];
@@ -875,6 +876,8 @@ const gameSaraha = async (mek, { conn }) => {
                 if (conn.sarahaGames[id].turnTimeout) clearTimeout(conn.sarahaGames[id].turnTimeout);
                 if (conn.sarahaGames[id].voteTimeout) clearTimeout(conn.sarahaGames[id].voteTimeout);
                 delete conn.sarahaGames[id];
+                await closePollsByScope(conn, rawId, getConnBotIdKey(conn), 'game_saraha');
+                await closePollsByScope(conn, rawId, getConnBotIdKey(conn), 'game_saraha_vote');
                 await triggerEffects();
                 await conn.sendMessage(rawId, { text: '🛑 تم إيقاف لعبة الصراحة وإلغاء الجلسة الحالية بنجاح.' }, { quoted: mek });
                 return true;
@@ -959,7 +962,10 @@ const gameSaraha = async (mek, { conn }) => {
                     { label: '🛑 إيقاف صراحة', command: 'قف صراحه' },
                     { label: '📖 شرح لعبة صراحة', command: 'كيف لعب صراحه' }
                 ],
-                botIdKey: getConnBotIdKey(conn)
+                botIdKey: getConnBotIdKey(conn),
+                deleteOnVote: false,
+                closeOnCommands: ['قف صراحه'],
+                chatScopeKey: 'game_saraha'
             });
             return true;
         }
@@ -1031,7 +1037,9 @@ const gameSaraha = async (mek, { conn }) => {
                     { label: '✅ نعم أوافق على انضمامه', command: 'نعم' },
                     { label: '❌ لا أرفض انضمامه', command: 'لا' }
                 ],
-                botIdKey: getConnBotIdKey(conn)
+                botIdKey: getConnBotIdKey(conn),
+                deleteOnVote: false,
+                chatScopeKey: 'game_saraha_vote'
             });
 
             game.voteTimeout = setTimeout(async () => {
@@ -1064,6 +1072,7 @@ const gameSaraha = async (mek, { conn }) => {
 
             if (game.lobbyTimeout) clearTimeout(game.lobbyTimeout);
             game.status = 'playing';
+            await closePollsByScope(conn, rawId, getConnBotIdKey(conn), 'game_saraha');
 
             let modeText = game.players.length === 1 ? 'الوضع الفردي (التسلي التلقائي)' : 'الوضع الجماعي المشتعل';
             await triggerEffects();

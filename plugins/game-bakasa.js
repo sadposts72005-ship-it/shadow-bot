@@ -1,5 +1,5 @@
 import { modifyUserPoints, getUserPoints, getCleanNumber, cleanUserJid } from '../core/points.js';
-import { sendCommandPoll, getConnBotIdKey } from '../core/polls.js';
+import { sendCommandPoll, closePollsByScope, getConnBotIdKey } from '../core/polls.js';
 
 // 📦 قاعدة بيانات الكلمات (500 كلمة مقسمة على 10 أقسام)
 const categories = {
@@ -198,7 +198,8 @@ const handler = async (mek, currentConn) => {
         return sendCommandPoll(currentConn, from, {
             title: '🕵️‍♂️ اختر قسم لعبة بكاسة:',
             options: catOptions,
-            botIdKey: getConnBotIdKey(currentConn)
+            botIdKey: getConnBotIdKey(currentConn),
+            chatScopeKey: 'game_bakasa'
         });
     }
 
@@ -225,7 +226,10 @@ const handler = async (mek, currentConn) => {
                     { label: '🚀 ابدأ الجيم (بعد 3 لاعبين)', command: 'ابدأ' },
                     { label: '🛑 إيقاف بكاسة', command: 'بكاسة قف' }
                 ],
-                botIdKey: getConnBotIdKey(currentConn)
+                botIdKey: getConnBotIdKey(currentConn),
+                deleteOnVote: false,
+                closeOnCommands: ['بكاسة قف'],
+                chatScopeKey: 'game_bakasa'
             });
         }
     }
@@ -358,7 +362,10 @@ const handler = async (mek, currentConn) => {
         await sendCommandPoll(currentConn, from, {
             title: '🗳️ التصويت على الحرامي أو إنهاء النقاش:',
             options: votePollOpts,
-            botIdKey: getConnBotIdKey(currentConn)
+            botIdKey: getConnBotIdKey(currentConn),
+            deleteOnVote: false,
+            closeOnCommands: ['بكاسة قف'],
+            chatScopeKey: 'game_bakasa'
         });
 
         // إرسال الكلمات السرية في الخاص
@@ -502,7 +509,9 @@ const handler = async (mek, currentConn) => {
         return sendCommandPoll(currentConn, from, {
             title: '🕵️‍♂️ يا حرامي — اضغط على تخمينك للكلمة:',
             options: guessOpts,
-            botIdKey: getConnBotIdKey(currentConn)
+            botIdKey: getConnBotIdKey(currentConn),
+            deleteOnVote: false,
+            chatScopeKey: 'game_bakasa'
         });
     }
 
@@ -541,6 +550,7 @@ const handler = async (mek, currentConn) => {
 
         let thiefTotal = getUserPoints(game.thief);
         game.status = 'finished';
+        await closePollsByScope(currentConn, from, getConnBotIdKey(currentConn), 'game_bakasa');
 
         // عرض لوحة نتائج ونقاط الجولة الكاملة لجميع اللاعبين
         let finalBoard = `${thiefResultText}\n\n` +
@@ -595,6 +605,7 @@ const handler = async (mek, currentConn) => {
         game.nextPlayers = [];
         game.votes = {};
         game.category = 'all';
+        await closePollsByScope(currentConn, from, getConnBotIdKey(currentConn), 'game_bakasa');
         return currentConn.sendMessage(from, { text: '🛑 تم إيقاف وإلغاء لعبة بكاسة وتصفير الروم بنجاح.' }, { quoted: mek });
     }
 };

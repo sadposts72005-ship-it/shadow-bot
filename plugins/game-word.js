@@ -2,7 +2,7 @@
 import { shadowTheme as theme } from '../core/theme.js';                               
 import fs from 'fs';
 import path from 'path';
-import { sendCommandPoll, getConnBotIdKey } from '../core/polls.js';
+import { sendCommandPoll, closePollsByScope, getConnBotIdKey } from '../core/polls.js';
 
 // 📂 إعداد ملف التخزين المحلي الخاص باللعبة لضمان عدم ضياع النقاط
 const dbPath = path.join(process.cwd(), 'scramble_db.json');
@@ -182,6 +182,7 @@ const handler = async (m, conn) => {
         category: wordCategory,
         timer: setTimeout(async () => {
             if (conn.scramble[cleanId]) {
+                await closePollsByScope(conn, id, getConnBotIdKey(conn), 'game_word');
                 await conn.sendMessage(id, { text: theme.build([
                     { type: 'title', text: '⏰ انـتـهى الـوقـت' },
                     { type: 'subtitle', text: 'محدش عرف يجمع الكلمة صح في خلال دقيقتين! 😴' },
@@ -214,7 +215,8 @@ const handler = async (m, conn) => {
             { label: '❌ إلغاء رتب', command: 'الغاء رتب' },
             { label: '📖 كيف تلعب رتب', command: 'كيف لعب رتب' }
         ],
-        botIdKey: getConnBotIdKey(conn)
+        botIdKey: getConnBotIdKey(conn),
+        chatScopeKey: 'game_word'
     });
 };
 

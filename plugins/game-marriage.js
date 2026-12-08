@@ -137,7 +137,8 @@ export async function handleMarriageCommand(mek, conn, from, isRealGroup, sender
                 { label: '💍 زواج عشوائي جديد', command: 'زواج' },
                 { label: '🎮 قائمة الألعاب', command: 'قسم 1' }
             ],
-            botIdKey: getConnBotIdKey(conn)
+            botIdKey: getConnBotIdKey(conn),
+            chatScopeKey: 'game_marriage'
         });
 
         return true;

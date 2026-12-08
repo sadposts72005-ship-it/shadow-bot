@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { execFile } from 'child_process';
 import { downloadContentFromMessage } from '@whiskeysockets/baileys';
-import { sendCommandPoll, getConnBotIdKey } from '../core/polls.js';
+import { sendCommandPoll, closePollsByScope, getConnBotIdKey } from '../core/polls.js';
 
 // ⏱️ دالة تأخير لمنع الحظر ومحاكاة الكتابة الطبيعية للإنسان
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -160,6 +160,7 @@ const handler = async (m, conn) => {
                         `🗣️ *الإفيه في المقطع:* "${expiredMovie.quote}"\n\n` +
                         `اكتب *"افلام"* لبدء جولة جديدة وتحدي جديد! 🎮🍿`;
                     
+                    await closePollsByScope(conn, id, getConnBotIdKey(conn), 'game_movies');
                     await conn.sendMessage(id, { text: timeoutText }).catch(() => {});
                     delete conn.movies[cleanId];
                 }
@@ -212,7 +213,8 @@ const handler = async (m, conn) => {
                 { label: '❌ إلغاء افلام', command: 'الغاء افلام' },
                 { label: '📖 شرح لعبة افلام', command: 'شرح لعبة افلام' }
             ],
-            botIdKey: getConnBotIdKey(conn)
+            botIdKey: getConnBotIdKey(conn),
+            chatScopeKey: 'game_movies'
         });
         return true;
     }

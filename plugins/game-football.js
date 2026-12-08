@@ -2,7 +2,7 @@
 import fs from 'fs';
 import path from 'path';
 import { modifyUserPoints } from '../core/points.js';
-import { sendCommandPoll, getConnBotIdKey } from '../core/polls.js';
+import { sendCommandPoll, closePollsByScope, getConnBotIdKey } from '../core/polls.js';
 
 // 📂 إعداد ملف التخزين المحلي الخاص باللعبة لضمان عدم ضياع النقاط
 const dbPath = path.join(process.cwd(), 'scramble_db.json');
@@ -155,6 +155,7 @@ const handler = async (m, conn) => {
             timeout: setTimeout(async () => {
                 if (conn.football[id] && conn.football[id].msgId === sentMsg.key.id) {
                     delete conn.football[id];
+                    await closePollsByScope(conn, id, getConnBotIdKey(conn), 'game_football');
                     await delay(2500);
                     await conn.sendMessage(id, { text: `⏱️ *انتهى الوقت!* مرّت دقيقتان ولم يقم أحد بالإجابة الصحيحة.\n⚽ الإجابة الصحيحة كانت: *${randomQuestion.a}*` });
                 }
@@ -168,7 +169,8 @@ const handler = async (m, conn) => {
                 { label: '❌ إلغاء كوره', command: 'الغاء كوره' },
                 { label: '📖 كيف تلعب كوره', command: 'كيف لعب كوره' }
             ],
-            botIdKey: getConnBotIdKey(conn)
+            botIdKey: getConnBotIdKey(conn),
+            chatScopeKey: 'game_football'
         });
         return true;
     }
@@ -193,6 +195,7 @@ const handler = async (m, conn) => {
 
         if (conn.football[id].timeout) clearTimeout(conn.football[id].timeout);
         delete conn.football[id];
+        await closePollsByScope(conn, id, getConnBotIdKey(conn), 'game_football');
         await conn.sendMessage(id, { text: `🚫 تم إلغاء السؤال الحالي بنجاح.` }, { quoted: m });
         return true;
     }

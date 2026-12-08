@@ -585,7 +585,8 @@ const handler = async (m, conn, targetSection = null) => {
                 title: pollSpec.title,
                 options: pollSpec.options,
                 quoted: m,
-                botIdKey
+                botIdKey,
+                chatScopeKey: 'menu'
             });
             if (!sentPoll) {
                 await conn.sendMessage(from, { text: menuText }, { quoted: m }).catch(() => {});
@@ -600,7 +601,8 @@ const handler = async (m, conn, targetSection = null) => {
                 title: pollSpec.title,
                 options: pollSpec.options,
                 backOption: pollSpec.backOption || null,
-                botIdKey
+                botIdKey,
+                chatScopeKey: 'menu'
             });
         }
     } catch (err) {
