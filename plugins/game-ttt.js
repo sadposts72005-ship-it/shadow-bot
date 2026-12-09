@@ -1,7 +1,7 @@
 // plugins/game-ttt.js
 import { shadowTheme } from '../core/theme.js';
 import { modifyUserPoints } from '../core/points.js';
-import { sendCommandPoll, closePollsByScope, getConnBotIdKey } from '../core/polls.js';
+import { sendCommandPoll, closePollsByScope, getConnBotIdKey, cleanPhoneNum } from '../core/polls.js';
 
 // دالة للتأخير المخصص
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -13,8 +13,53 @@ async function waitAndReact(conn, id, m) {
     await delay(2500);
 }
 
+function collectSenderAliases(m, fallbackSender = null) {
+    const raw = [
+        m?._pollVoterJid,
+        m?.key?.participant,
+        m?.key?.participantAlt,
+        m?.key?.remoteJidAlt,
+        m?.sender,
+        fallbackSender
+    ].filter(Boolean);
+    const out = new Set();
+    for (const item of raw) {
+        const str = String(item).trim();
+        if (!str) continue;
+        out.add(str);
+        if (str.endsWith('@lid')) {
+            out.add(str.replace('@lid', '@s.whatsapp.net'));
+        }
+    }
+    return Array.from(out);
+}
+
+function isSameAliasSet(storedAliases, incomingAliases) {
+    const aList = Array.isArray(storedAliases) ? storedAliases : (storedAliases ? [storedAliases] : []);
+    const bList = Array.isArray(incomingAliases) ? incomingAliases : (incomingAliases ? [incomingAliases] : []);
+    if (aList.length === 0 || bList.length === 0) return false;
+    const bStr = new Set(bList.map(x => String(x).toLowerCase()));
+    const bNums = new Set(bList.map(cleanPhoneNum).filter(Boolean));
+    for (const a of aList) {
+        if (!a) continue;
+        if (bStr.has(String(a).toLowerCase())) return true;
+        const num = cleanPhoneNum(a);
+        if (num && bNums.has(num)) return true;
+    }
+    return false;
+}
+
+function getTurnAllowedVoters(game) {
+    if (!game) return null;
+    const turn = game.turn === 'p2' ? 'p2' : 'p1';
+    const aliases = game.playerAliases?.[turn];
+    if (Array.isArray(aliases) && aliases.length > 0) return aliases;
+    const direct = game.players?.[turn];
+    return direct && direct !== 'bot' ? [direct] : null;
+}
+
 // 🛠️ دالة رسم الساحة وإرسالها بالثيم
-async function sendBoard(conn, id, board, m, mode, result = null) {
+async function sendBoard(conn, id, board, m, mode, result = null, allowedVoters = null) {
     let render = board.map((v, i) => v ? v : ['1️⃣','2️⃣','3️⃣','4️⃣','5️⃣','6️⃣','7️⃣','8️⃣','9️⃣'][i]);
 
     let boardStr = `${render.slice(0, 3).join(' ')}\n` +
@@ -52,8 +97,8 @@ async function sendBoard(conn, id, board, m, mode, result = null) {
     }
 
     const botIdKey = getConnBotIdKey(conn);
+    await conn.sendMessage(id, { text: shadowTheme.build(sections) }, { quoted: m });
     if (result) {
-        await conn.sendMessage(id, { text: shadowTheme.build(sections) }, { quoted: m });
         await delay(500);
         await sendCommandPoll(conn, id, {
             title: '🎮 انتهت جولة XO — ماذا تريد الآن؟',
@@ -74,12 +119,12 @@ async function sendBoard(conn, id, board, m, mode, result = null) {
             }
         });
         moveOptions.push({ label: '🏳️ إلغاء لعبة XO', command: 'الغاء اكس او' });
-        await conn.sendMessage(id, { text: boardStr }, { quoted: m });
         await delay(400);
         await sendCommandPoll(conn, id, {
             title: '❌⭕ اضغط على المربع اللي عايز تلعب فيه:',
             options: moveOptions,
             botIdKey,
+            allowedVoters,
             chatScopeKey: 'game_ttt'
         });
     }
@@ -162,7 +207,10 @@ const handler = async (m, conn) => {
         }
 
         let game = conn.gameSolo[id];
-        if (game.mode === 'pvp' && sender !== game.players.p1 && sender !== game.players.p2) {
+        const callerAliases = collectSenderAliases(m, sender);
+        const isP1 = isSameAliasSet(game.playerAliases?.p1 || game.players?.p1, callerAliases);
+        const isP2 = isSameAliasSet(game.playerAliases?.p2 || game.players?.p2, callerAliases);
+        if (game.mode === 'pvp' && (game.players?.p1 || game.players?.p2) && !isP1 && !isP2) {
             await waitAndReact(conn, id, m);
             await conn.sendMessage(id, { text: shadowTheme.error('❌ عذراً، اللاعبين داخل الجيم فقط هم من يمكنهم إلغاء اللعبة!') }, { quoted: m });
             return true;
@@ -184,11 +232,13 @@ const handler = async (m, conn) => {
             return true;
         }
 
+        const p1Aliases = collectSenderAliases(m, sender);
         conn.gameSolo[id] = {
             board: Array(9).fill(null),
             mode: 'bot',
             turn: 'p1',
             players: { p1: sender, p2: 'bot' },
+            playerAliases: { p1: p1Aliases, p2: [] },
             timeout: null
         };
 
@@ -205,7 +255,7 @@ const handler = async (m, conn) => {
         
         // ⏱️ التأخير المطلوب هنا للفصل بين الرسالتين بثانيتين ونصف
         await delay(2500); 
-        await sendBoard(conn, id, conn.gameSolo[id].board, m, 'bot');
+        await sendBoard(conn, id, conn.gameSolo[id].board, m, 'bot', null, getTurnAllowedVoters(conn.gameSolo[id]));
         return true;
     }
 
@@ -228,6 +278,7 @@ const handler = async (m, conn) => {
             mode: 'pvp',
             turn: 'p1',
             players: { p1: null, p2: null },
+            playerAliases: { p1: [], p2: [] },
             timeout: null
         };
 
@@ -235,6 +286,7 @@ const handler = async (m, conn) => {
             if (conn.gameSolo[id] && (!conn.gameSolo[id].players.p1 || !conn.gameSolo[id].players.p2)) {
                 await conn.sendMessage(id, { text: shadowTheme.warning('⏱️ انتهى وقت انتظار اللاعبين لانطلاق التحدي! تم إلغاء الغرفة.') });
                 delete conn.gameSolo[id];
+                await closePollsByScope(conn, id, getConnBotIdKey(conn), 'game_ttt');
             }
         }, 45000);
 
@@ -274,22 +326,26 @@ handler.before = async (m, conn) => {
 
     let rawSender = m.key.participant || m.key.remoteJid || m.sender;
     let sender = rawSender.endsWith('@lid') ? rawSender.replace('@lid', '@s.whatsapp.net') : rawSender;
+    const senderAliases = collectSenderAliases(m, sender);
 
     // 🌟 نظام الانضمام بدون إظهار الـ ID
     if (text === 'انضمام' && game.mode === 'pvp') {
+        game.playerAliases = game.playerAliases || { p1: [], p2: [] };
         if (!game.players.p1) {
             game.players.p1 = sender;
+            game.playerAliases.p1 = senderAliases;
             await waitAndReact(conn, id, m);
             await conn.sendMessage(id, { text: shadowTheme.success(`✅ انضم اللاعب الأول بنجاح (❌) برقمك الثمين وجاري انتظار الخصم...`), mentions: [sender] }, { quoted: m });
             return true;
         }
         if (game.players.p1 && !game.players.p2) {
-            if (game.players.p1 === sender) {
+            if (isSameAliasSet(game.playerAliases.p1.length ? game.playerAliases.p1 : game.players.p1, senderAliases)) {
                 await waitAndReact(conn, id, m);
                 await conn.sendMessage(id, { text: shadowTheme.error('❌ أنت مسجل كاللاعب الأول بالفعل! انتظر خصمك.') }, { quoted: m });
                 return true;
             }
             game.players.p2 = sender;
+            game.playerAliases.p2 = senderAliases;
 
             if (game.timeout) clearTimeout(game.timeout);
 
@@ -297,6 +353,7 @@ handler.before = async (m, conn) => {
                 if (conn.gameSolo[id]) {
                     await conn.sendMessage(id, { text: shadowTheme.warning('⏱️ انتهى وقت الحركة (30 ثانية)! تم إلغاء اللعبة.') });
                     delete conn.gameSolo[id];
+                    await closePollsByScope(conn, id, getConnBotIdKey(conn), 'game_ttt');
                 }
             }, 30000);
 
@@ -314,7 +371,7 @@ handler.before = async (m, conn) => {
             
             // ⏱️ التأخير المطلوب هنا للفصل بين الرسالتين عند اكتمال غرفة التحدي
             await delay(2500);
-            await sendBoard(conn, id, game.board, m, 'pvp');
+            await sendBoard(conn, id, game.board, m, 'pvp', null, getTurnAllowedVoters(game));
             return true;
         }
         if (game.players.p1 && game.players.p2) {
@@ -330,7 +387,9 @@ handler.before = async (m, conn) => {
 
     // التأكد من اكتمال المعطيات
     if (game.mode === 'pvp' && (!game.players.p1 || !game.players.p2)) return false;
-    if (sender !== game.players.p1 && sender !== game.players.p2) return false;
+    const isP1 = isSameAliasSet(game.playerAliases?.p1?.length ? game.playerAliases.p1 : game.players.p1, senderAliases);
+    const isP2 = isSameAliasSet(game.playerAliases?.p2?.length ? game.playerAliases.p2 : game.players.p2, senderAliases);
+    if (!isP1 && !isP2) return false;
 
     if (game.board[pos] !== null) {
         await waitAndReact(conn, id, m);
@@ -338,7 +397,7 @@ handler.before = async (m, conn) => {
         return true;
     }
 
-    if ((game.turn === 'p1' && sender !== game.players.p1) || (game.turn === 'p2' && sender !== game.players.p2)) {
+    if ((game.turn === 'p1' && !isP1) || (game.turn === 'p2' && !isP2)) {
         await waitAndReact(conn, id, m);
         await conn.sendMessage(id, { text: shadowTheme.warning('مش دورك! انتظر حركتك المحددة.') }, { quoted: m });
         return true;
@@ -381,7 +440,7 @@ handler.before = async (m, conn) => {
             }
         }
         await waitAndReact(conn, id, m);
-        await sendBoard(conn, id, game.board, m, 'bot', result);
+        await sendBoard(conn, id, game.board, m, 'bot', result, result ? null : getTurnAllowedVoters(game));
 
         if (result) {
             delete conn.gameSolo[id];
@@ -390,12 +449,13 @@ handler.before = async (m, conn) => {
         // نمط الأشخاص - تحويل الدور للخصم الآخر
         game.turn = game.turn === 'p1' ? 'p2' : 'p1';
         await waitAndReact(conn, id, m);
-        await sendBoard(conn, id, game.board, m, 'pvp');
+        await sendBoard(conn, id, game.board, m, 'pvp', null, getTurnAllowedVoters(game));
 
         game.timeout = setTimeout(async () => {
             if (conn.gameSolo[id]) {
                 await conn.sendMessage(id, { text: shadowTheme.warning('⏱️ انتهى وقت اللعب (30 ثانية)! تم إلغاء اللعبة لعدم الاستجابة.') });
                 delete conn.gameSolo[id];
+                await closePollsByScope(conn, id, getConnBotIdKey(conn), 'game_ttt');
             }
         }, 30000);
     }

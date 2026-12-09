@@ -63,6 +63,94 @@ export function cleanPhoneNum(jid) {
     return String(jid || '').split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
 }
 
+function loadLidMapSafe() {
+    try {
+        const dbPath = path.join(process.cwd(), 'scramble_db.json');
+        if (!fs.existsSync(dbPath)) return {};
+        const parsed = JSON.parse(fs.readFileSync(dbPath, 'utf8'));
+        return parsed?.lidMap && typeof parsed.lidMap === 'object' ? parsed.lidMap : {};
+    } catch (_) {
+        return {};
+    }
+}
+
+function buildIdentityTokens(candidates = [], lidMap = {}) {
+    const tokens = new Set();
+    const list = Array.isArray(candidates) ? candidates : [candidates];
+    const addNumWithVariants = (num) => {
+        if (!num) return;
+        tokens.add(num);
+        if (num.startsWith('01') && num.length === 11) tokens.add(`20${num.slice(1)}`);
+        if (num.startsWith('201') && num.length === 12) tokens.add(`0${num.slice(2)}`);
+    };
+
+    for (const raw of list) {
+        if (!raw) continue;
+        const str = String(raw).trim();
+        if (!str) continue;
+        if (str.includes('@')) {
+            try { tokens.add(jidNormalizedUser(str).toLowerCase()); } catch (_) { tokens.add(str.toLowerCase()); }
+        }
+        const digits = cleanPhoneNum(str);
+        if (!digits) continue;
+        addNumWithVariants(digits);
+
+        const mapped = lidMap?.[digits];
+        if (mapped) {
+            addNumWithVariants(cleanPhoneNum(mapped));
+        }
+        for (const [k, v] of Object.entries(lidMap || {})) {
+            if (cleanPhoneNum(v) === digits) {
+                addNumWithVariants(cleanPhoneNum(k));
+            }
+        }
+    }
+    return tokens;
+}
+
+async function enrichAllowedVoters(conn, allowedVoters) {
+    if (!allowedVoters) return null;
+    const rawList = (Array.isArray(allowedVoters) ? allowedVoters : [allowedVoters])
+        .map(v => String(v || '').trim())
+        .filter(Boolean);
+    if (rawList.length === 0) return null;
+
+    const out = new Set();
+    const lidMapping = conn?.signalRepository?.lidMapping;
+    for (const item of rawList) {
+        out.add(item);
+        if (item.includes('@')) {
+            try { out.add(jidNormalizedUser(item)); } catch (_) {}
+        }
+        if (lidMapping && item.includes('@')) {
+            try {
+                if (item.endsWith('@lid') && typeof lidMapping.getPNForLID === 'function') {
+                    const pn = await lidMapping.getPNForLID(item);
+                    if (pn) out.add(jidNormalizedUser(pn));
+                } else if (item.endsWith('@s.whatsapp.net') && typeof lidMapping.getLIDForPN === 'function') {
+                    const lid = await lidMapping.getLIDForPN(item);
+                    if (lid) out.add(jidNormalizedUser(lid));
+                }
+            } catch (_) {}
+        }
+    }
+    return Array.from(out);
+}
+
+function isVoterAllowed(record, incomingCandidates = []) {
+    if (!Array.isArray(record?.allowedVoters) || record.allowedVoters.length === 0) {
+        return true;
+    }
+    const lidMap = loadLidMapSafe();
+    const allowedTokens = buildIdentityTokens(record.allowedVoters, lidMap);
+    if (allowedTokens.size === 0) return true;
+    const voterTokens = buildIdentityTokens(incomingCandidates, lidMap);
+    for (const tok of voterTokens) {
+        if (allowedTokens.has(tok)) return true;
+    }
+    return false;
+}
+
 export function getConnBotIdKey(conn) {
     if (!conn) return 'main_bot';
     if (conn.isSubBot || conn.subBotPhone || conn.subBotConfig) {
@@ -148,6 +236,7 @@ export async function sendCommandPoll(conn, jid, {
     botIdKey = null,
     deleteOnVote = true,
     closeOnCommands = [],
+    allowedVoters = null,
     batchId = null,
     chatScopeKey = null,
     _skipScopeCleanup = false
@@ -225,12 +314,15 @@ export async function sendCommandPoll(conn, jid, {
         creationKey.participant = sentMsg.key.participant;
     }
 
+    const resolvedAllowedVoters = await enrichAllowedVoters(conn, allowedVoters);
+
     const record = {
         pollMsgId,
         batchId: batchId || pollMsgId,
         chatScopeKey: chatScopeKey || null,
         deleteOnVote: deleteOnVote !== false,
         closeOnCommands: Array.isArray(closeOnCommands) ? closeOnCommands : [],
+        allowedVoters: resolvedAllowedVoters,
         creationKey,
         botIdKey: resolvedBotIdKey,
         chatJid: jid,
@@ -257,6 +349,7 @@ export async function sendCommandPollPages(conn, jid, {
     backOption = null,
     deleteOnVote = true,
     closeOnCommands = [],
+    allowedVoters = null,
     chatScopeKey = null
 } = {}) {
     if (!Array.isArray(options) || options.length === 0) return [];
@@ -276,6 +369,7 @@ export async function sendCommandPollPages(conn, jid, {
             botIdKey: resolvedBotIdKey,
             deleteOnVote,
             closeOnCommands,
+            allowedVoters,
             batchId,
             chatScopeKey,
             _skipScopeCleanup: true
@@ -300,6 +394,7 @@ export async function sendCommandPollPages(conn, jid, {
             botIdKey: resolvedBotIdKey,
             deleteOnVote,
             closeOnCommands,
+            allowedVoters,
             batchId,
             chatScopeKey,
             _skipScopeCleanup: true
@@ -418,6 +513,21 @@ export function decryptIncomingPollVote(mek, conn, botIdKey = null) {
     const selectedOptions = Array.isArray(decryptedVote.selectedOptions) ? decryptedVote.selectedOptions : [];
     if (selectedOptions.length === 0) {
         // قام المستخدم بإلغاء تحديد اختياره فقط بدون اختيار أمر جديد
+        return { ignored: true };
+    }
+
+    const voterCheckCandidates = [
+        matchedVoterJid,
+        mek.key?.participant,
+        mek.key?.participantAlt,
+        mek.key?.remoteJidAlt,
+        ...(!mek.key?.remoteJid?.endsWith('@g.us')
+            ? (mek.key?.fromMe ? [mePn, meLid] : [mek.key?.remoteJid])
+            : [])
+    ].filter(Boolean);
+
+    if (!isVoterAllowed(record, voterCheckCandidates)) {
+        // تجاهل تصويت غير صاحب الدور دون إغلاق أو مسح الاستطلاع
         return { ignored: true };
     }
 
