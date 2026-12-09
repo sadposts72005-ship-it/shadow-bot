@@ -491,8 +491,8 @@ async function handleTelegramMessage(token, msg) {
             if (isBotPhoneChoice) {
                 adminPhone = cleanPhoneNumber(installSession.targetPhone) || installSession.targetPhone;
             } else {
-                const cleanInput = cleanPhoneNumber(text.replace(/[^0-9]/g, ''));
-                if (cleanInput && cleanInput.length >= 10 && cleanInput.length <= 13) {
+                const cleanInput = cleanPhoneNumber(text);
+                if (cleanInput && cleanInput.length >= 10 && cleanInput.length <= 15) {
                     adminPhone = cleanInput;
                 }
             }

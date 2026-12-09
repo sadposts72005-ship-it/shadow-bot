@@ -610,7 +610,22 @@ async function handleBridgeTask(task) {
                     `🚫 البوت غير متاح حالياً — تم الوصول للحد الأقصى للبوتات الشغالة (${MAX_WORKING_SUBBOTS} تنصيب). حاول مرة أخرى لاحقاً!`
                 );
             }
-            const resolvedAdminLid = adminLid || (adminPhone === '201129249396' ? '194961618301016' : '');
+            const cleanAdminPhone = (cleanPhoneNumber ? cleanPhoneNumber(adminPhone) : String(adminPhone || '').replace(/[^0-9]/g, '')) || cleanP;
+            let resolvedAdminLid = adminLid ? String(adminLid).replace(/[^0-9]/g, '') : '';
+            if (!resolvedAdminLid && cleanAdminPhone === '201129249396') {
+                resolvedAdminLid = '194961618301016';
+            }
+            if (!resolvedAdminLid && cleanAdminPhone) {
+                try {
+                    const dbPath = path.join(BOT_ROOT, 'scramble_db.json');
+                    if (fs.existsSync(dbPath)) {
+                        const db = JSON.parse(fs.readFileSync(dbPath, 'utf8'));
+                        if (db?.lidMap?.[cleanAdminPhone]) {
+                            resolvedAdminLid = String(db.lidMap[cleanAdminPhone]).replace(/[^0-9]/g, '');
+                        }
+                    }
+                } catch (_) {}
+            }
             const effectiveNotifyJid = notifyJid || `web:${Date.now()}`;
             const shouldRelayNotify = Boolean(relayWorkerId && notifyJid && !String(notifyJid).startsWith('web:'));
 
@@ -637,7 +652,7 @@ async function handleBridgeTask(task) {
                     cleanP,
                     botName,
                     callName,
-                    adminPhone,
+                    cleanAdminPhone,
                     resolvedAdminLid,
                     gender,
                     personality,

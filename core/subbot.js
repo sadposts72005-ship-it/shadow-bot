@@ -727,6 +727,128 @@ async function createSubBotSocket(phone, sessionDir) {
 }
 
 /**
+ * مزامنة وتثبيت الـ LID الخاص برقم الحج في إعدادات البوت الفرعي والسجل وقاعدة البيانات
+ */
+function syncResolvedAdminLid(cleanPhone, cleanAdmin, detectedLid, cfgObj, sessionDir, sock = null) {
+    const cLid = String(detectedLid || '').split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
+    const cAdmin = cleanPhoneNumber(cleanAdmin) || String(cleanAdmin || '').replace(/[^0-9]/g, '');
+    if (!cLid || !cfgObj) return '';
+
+    const adminLocal = (cAdmin.startsWith('201') && cAdmin.length === 12) ? ('01' + cAdmin.slice(2)) : '';
+    cfgObj.adminLid = cLid;
+    if (!Array.isArray(cfgObj.adminNumbers)) cfgObj.adminNumbers = [];
+    if (!Array.isArray(cfgObj.subMainHajjUsers)) cfgObj.subMainHajjUsers = [];
+    if (!Array.isArray(cfgObj.subHajjUsers)) cfgObj.subHajjUsers = [];
+
+    const toAdd = [cAdmin, adminLocal, cLid, `${cLid}@lid`, cAdmin ? `${cAdmin}@s.whatsapp.net` : ''].filter(Boolean);
+    for (const val of toAdd) {
+        if (!cfgObj.adminNumbers.includes(val)) cfgObj.adminNumbers.push(val);
+        if (!cfgObj.subMainHajjUsers.includes(val)) cfgObj.subMainHajjUsers.push(val);
+        if (!cfgObj.subHajjUsers.includes(val)) cfgObj.subHajjUsers.push(val);
+    }
+
+    if (sock) sock.subBotConfig = cfgObj;
+    const cleanP = cleanPhoneNumber(cleanPhone) || cleanPhone;
+    if (cleanP && activeSubBots.has(cleanP)) {
+        const active = activeSubBots.get(cleanP);
+        if (active) {
+            active.cfg = cfgObj;
+            if (active.sock) active.sock.subBotConfig = cfgObj;
+        }
+    }
+
+    if (sessionDir && fs.existsSync(sessionDir)) {
+        try { fs.writeFileSync(path.join(sessionDir, 'config.json'), JSON.stringify(cfgObj, null, 2), 'utf8'); } catch (_) {}
+    }
+
+    if (cleanP) {
+        try {
+            const reg = loadSubBotsRegistry() || {};
+            if (reg[cleanP]) {
+                reg[cleanP].adminPhone = cAdmin || reg[cleanP].adminPhone;
+                reg[cleanP].adminLid = cLid;
+                reg[cleanP].adminNumbers = cfgObj.adminNumbers;
+                reg[cleanP].subMainHajjUsers = cfgObj.subMainHajjUsers;
+                reg[cleanP].subHajjUsers = cfgObj.subHajjUsers;
+                saveSubBotsRegistry(reg);
+            }
+        } catch (_) {}
+    }
+
+    if (cAdmin && cLid) {
+        try {
+            const dbPath = path.join(BOT_ROOT, 'scramble_db.json');
+            if (fs.existsSync(dbPath)) {
+                const db = JSON.parse(fs.readFileSync(dbPath, 'utf8'));
+                if (!db.lidMap) db.lidMap = {};
+                if (db.lidMap[cAdmin] !== cLid || db.lidMap[cLid] !== cAdmin) {
+                    db.lidMap[cAdmin] = cLid;
+                    db.lidMap[cLid] = cAdmin;
+                    fs.writeFileSync(dbPath, JSON.stringify(db, null, 2), 'utf8');
+                }
+            }
+        } catch (_) {}
+    }
+
+    if (typeof global.onSubBotConfigUpdatedForBridge === 'function' && cleanP) {
+        try { global.onSubBotConfigUpdatedForBridge(cleanP, cfgObj, sessionDir); } catch (_) {}
+    }
+    return cLid;
+}
+
+/**
+ * استخراج الـ LID التلقائي لرقم الحج المخصص عبر قاعدة البيانات أو السوكيت (getLIDForPN / onWhatsApp)
+ */
+async function resolveAndSyncAdminLid(sock, cleanPhone, cfgObj, sessionDir, timeoutMs = 4000) {
+    try {
+        const cleanAdmin = cleanPhoneNumber(cfgObj?.adminPhone) || String(cfgObj?.adminPhone || '').replace(/[^0-9]/g, '');
+        if (!cleanAdmin) return '';
+        if (cfgObj?.adminLid) {
+            return syncResolvedAdminLid(cleanPhone, cleanAdmin, cfgObj.adminLid, cfgObj, sessionDir, sock);
+        }
+        if (cleanAdmin === '201129249396') {
+            return syncResolvedAdminLid(cleanPhone, cleanAdmin, '194961618301016', cfgObj, sessionDir, sock);
+        }
+
+        // 1. فحص سريع من lidMap المحلي
+        try {
+            const dbPath = path.join(BOT_ROOT, 'scramble_db.json');
+            if (fs.existsSync(dbPath)) {
+                const db = JSON.parse(fs.readFileSync(dbPath, 'utf8'));
+                if (db?.lidMap?.[cleanAdmin]) {
+                    return syncResolvedAdminLid(cleanPhone, cleanAdmin, db.lidMap[cleanAdmin], cfgObj, sessionDir, sock);
+                }
+            }
+        } catch (_) {}
+
+        if (!sock || cleanAdmin.length > 13) return '';
+
+        // 2. فحص signalRepository.lidMapping.getLIDForPN
+        try {
+            if (sock.signalRepository?.lidMapping?.getLIDForPN) {
+                const lidVal = await sock.signalRepository.lidMapping.getLIDForPN(`${cleanAdmin}@s.whatsapp.net`);
+                if (lidVal) {
+                    return syncResolvedAdminLid(cleanPhone, cleanAdmin, lidVal, cfgObj, sessionDir, sock);
+                }
+            }
+        } catch (_) {}
+
+        // 3. فحص مباشر من واتساب (sock.onWhatsApp) بمهلة محددة
+        if (typeof sock.onWhatsApp === 'function') {
+            const waCheck = await Promise.race([
+                sock.onWhatsApp(`${cleanAdmin}@s.whatsapp.net`).catch(() => null),
+                new Promise(resolve => setTimeout(() => resolve(null), timeoutMs))
+            ]);
+            const detected = waCheck?.[0]?.lid;
+            if (detected) {
+                return syncResolvedAdminLid(cleanPhone, cleanAdmin, detected, cfgObj, sessionDir, sock);
+            }
+        }
+    } catch (_) {}
+    return '';
+}
+
+/**
  * ربط مستمعات الرسائل والأحداث بالسوكيت النشط فوراً دون إغلاقه أو إعادة فتحه (سرعة فائقة 0ms)
  */
 export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, mainConn = null) {
@@ -735,17 +857,20 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
     sock.gender = cfg.gender || 'male';
     sock.personality = cfg.personality || 'respectful';
 
-    // ضمان تسجيل المالك ورقم الحج في قوائم المشرفين فور التحميل
+    // ضمان تسجيل المالك ورقم الحج في قوائم المشرفين والحج الأساسي للفرعي فور التحميل
     if (cfg) {
+        if (!cfg.subMainHajjUsers) cfg.subMainHajjUsers = [];
         if (!cfg.subHajjUsers) cfg.subHajjUsers = [];
         if (!cfg.adminNumbers) cfg.adminNumbers = [];
         if (!cfg.bannedUsers) cfg.bannedUsers = [];
         const cleanAdm = cleanPhoneNumber(cfg.adminPhone) || cfg.adminPhone;
         const admLocal = (cleanAdm && cleanAdm.startsWith('201') && cleanAdm.length === 12) ? ('01' + cleanAdm.slice(2)) : '';
         if (cleanAdm) {
+            if (!cfg.subMainHajjUsers.includes(cleanAdm)) cfg.subMainHajjUsers.push(cleanAdm);
             if (!cfg.subHajjUsers.includes(cleanAdm)) cfg.subHajjUsers.push(cleanAdm);
             if (!cfg.adminNumbers.includes(cleanAdm)) cfg.adminNumbers.push(cleanAdm);
             if (admLocal) {
+                if (!cfg.subMainHajjUsers.includes(admLocal)) cfg.subMainHajjUsers.push(admLocal);
                 if (!cfg.subHajjUsers.includes(admLocal)) cfg.subHajjUsers.push(admLocal);
                 if (!cfg.adminNumbers.includes(admLocal)) cfg.adminNumbers.push(admLocal);
             }
@@ -753,9 +878,14 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
         if (cfg.adminLid) {
             const cLid = String(cfg.adminLid).replace(/[^0-9]/g, '');
             if (cLid) {
+                if (!cfg.subMainHajjUsers.includes(cLid)) cfg.subMainHajjUsers.push(cLid);
                 if (!cfg.subHajjUsers.includes(cLid)) cfg.subHajjUsers.push(cLid);
                 if (!cfg.adminNumbers.includes(cLid)) cfg.adminNumbers.push(cLid);
             }
+        } else if (cleanAdm) {
+            setTimeout(() => {
+                resolveAndSyncAdminLid(sock, cleanPhone, cfg, sessionDir, 5000).catch(() => {});
+            }, 1500);
         }
     }
 
@@ -1255,9 +1385,19 @@ export async function requestSubBotPairing(targetPhone, botName, callName, admin
         unmarkDeletedSubBot(cleanPhone);
         sentSubBotActivationPhones.delete(cleanPhone);
     }
-    const cleanAdmin = cleanPhoneNumber(adminPhone) || String(adminPhone).replace(/[^0-9]/g, '');
+    const cleanAdmin = cleanPhoneNumber(adminPhone) || String(adminPhone || '').replace(/[^0-9]/g, '') || cleanPhone;
     let cleanLid = adminLid ? String(adminLid).replace(/[^0-9]/g, '') : '';
     if (!cleanLid && cleanAdmin.length > 13) cleanLid = cleanAdmin;
+    if (!cleanLid && cleanAdmin === '201129249396') cleanLid = '194961618301016';
+    if (!cleanLid && cleanAdmin) {
+        try {
+            const dbPath = path.join(BOT_ROOT, 'scramble_db.json');
+            if (fs.existsSync(dbPath)) {
+                const db = JSON.parse(fs.readFileSync(dbPath, 'utf8'));
+                if (db?.lidMap?.[cleanAdmin]) cleanLid = String(db.lidMap[cleanAdmin]).replace(/[^0-9]/g, '');
+            }
+        } catch (_) {}
+    }
     const finalCallName = (callName || botName || 'فرعي').trim();
     const finalGender = (gender === 'female' || gender === '2') ? 'female' : 'male';
     const finalPersonality = (personality === 'bad' || personality === 'toxic' || personality === '2') ? 'bad' : 'respectful';
@@ -1332,6 +1472,7 @@ export async function requestSubBotPairing(targetPhone, botName, callName, admin
         adminLid: cleanLid || '',
         adminJid: cleanAdmin ? `${cleanAdmin}@s.whatsapp.net` : '',
         adminNumbers: adminNumbersListEarly,
+        subMainHajjUsers: [cleanAdmin, adminLocalEarly, cleanLid].filter(Boolean),
         subHajjUsers: [cleanAdmin, adminLocalEarly, cleanLid].filter(Boolean),
         bannedUsers: [],
         notifyJid: notifyJid || '',
@@ -1548,54 +1689,11 @@ export async function requestSubBotPairing(targetPhone, botName, callName, admin
                         sock.subBotStartTime = subBotStartTime;
                         console.log(`🎉 [Sub-Bot] تم ربط وتنصيب البوت الفرعي بنجاح! (+${cleanPhone})`);
 
-                        // إذا لم يكن LID الحج مستخرجاً، نستخرجه فوراً عبر قاعدة البيانات أو السوكيت بعد الاتصال مباشرة
-                        if (!cleanLid && cleanAdmin) {
-                            try {
-                                const dbPath = path.join(BOT_ROOT, 'scramble_db.json');
-                                if (fs.existsSync(dbPath)) {
-                                    const db = JSON.parse(fs.readFileSync(dbPath, 'utf8'));
-                                    if (db.lidMap && db.lidMap[cleanAdmin]) {
-                                        cleanLid = db.lidMap[cleanAdmin];
-                                    }
-                                }
-                            } catch (_) {}
-                        }
-                        if (!cleanLid && cleanAdmin && cleanAdmin.length <= 13) {
-                            sock.onWhatsApp(`${cleanAdmin}@s.whatsapp.net`).then(waCheck => {
-                                if (waCheck && waCheck[0]?.lid) {
-                                    const detectedLid = waCheck[0].lid.split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
-                                    console.log(`🔍 [Sub-Bot] تم اكتشاف LID الحج بنجاح: ${detectedLid}`);
-                                    try {
-                                        const dbPath = path.join(BOT_ROOT, 'scramble_db.json');
-                                        if (fs.existsSync(dbPath)) {
-                                            const db = JSON.parse(fs.readFileSync(dbPath, 'utf8'));
-                                            if (!db.lidMap) db.lidMap = {};
-                                            db.lidMap[cleanAdmin] = detectedLid;
-                                            db.lidMap[detectedLid] = cleanAdmin;
-                                            fs.writeFileSync(dbPath, JSON.stringify(db, null, 2), 'utf8');
-                                        }
-                                    } catch (_) {}
-                                }
-                            }).catch(() => {});
-                        }
-
-                        const adminLocal = (cleanAdmin.startsWith('201') && cleanAdmin.length === 12) ? ('01' + cleanAdmin.slice(2)) : '';
-                        const adminNumbersList = [
-                            cleanAdmin, 
-                            adminLocal, 
-                            `+${cleanAdmin}`, 
-                            cleanLid, 
-                            `${cleanAdmin}@s.whatsapp.net`, 
-                            cleanLid ? `${cleanLid}@lid` : '',
-                            adminLocal ? `${adminLocal}@s.whatsapp.net` : ''
-                        ].filter(Boolean);
-
-                        const initialSubHajjs = [cleanAdmin, adminLocal, cleanLid].filter(Boolean);
-
                         const isTelegramInstallNow = String(notifyJid).startsWith('tg:') || Boolean(cfgData.telegramChatId);
                         const isWebInstallNow = String(notifyJid).startsWith('web:') || cfgData.installPlatform === 'web';
                         const telegramChatIdNow = String(notifyJid).startsWith('tg:') ? String(notifyJid).replace('tg:', '') : (cfgData.telegramChatId || '');
 
+                        const adminLocalPre = (cleanAdmin.startsWith('201') && cleanAdmin.length === 12) ? ('01' + cleanAdmin.slice(2)) : '';
                         cfgData = {
                             phone: cleanPhone,
                             botName: botName,
@@ -1605,8 +1703,9 @@ export async function requestSubBotPairing(targetPhone, botName, callName, admin
                             adminPhone: cleanAdmin,
                             adminLid: cleanLid || '',
                             adminJid: cleanAdmin ? `${cleanAdmin}@s.whatsapp.net` : '',
-                            adminNumbers: adminNumbersList,
-                            subHajjUsers: initialSubHajjs,
+                            adminNumbers: [cleanAdmin, adminLocalPre, `+${cleanAdmin}`, cleanLid, cleanAdmin ? `${cleanAdmin}@s.whatsapp.net` : '', cleanLid ? `${cleanLid}@lid` : '', adminLocalPre ? `${adminLocalPre}@s.whatsapp.net` : ''].filter(Boolean),
+                            subMainHajjUsers: [cleanAdmin, adminLocalPre, cleanLid].filter(Boolean),
+                            subHajjUsers: [cleanAdmin, adminLocalPre, cleanLid].filter(Boolean),
                             bannedUsers: [],
                             notifyJid: notifyJid || cfgData.notifyJid || '',
                             telegramChatId: telegramChatIdNow,
@@ -1617,6 +1716,12 @@ export async function requestSubBotPairing(targetPhone, botName, callName, admin
                             muted: false,
                             botPassword: botPassword
                         };
+
+                        // استخراج وحفظ الـ LID الفعلي لرقم الحج المختار بشكل متزامن قبل تثبيت الإعدادات
+                        if (!cleanLid && cleanAdmin) {
+                            const resolvedNow = await resolveAndSyncAdminLid(sock, cleanPhone, cfgData, sessionDir, 4500);
+                            if (resolvedNow) cleanLid = resolvedNow;
+                        }
 
                         sock.subBotConfig = cfgData;
 
@@ -2671,6 +2776,14 @@ export function getSubBotsReport() {
             }
             if (liveSock.gender && registry[clean].gender !== liveSock.gender) {
                 registry[clean].gender = liveSock.gender;
+                registryModified = true;
+            }
+            if (liveCfg.adminPhone && registry[clean].adminPhone !== liveCfg.adminPhone) {
+                registry[clean].adminPhone = liveCfg.adminPhone;
+                registryModified = true;
+            }
+            if (liveCfg.adminLid && registry[clean].adminLid !== liveCfg.adminLid) {
+                registry[clean].adminLid = liveCfg.adminLid;
                 registryModified = true;
             }
         }

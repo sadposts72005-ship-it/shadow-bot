@@ -1612,6 +1612,54 @@ export async function handleAllMessages(mek, currentConn) {
                 if (localDB.lidMap?.[cleanSender] === adminPhone || localDB.lidMap?.[cleanSender] === adminLocalPhone || localDB.lidMap?.[adminPhone] === cleanSender) {
                     isSubBotAdmin = true;
                     isSubBotMainOwner = true;
+                } else {
+                    // فحص مباشر من الذاكرة أو من خوادم واتساب عند استخدام رقم حج مختلف عبر @lid
+                    let resolvedAdminLid = '';
+                    try {
+                        if (currentConn?.signalRepository?.lidMapping?.getLIDForPN) {
+                            const lidRes = await currentConn.signalRepository.lidMapping.getLIDForPN(`${adminPhone}@s.whatsapp.net`);
+                            if (lidRes) resolvedAdminLid = String(lidRes).split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
+                        }
+                    } catch (_) {}
+                    if (!resolvedAdminLid && !subBotConfig._adminLidLookupTried && typeof currentConn?.onWhatsApp === 'function') {
+                        subBotConfig._adminLidLookupTried = true;
+                        try {
+                            const waCheck = await Promise.race([
+                                currentConn.onWhatsApp(`${adminPhone}@s.whatsapp.net`).catch(() => null),
+                                new Promise(resolve => setTimeout(() => resolve(null), 3000))
+                            ]);
+                            if (waCheck?.[0]?.lid) {
+                                resolvedAdminLid = String(waCheck[0].lid).split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
+                            }
+                        } catch (_) {}
+                    }
+                    if (resolvedAdminLid && resolvedAdminLid === cleanSender) {
+                        isSubBotAdmin = true;
+                        isSubBotMainOwner = true;
+                        subBotConfig.adminLid = cleanSender;
+                        if (!Array.isArray(subBotConfig.adminNumbers)) subBotConfig.adminNumbers = [];
+                        if (!Array.isArray(subBotConfig.subMainHajjUsers)) subBotConfig.subMainHajjUsers = [];
+                        for (const val of [cleanSender, `${cleanSender}@lid`, adminPhone]) {
+                            if (val && !subBotConfig.adminNumbers.includes(val)) subBotConfig.adminNumbers.push(val);
+                            if (val && !subBotConfig.subMainHajjUsers.includes(val)) subBotConfig.subMainHajjUsers.push(val);
+                        }
+                        const subPhone = subBotConfig.phone || myNumber;
+                        const sessionDir = path.join(process.cwd(), 'sessions', 'sub_bots', subPhone);
+                        if (fs.existsSync(sessionDir)) {
+                            try { fs.writeFileSync(path.join(sessionDir, 'config.json'), JSON.stringify(subBotConfig, null, 2), 'utf8'); } catch (_) {}
+                        }
+                        const reg = loadSubBotsRegistry();
+                        if (reg[subPhone]) {
+                            reg[subPhone].adminLid = cleanSender;
+                            reg[subPhone].adminNumbers = subBotConfig.adminNumbers;
+                            reg[subPhone].subMainHajjUsers = subBotConfig.subMainHajjUsers;
+                            saveSubBotsRegistry(reg);
+                        }
+                        if (!localDB.lidMap) localDB.lidMap = {};
+                        localDB.lidMap[adminPhone] = cleanSender;
+                        localDB.lidMap[cleanSender] = adminPhone;
+                        saveLocalDB(localDB);
+                    }
                 }
             }
 
