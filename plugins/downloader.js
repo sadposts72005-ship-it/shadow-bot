@@ -2,9 +2,18 @@
 // 📥 موديل التحميل والتحويل المباشر الشامل (تيك توك / إنستغرام / فيسبوك / يوتيوب / ميديا) - Shadow Bot
 // ============================================================================
 
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { spawn } from 'child_process';
 import axios from 'axios';
+import ffmpegPath from 'ffmpeg-static';
+import btchDownloader from 'btch-downloader';
 import { downloadContentFromMessage } from '@whiskeysockets/baileys';
 import { ytmp4, ytmp3 } from 'ytdl-lite';
+
+const { igdl, fbdown, ttdl, youtube: btchYoutube } = btchDownloader;
+const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -57,15 +66,20 @@ async function fetchBufferFromUrl(url, customHeaders = {}) {
     try {
         const res = await axios.get(url, {
             responseType: 'arraybuffer',
-            timeout: 35000,
-            maxContentLength: 45 * 1024 * 1024, // 45MB max لحماية ذاكرة السيرفر (180MB RAM)
+            timeout: 60000,
+            maxRedirects: 8,
+            maxContentLength: 60 * 1024 * 1024,
             headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+                'User-Agent': BROWSER_UA,
                 ...customHeaders
             }
         });
+        const buffer = Buffer.from(res.data);
+        if (!buffer || buffer.length < 1024) return null;
+        const head = buffer.subarray(0, 200).toString('utf8').toLowerCase();
+        if (head.includes('<!doctype') || head.includes('<html')) return null;
         const contentType = (res.headers['content-type'] || '').toLowerCase();
-        return { buffer: Buffer.from(res.data), contentType };
+        return { buffer, contentType };
     } catch (e) {
         console.error('⚠️ [Downloader Fetch Buffer Error]:', e.message);
         return null;
@@ -73,21 +87,141 @@ async function fetchBufferFromUrl(url, customHeaders = {}) {
 }
 
 /**
- * فك روابط التوجيه القصيرة (مثل vt.tiktok.com أو vm.tiktok.com أو youtu.be)
+ * تحويل بافر فيديو/صوت إلى MP3 عبر ffmpeg-static
+ */
+function convertMediaBufferToMp3(inputBuffer, ext = 'mp4') {
+    if (!inputBuffer || inputBuffer.length === 0) return Promise.resolve(null);
+    return new Promise((resolve) => {
+        const randId = Math.random().toString(36).substring(2, 8);
+        const tmpIn = path.join(os.tmpdir(), `dl_in_${Date.now()}_${randId}.${ext}`);
+        const tmpOut = path.join(os.tmpdir(), `dl_out_${Date.now()}_${randId}.mp3`);
+        const bin = ffmpegPath || 'ffmpeg';
+        try {
+            fs.writeFileSync(tmpIn, inputBuffer);
+            const ff = spawn(bin, ['-y', '-i', tmpIn, '-vn', '-c:a', 'libmp3lame', '-b:a', '128k', tmpOut]);
+            ff.on('close', (code) => {
+                try { if (fs.existsSync(tmpIn)) fs.unlinkSync(tmpIn); } catch (_) {}
+                if (code === 0 && fs.existsSync(tmpOut)) {
+                    try {
+                        const out = fs.readFileSync(tmpOut);
+                        try { fs.unlinkSync(tmpOut); } catch (_) {}
+                        if (out && out.length > 8 * 1024) return resolve(out);
+                    } catch (_) {}
+                }
+                try { if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut); } catch (_) {}
+                resolve(null);
+            });
+            ff.on('error', () => {
+                try { if (fs.existsSync(tmpIn)) fs.unlinkSync(tmpIn); } catch (_) {}
+                try { if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut); } catch (_) {}
+                resolve(null);
+            });
+        } catch (_) {
+            try { if (fs.existsSync(tmpIn)) fs.unlinkSync(tmpIn); } catch (_) {}
+            try { if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut); } catch (_) {}
+            resolve(null);
+        }
+    });
+}
+
+/**
+ * فك تشفير استجابة SnapSave واستخراج روابط التحميل
+ */
+function decodeSnapSavePayload(data) {
+    try {
+        function _0xe48c(d, e, f) {
+            const g = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+/'.split('');
+            const h = g.slice(0, e);
+            const i = g.slice(0, f);
+            let j = d.split('').reverse().reduce((a, b, c) => {
+                const idx = h.indexOf(b);
+                return idx !== -1 ? a + idx * Math.pow(e, c) : a;
+            }, 0);
+            let k = '';
+            while (j > 0) {
+                k = i[j % f] + k;
+                j = (j - (j % f)) / f;
+            }
+            return k || '0';
+        }
+        const m = String(data || '').match(/}\("([^"]+)",(\d+),"([^"]+)",(\d+),(\d+),(\d+)\)/);
+        if (!m) return null;
+        const [, h, , n, tStr, eStr] = m;
+        const t = parseInt(tStr, 10);
+        const e = parseInt(eStr, 10);
+        let r = '';
+        for (let i = 0; i < h.length; i++) {
+            let s = '';
+            while (i < h.length && h[i] !== n[e]) {
+                s += h[i];
+                i++;
+            }
+            for (let j = 0; j < n.length; j++) {
+                s = s.replace(new RegExp(n[j], 'g'), j.toString());
+            }
+            r += String.fromCharCode(Number(_0xe48c(s, e, 10)) - t);
+        }
+        return decodeURIComponent(escape(r));
+    } catch (_) {
+        return null;
+    }
+}
+
+async function fetchSnapSaveLinks(targetUrl) {
+    try {
+        const home = await axios.get('https://snapsave.app/', { timeout: 12000, headers: { 'User-Agent': BROWSER_UA } });
+        const cookies = (home.headers['set-cookie'] || []).map(c => c.split(';')[0]).join('; ');
+        const actionMatch = String(home.data).match(/action="([^"]+action\.php[^"]*)"/)?.[1] || '/action.php?lang=en';
+        const postUrl = actionMatch.startsWith('http') ? actionMatch : `https://snapsave.app${actionMatch}`;
+        const form = new URLSearchParams({ url: targetUrl });
+        const res = await axios.post(postUrl, form.toString(), {
+            timeout: 20000,
+            headers: {
+                'User-Agent': BROWSER_UA,
+                'Content-Type': 'application/x-www-form-urlencoded',
+                'Origin': 'https://snapsave.app',
+                'Referer': 'https://snapsave.app/',
+                ...(cookies ? { Cookie: cookies } : {})
+            }
+        });
+        const decoded = decodeSnapSavePayload(res.data);
+        if (!decoded) return [];
+        const htmlMatch = decoded.match(/innerHTML\s*=\s*"([\s\S]*?)";/);
+        const cleanHtml = (htmlMatch ? htmlMatch[1] : decoded).replace(/\\"/g, '"').replace(/\\\//g, '/').replace(/\\n/g, '\n');
+        return [...cleanHtml.matchAll(/href="(https?:\/\/[^"]+)"/g)]
+            .map(x => x[1])
+            .filter(u => !u.includes('snapsave.app'));
+    } catch (_) {
+        return [];
+    }
+}
+
+/**
+ * استخراج معرّف فيديو يوتيوب من أي صيغة رابط (watch / youtu.be / shorts / live / embed)
+ */
+function extractYouTubeVideoId(rawUrl) {
+    const s = String(rawUrl || '');
+    const m = s.match(/(?:youtube\.com\/(?:watch\?(?:.*&)?v=|shorts\/|live\/|embed\/|v\/)|youtu\.be\/)([A-Za-z0-9_-]{11})/i);
+    return m ? m[1] : null;
+}
+
+/**
+ * فك روابط التوجيه القصيرة (مثل vt.tiktok.com أو vm.tiktok.com أو fb.watch أو facebook.com/share)
  */
 async function resolveRedirectUrl(url) {
     try {
-        const headRes = await axios.head(url, {
+        const res = await axios.get(url, {
             maxRedirects: 8,
             timeout: 15000,
-            headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
-            }
+            responseType: 'stream',
+            headers: { 'User-Agent': BROWSER_UA }
         });
-        return headRes.request?.res?.responseUrl || url;
+        const final = res.request?.res?.responseUrl || url;
+        try { res.data?.destroy?.(); } catch (_) {}
+        return final;
     } catch (_) {
         try {
-            const f = await fetch(url, { method: 'HEAD', redirect: 'follow' });
+            const f = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(12000) });
             if (f.url) return f.url;
         } catch (_) {}
         return url;
@@ -121,7 +255,7 @@ async function sendVideoSafely(currentConn, from, result, caption, mek) {
         }
 
         // في حال تعذر على بايلز سحبه كـ URL، نجلبه كبافر ونرسله
-        const bufRes = await fetchBufferFromUrl(result.directUrl, { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' });
+        const bufRes = await fetchBufferFromUrl(result.directUrl, result.fetchHeaders || {});
         if (bufRes?.buffer) {
             try {
                 await currentConn.sendMessage(from, { video: bufRes.buffer, caption }, { quoted: mek });
@@ -154,7 +288,7 @@ async function sendAudioSafely(currentConn, from, result, mek) {
             return true;
         } catch (_) {}
 
-        const bufRes = await fetchBufferFromUrl(result.directUrl);
+        const bufRes = await fetchBufferFromUrl(result.directUrl, result.fetchHeaders || {});
         if (bufRes?.buffer) {
             try {
                 const mime = (bufRes.contentType && bufRes.contentType.includes('audio')) ? bufRes.contentType : 'audio/mpeg';
@@ -171,466 +305,364 @@ async function sendAudioSafely(currentConn, from, result, mek) {
  * 1. 🎵 تحميل تيك توك بدون علامة مائية (فيديو MP4 أو صوت MP3 أو صور)
  */
 async function downloadTikTok(url, format = 'video') {
-    const finalUrl = (url.includes('vt.tiktok.com') || url.includes('vm.tiktok.com')) ? await resolveRedirectUrl(url) : url;
+    const finalUrl = /(?:vt\.tiktok\.com|vm\.tiktok\.com|tiktok\.com\/t\/)/i.test(url) ? await resolveRedirectUrl(url) : url;
     const wantAudio = (format === 'audio');
 
-    // المحاولة 1: TikWM GET مع هيدرز المتصفح الكاملة المانعة لحظر Cloudflare 403
-    try {
-        const res = await axios.get(`https://www.tikwm.com/api/?url=${encodeURIComponent(finalUrl)}&hd=1`, {
-            headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-                'Accept': 'application/json, text/javascript, */*; q=0.01',
-                'Referer': 'https://www.tikwm.com/',
-                'Origin': 'https://www.tikwm.com',
-                'Sec-Ch-Ua': '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
-                'Sec-Ch-Ua-Mobile': '?0',
-                'Sec-Ch-Ua-Platform': '"Windows"',
-                'Sec-Fetch-Dest': 'empty',
-                'Sec-Fetch-Mode': 'cors',
-                'Sec-Fetch-Site': 'same-origin'
-            },
-            timeout: 35000
-        });
-
-        const data = res.data;
-        if (data && data.code === 0 && data.data) {
-            const title = data.data.title || 'تيك توك';
-            const musicUrl = data.data.music || data.data.music_info?.play;
-            const videoUrl = data.data.play || data.data.wmplay;
-            const images = data.data.images;
-
-            if (wantAudio && musicUrl) {
-                return { type: 'audio', directUrl: musicUrl, title };
+    // المحاولة 1: TikWM GET & POST (أسرع وأثبت مزود للتيك توك والصور)
+    for (const method of ['get', 'post']) {
+        try {
+            let res;
+            if (method === 'get') {
+                res = await axios.get(`https://www.tikwm.com/api/?url=${encodeURIComponent(finalUrl)}&hd=1`, {
+                    headers: {
+                        'User-Agent': BROWSER_UA,
+                        'Accept': 'application/json, text/javascript, */*; q=0.01',
+                        'Referer': 'https://www.tikwm.com/',
+                        'Origin': 'https://www.tikwm.com'
+                    },
+                    timeout: 20000
+                });
+            } else {
+                const form = new URLSearchParams();
+                form.set('url', finalUrl);
+                form.set('hd', '1');
+                res = await axios.post('https://www.tikwm.com/api/', form.toString(), {
+                    headers: {
+                        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                        'User-Agent': BROWSER_UA,
+                        'Referer': 'https://www.tikwm.com/',
+                        'Origin': 'https://www.tikwm.com'
+                    },
+                    timeout: 20000
+                });
             }
 
-            if (videoUrl) {
-                return { type: 'video', directUrl: videoUrl, title, musicUrl };
-            } else if (images && Array.isArray(images) && images.length > 0) {
-                return { type: 'images', list: images, title };
-            }
-        }
-    } catch (e) {
-        console.error('⚠️ [TikTok TikWM GET Error]:', e.message);
-    }
+            const data = res.data;
+            if (data && data.code === 0 && data.data) {
+                const title = data.data.title || 'تيك توك';
+                const musicUrl = data.data.music || data.data.music_info?.play;
+                const videoUrl = data.data.hdplay || data.data.play || data.data.wmplay;
+                const images = data.data.images;
 
-    // المحاولة 2: محرك TikWM عبر POST
-    try {
-        const form = new URLSearchParams();
-        form.set('url', finalUrl);
-        form.set('hd', '1');
-        const res = await axios.post('https://www.tikwm.com/api/', form.toString(), {
-            headers: {
-                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-                'Cookie': 'current_language=en',
-                'User-Agent': 'Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36',
-                'Referer': 'https://www.tikwm.com/',
-                'Origin': 'https://www.tikwm.com'
-            },
-            timeout: 35000
-        });
-        const data = res.data;
-        if (data && data.code === 0 && data.data) {
-            const title = data.data.title || 'تيك توك';
-            const musicUrl = data.data.music || data.data.music_info?.play;
-            const videoUrl = data.data.play || data.data.wmplay;
-            const images = data.data.images;
-
-            if (wantAudio && musicUrl) {
-                return { type: 'audio', directUrl: musicUrl, title };
-            }
-            if (videoUrl) {
-                return { type: 'video', directUrl: videoUrl, title, musicUrl };
-            } else if (images && Array.isArray(images) && images.length > 0) {
-                return { type: 'images', list: images, title };
-            }
-        }
-    } catch (e) {
-        console.error('⚠️ [TikTok TikWM POST Error]:', e.message);
-    }
-
-    // المحاولة 3: مزود Tiklydown السريع
-    try {
-        const res = await axios.get(`https://api.tiklydown.eu.org/api/download?url=${encodeURIComponent(finalUrl)}`, {
-            headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-            },
-            timeout: 30000
-        });
-        if (res.data) {
-            const d = res.data;
-            const title = d.title || 'تيك توك';
-            const musicUrl = d.music?.play_url;
-            const videoUrl = d.videoUrl || d.video?.noWatermark;
-
-            if (wantAudio && musicUrl) {
-                return { type: 'audio', directUrl: musicUrl, title };
-            }
-            if (videoUrl) {
-                return { type: 'video', directUrl: videoUrl, title, musicUrl };
-            }
-            if (d.images && Array.isArray(d.images) && d.images.length > 0) {
-                return { type: 'images', list: d.images.map(img => img.url || img), title };
-            }
-        }
-    } catch (e) {
-        console.error('⚠️ [TikTok Tiklydown Error]:', e.message);
-    }
-
-    // المحاولة 4: مزود SiputzX Douyin عالي السرعة مع فك التوكن المباشر ومهلة 35 ثانية
-    try {
-        const apiUrl = `https://api.siputzx.my.id/api/d/douyin?url=${encodeURIComponent(finalUrl)}`;
-        const res = await axios.get(apiUrl, { timeout: 35000 });
-        if (res.data?.status && res.data?.data) {
-            const data = res.data.data;
-            const title = data.title || 'تيك توك';
-            const musicUrl = data.music || data.audio;
-
-            if (wantAudio && musicUrl) {
-                return { type: 'audio', directUrl: musicUrl, title };
-            }
-
-            if (data.downloads?.length > 0) {
-                const dl = data.downloads[0].url;
-                let finalVideoUrl = dl;
-                if (dl.includes('token=')) {
-                    try {
-                        const token = dl.split('token=')[1];
-                        const payload = JSON.parse(Buffer.from(token.split('.')[1], 'base64').toString('utf8'));
-                        if (payload?.url) finalVideoUrl = payload.url;
-                    } catch (_) {}
+                if (wantAudio && musicUrl) {
+                    return { type: 'audio', directUrl: musicUrl, title };
                 }
-                return { type: 'video', directUrl: finalVideoUrl, title, musicUrl };
-            }
-        }
-    } catch (e) {
-        console.error('⚠️ [TikTok Douyin Provider Error]:', e.message);
-    }
-
-    // المحاولة 5: SiputzX TikTok API مع مهلة 35 ثانية
-    try {
-        const apiUrl = `https://api.siputzx.my.id/api/d/tiktok?url=${encodeURIComponent(finalUrl)}`;
-        const res = await axios.get(apiUrl, { timeout: 35000 });
-        const data = res.data;
-        if (data && data.status && data.data) {
-            const d = data.data;
-            const title = d.title || 'تيك توك';
-            const musicUrl = d.music || d.audio;
-
-            if (wantAudio && musicUrl) {
-                return { type: 'audio', directUrl: musicUrl, title };
-            }
-
-            const dlUrl = d.hd?.source || d.sd?.source || d.hd?.url || d.sd?.url;
-            if (dlUrl) {
-                let finalVideoUrl = dlUrl;
-                if (dlUrl.includes('token=')) {
-                    try {
-                        const token = dlUrl.split('token=')[1];
-                        const payload = JSON.parse(Buffer.from(token.split('.')[1], 'base64').toString('utf8'));
-                        if (payload?.url) finalVideoUrl = payload.url;
-                    } catch (_) {}
+                if (videoUrl) {
+                    return { type: 'video', directUrl: videoUrl, title, musicUrl };
                 }
-                return { type: 'video', directUrl: finalVideoUrl, title, musicUrl };
-            }
-        }
-    } catch (e) {
-        console.error('⚠️ [TikTok SiputzX Error]:', e.message);
-    }
-
-    // المحاولة 6: SaveFrom الاحتياطي مع فك التوجيه المباشر ومهلة 35 ثانية
-    try {
-        const res = await axios.get(`https://api.siputzx.my.id/api/d/savefrom?url=${encodeURIComponent(finalUrl)}`, { timeout: 35000 });
-        const items = res.data?.data?.[0]?.data || res.data?.data;
-        if (Array.isArray(items) && items.length > 0) {
-            const item = items[0];
-            const title = item.meta?.title || 'تيك توك';
-            const urls = item.url || [];
-
-            if (wantAudio) {
-                const a = urls.find(u => u.type === 'mp3' || u.ext === 'mp3' || u.audio === true);
-                if (a?.url) {
-                    let finalDl = a.url;
-                    try {
-                        const head = await fetch(a.url, { method: 'HEAD', redirect: 'follow' });
-                        if (head.url && !head.url.includes('convert?')) finalDl = head.url;
-                    } catch (_) {}
-                    return { type: 'audio', directUrl: finalDl, title };
+                if (images && Array.isArray(images) && images.length > 0) {
+                    return { type: 'images', list: images, title };
                 }
             }
+        } catch (e) {
+            console.error(`⚠️ [TikTok TikWM ${method.toUpperCase()} Error]:`, e.message);
+        }
+    }
 
-            const dl = urls[0]?.url;
-            if (dl) {
-                let finalDl = dl;
-                try {
-                    const head = await fetch(dl, { method: 'HEAD', redirect: 'follow' });
-                    if (head.url && !head.url.includes('convert?')) finalDl = head.url;
-                } catch (_) {}
-                return { type: 'video', directUrl: finalDl, title };
+    // المحاولة 2: btch-downloader ttdl
+    try {
+        const bt = await ttdl(finalUrl);
+        if (bt?.status) {
+            const audioArr = Array.isArray(bt.audio) ? bt.audio.filter(Boolean) : [];
+            const videoArr = Array.isArray(bt.video) ? bt.video.filter(Boolean) : [];
+            if (wantAudio && audioArr[0]) {
+                return { type: 'audio', directUrl: audioArr[0], title: bt.title || 'تيك توك' };
+            }
+            if (videoArr[0]) {
+                return { type: 'video', directUrl: videoArr[0], title: bt.title || 'تيك توك', musicUrl: audioArr[0] || null };
             }
         }
     } catch (e) {
-        console.error('⚠️ [TikTok SaveFrom Fallback Error]:', e.message);
+        console.error('⚠️ [TikTok btch Error]:', e.message);
+    }
+
+    // المحاولة 3: SiputzX Douyin / TikTok / SaveFrom
+    for (const ep of [
+        `https://api.siputzx.my.id/api/d/douyin?url=${encodeURIComponent(finalUrl)}`,
+        `https://api.siputzx.my.id/api/d/tiktok?url=${encodeURIComponent(finalUrl)}`
+    ]) {
+        try {
+            const res = await axios.get(ep, { timeout: 15000 });
+            const d = res.data?.data;
+            if (res.data?.status && d) {
+                const title = d.title || 'تيك توك';
+                const musicUrl = d.music || d.audio;
+                if (wantAudio && musicUrl) return { type: 'audio', directUrl: musicUrl, title };
+                const dlUrl = d.downloads?.[0]?.url || d.hd?.source || d.sd?.source || d.hd?.url || d.sd?.url;
+                if (dlUrl) {
+                    let finalVideoUrl = dlUrl;
+                    if (dlUrl.includes('token=')) {
+                        try {
+                            const payload = JSON.parse(Buffer.from(dlUrl.split('token=')[1].split('.')[1], 'base64').toString('utf8'));
+                            if (payload?.url) finalVideoUrl = payload.url;
+                        } catch (_) {}
+                    }
+                    return { type: 'video', directUrl: finalVideoUrl, title, musicUrl };
+                }
+            }
+        } catch (_) {}
     }
 
     return null;
+}
+
+function isLikelyVideoMediaUrl(u, explicitType = '') {
+    if (explicitType === 'video') return true;
+    if (explicitType === 'image') return false;
+    const raw = String(u || '');
+    if (raw.includes('token=')) {
+        try {
+            const payload = JSON.parse(Buffer.from(raw.split('token=')[1].split('.')[1], 'base64').toString('utf8'));
+            const fname = String(payload?.filename || payload?.url || '').toLowerCase();
+            if (/\.(jpg|jpeg|png|webp)(\?|$)/i.test(fname)) return false;
+            if (/\.mp4(\?|$)/i.test(fname)) return true;
+        } catch (_) {}
+    }
+    return /\.(mp4|mov|webm)(\?|$)/i.test(raw) || raw.includes('rapidcdn.app/v2');
 }
 
 /**
  * 2. 📸 تحميل إنستغرام (ريلز / بوستات / صور)
  */
 async function downloadInstagram(url) {
-    const endpoints = [
-        `https://api.siputzx.my.id/api/d/fastdl?url=${encodeURIComponent(url)}`,
-        `https://api.siputzx.my.id/api/d/sssinstagram?url=${encodeURIComponent(url)}`,
-        `https://api.siputzx.my.id/api/d/igram?url=${encodeURIComponent(url)}`
-    ];
+    const cleanUrl = url.includes('instagr.am') ? await resolveRedirectUrl(url) : url;
 
+    // المحاولة 1: btch-downloader igdl (الأسرع والأثبت لإنستغرام والريلز)
+    try {
+        const igRes = await igdl(cleanUrl);
+        const items = Array.isArray(igRes?.result) ? igRes.result : (Array.isArray(igRes?.data) ? igRes.data : []);
+        if (igRes?.status && items.length > 0) {
+            const validItems = items
+                .map(it => {
+                    const u = typeof it === 'string' ? it : (it?.url || it?.downloadUrl || '');
+                    return { url: u, isVideo: isLikelyVideoMediaUrl(u, it?.type) };
+                })
+                .filter(x => /^https?:\/\//i.test(x.url));
+
+            if (validItems.length > 0) {
+                const videoItem = validItems.find(x => x.isVideo) || validItems[0];
+                if (videoItem.isVideo) {
+                    return { type: 'video', directUrl: videoItem.url, title: 'ميديا إنستغرام' };
+                }
+                if (validItems.length > 1) {
+                    return { type: 'images', list: validItems.map(x => x.url), title: 'صور إنستغرام' };
+                }
+                return { type: 'image', directUrl: validItems[0].url, title: 'صورة إنستغرام' };
+            }
+        }
+    } catch (e) {
+        console.error('⚠️ [Instagram btch Error]:', e.message);
+    }
+
+    // المحاولة 2: SnapSave المباشر لإنستغرام
+    try {
+        const links = await fetchSnapSaveLinks(cleanUrl);
+        if (links.length > 0) {
+            const first = links[0];
+            const isVid = first.includes('rapidcdn.app/v2') || first.includes('.mp4') || first.includes('video');
+            return { type: isVid ? 'video' : 'image', directUrl: first, title: 'ميديا إنستغرام' };
+        }
+    } catch (e) {
+        console.error('⚠️ [Instagram SnapSave Error]:', e.message);
+    }
+
+    // المحاولة 3: بدائل SiputzX مع مهلة سريعة
+    const endpoints = [
+        `https://api.siputzx.my.id/api/d/fastdl?url=${encodeURIComponent(cleanUrl)}`,
+        `https://api.siputzx.my.id/api/d/sssinstagram?url=${encodeURIComponent(cleanUrl)}`,
+        `https://api.siputzx.my.id/api/d/igram?url=${encodeURIComponent(cleanUrl)}`,
+        `https://api.siputzx.my.id/api/d/savefrom?url=${encodeURIComponent(cleanUrl)}`
+    ];
     for (const ep of endpoints) {
         try {
-            const res = await axios.get(ep, { timeout: 35000 });
+            const res = await axios.get(ep, { timeout: 15000 });
             if (res.data?.status && res.data?.data) {
                 const data = res.data.data;
                 const title = data.title || 'ميديا إنستغرام';
-                const media = data.media;
-
+                const media = data.media || data?.[0]?.data?.[0]?.url;
                 if (Array.isArray(media) && media.length > 0) {
                     const first = media[0];
                     const targetUrl = typeof first === 'string' ? first : (first.url || first.downloadUrl);
                     if (targetUrl) {
-                        const isVideo = (typeof first === 'object' && first.type === 'video') ||
-                                        targetUrl.includes('.mp4') ||
-                                        targetUrl.includes('video');
-
-                        if (isVideo) {
-                            return {
-                                type: 'video',
-                                directUrl: targetUrl,
-                                title
-                            };
-                        } else {
-                            return {
-                                type: 'image',
-                                directUrl: targetUrl,
-                                title
-                            };
-                        }
+                        const isVideo = (typeof first === 'object' && first.type === 'video') || targetUrl.includes('.mp4') || targetUrl.includes('video');
+                        return { type: isVideo ? 'video' : 'image', directUrl: targetUrl, title };
                     }
                 }
             }
-        } catch (e) {
-            console.error(`⚠️ [Instagram ${ep} Error]:`, e.message);
-        }
-    }
-
-    // بديل SaveFrom الاحتياطي للإنستغرام
-    try {
-        const res = await axios.get(`https://api.siputzx.my.id/api/d/savefrom?url=${encodeURIComponent(url)}`, { timeout: 35000 });
-        const items = res.data?.data?.[0]?.data || res.data?.data;
-        if (Array.isArray(items) && items.length > 0) {
-            const item = items[0];
-            const title = item.meta?.title || 'فيديو إنستغرام';
-            const dl = item.url?.[0]?.url;
-            if (dl) {
-                let finalDl = dl;
-                try {
-                    const head = await fetch(dl, { method: 'HEAD', redirect: 'follow' });
-                    if (head.url && !head.url.includes('convert?')) finalDl = head.url;
-                } catch (_) {}
-                return {
-                    type: 'video',
-                    directUrl: finalDl,
-                    title
-                };
-            }
-        }
-    } catch (e) {
-        console.error('⚠️ [Instagram SaveFrom Error]:', e.message);
+        } catch (_) {}
     }
 
     return null;
 }
 
 /**
- * 3. 📽️ تحميل فيسبوك عالي الجودة
+ * 3. 📽️ تحميل فيسبوك عالي الجودة (يدعم الروابط العادية والريلز وروابط المشاركة)
  */
 async function downloadFacebook(url) {
+    const cleanUrl = /(?:fb\.watch|fb\.com|\/share\/)/i.test(url) ? await resolveRedirectUrl(url) : url;
+
+    // المحاولة 1: استخراج الفيديو مباشرة من HTML فيسبوك (الأسرع وبدون أي وسيط)
     try {
-        const apiUrl = `https://api.siputzx.my.id/api/d/facebook?url=${encodeURIComponent(url)}`;
-        const res = await axios.get(apiUrl, { timeout: 35000 });
+        const fbRes = await axios.get(cleanUrl, {
+            timeout: 15000,
+            headers: {
+                'User-Agent': BROWSER_UA,
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                'Accept-Language': 'en-US,en;q=0.9',
+                'Sec-Fetch-Site': 'none',
+                'Sec-Fetch-Mode': 'navigate'
+            }
+        });
+        const html = String(fbRes.data || '');
+        const cleanEscaped = (raw) => raw
+            .replace(/\\u0025/g, '%')
+            .replace(/\\u0026/g, '&')
+            .replace(/\\\//g, '/')
+            .replace(/\\/g, '');
+        const hdMatch = html.match(/"browser_native_hd_url":"([^"]+)"/) || html.match(/"playable_url_quality_hd":"([^"]+)"/);
+        const sdMatch = html.match(/"browser_native_sd_url":"([^"]+)"/) || html.match(/"playable_url":"([^"]+)"/);
+        const picked = hdMatch?.[1] || sdMatch?.[1];
+        if (picked) {
+            return { type: 'video', directUrl: cleanEscaped(picked), title: 'فيديو فيسبوك' };
+        }
+    } catch (e) {
+        console.error('⚠️ [Facebook Direct HTML Error]:', e.message);
+    }
+
+    // المحاولة 2: btch-downloader fbdown
+    try {
+        const fb = await fbdown(cleanUrl);
+        if (fb?.status) {
+            const vidUrl = fb.HD || fb.Normal_video || fb.hd || fb.sd;
+            if (vidUrl && /^https?:\/\//i.test(vidUrl)) {
+                return { type: 'video', directUrl: vidUrl, title: fb.title || 'فيديو فيسبوك' };
+            }
+        }
+    } catch (e) {
+        console.error('⚠️ [Facebook btch Error]:', e.message);
+    }
+
+    // المحاولة 3: SnapSave المباشر لفيسبوك
+    try {
+        const links = await fetchSnapSaveLinks(cleanUrl);
+        if (links.length > 0) {
+            return { type: 'video', directUrl: links[0], title: 'فيديو فيسبوك' };
+        }
+    } catch (e) {
+        console.error('⚠️ [Facebook SnapSave Error]:', e.message);
+    }
+
+    // المحاولة 4: SiputzX Facebook
+    try {
+        const res = await axios.get(`https://api.siputzx.my.id/api/d/facebook?url=${encodeURIComponent(cleanUrl)}`, { timeout: 20000 });
         const data = res.data;
         if (data && data.status && data.data?.downloads?.length > 0) {
             const dlUrl = data.data.downloads[0].url;
             let finalVideoUrl = dlUrl;
-
-            // فك توكن الـ JWT للحصول على رابط fbcdn المباشر السريع جداً
             if (dlUrl.includes('token=')) {
                 try {
-                    const token = dlUrl.split('token=')[1];
-                    const payload = JSON.parse(Buffer.from(token.split('.')[1], 'base64').toString('utf8'));
-                    if (payload && payload.url) {
-                        finalVideoUrl = payload.url;
-                    }
+                    const payload = JSON.parse(Buffer.from(dlUrl.split('token=')[1].split('.')[1], 'base64').toString('utf8'));
+                    if (payload?.url) finalVideoUrl = payload.url;
                 } catch (_) {}
             }
-
-            const title = data.data.title || 'فيديو فيسبوك';
-            return { type: 'video', directUrl: finalVideoUrl, title };
+            return { type: 'video', directUrl: finalVideoUrl, title: data.data.title || 'فيديو فيسبوك' };
         }
     } catch (e) {
-        console.error('⚠️ [Facebook Download Error]:', e.message);
-    }
-
-    // بديل SaveFrom الاحتياطي لفيسبوك
-    try {
-        const res = await axios.get(`https://api.siputzx.my.id/api/d/savefrom?url=${encodeURIComponent(url)}`, { timeout: 35000 });
-        const items = res.data?.data?.[0]?.data || res.data?.data;
-        if (Array.isArray(items) && items.length > 0) {
-            const item = items[0];
-            const title = item.meta?.title || 'فيديو فيسبوك';
-            const dl = item.url?.[0]?.url;
-            if (dl) {
-                let finalDl = dl;
-                try {
-                    const head = await fetch(dl, { method: 'HEAD', redirect: 'follow' });
-                    if (head.url && !head.url.includes('convert?')) finalDl = head.url;
-                } catch (_) {}
-                return { type: 'video', directUrl: finalDl, title };
-            }
-        }
-    } catch (e) {
-        console.error('⚠️ [Facebook SaveFrom Error]:', e.message);
+        console.error('⚠️ [Facebook SiputzX Error]:', e.message);
     }
 
     return null;
 }
 
 /**
- * 4. 🎬 تحميل يوتيوب (فيديو عالي الجودة أو صوت MP3)
+ * 4. 🎬 تحميل يوتيوب (فيديو عالي الجودة أو صوت MP3 كامل 100%)
  */
 async function downloadYouTube(url, preferAudio = false) {
-    // 🎵 إذا كان المطلوب صوت MP3، نبدأ بأقوى مزود مفتوح (Deezer oEmbed) لأنه لا يُحظر في السيرفرات إطلاقاً!
+    const videoId = extractYouTubeVideoId(url);
+    const canonicalUrl = videoId ? `https://www.youtube.com/watch?v=${videoId}` : url;
+    const dlHeaders = { 'Referer': 'https://y2down.cc/' };
+
     if (preferAudio) {
+        // المحاولة 1: ytdl-lite ytmp3 (الأغنية/الصوت كامل بدون قص)
         try {
-            const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`;
-            const oRes = await fetch(oembedUrl, { signal: AbortSignal.timeout(8000) });
-            if (oRes.ok) {
-                const oData = await oRes.json();
-                const songTitle = oData.title || '';
-                if (songTitle) {
-                    const cleanQuery = songTitle
-                        .replace(/\(.*?\)|\[.*?\]/g, '')
-                        .replace(/(official\s*(music\s*)?video|video|clip|lyrics|audio|4k|hd)/gi, '')
-                        .trim();
-                    const dRes = await fetch(`https://api.deezer.com/search?q=${encodeURIComponent(cleanQuery)}`, {
-                        signal: AbortSignal.timeout(8000)
-                    });
-                    if (dRes.ok) {
-                        const dData = await dRes.json();
-                        const preview = dData.data?.[0]?.preview;
-                        if (preview) {
-                            return { type: 'audio', directUrl: preview, title: songTitle };
-                        }
-                    }
+            const res = await ytmp3(canonicalUrl, 'best', { timeout: 25000, maxWaitMs: 90000, retries: 2 });
+            if (res && res.status && res.url) {
+                const bufRes = await fetchBufferFromUrl(res.url, dlHeaders);
+                if (bufRes?.buffer) {
+                    return { type: 'audio', buffer: bufRes.buffer, title: res.title || 'صوت يوتيوب' };
                 }
             }
         } catch (e) {
-            console.error('⚠️ [YouTube Deezer Fallback Error]:', e.message);
+            console.error('⚠️ [YouTube ytmp3 Error]:', e.message);
         }
+
+        // المحاولة 2: ytdl-lite ytmp4 + تحويل كامل لـ MP3 عبر ffmpeg-static
+        try {
+            const vRes = await ytmp4(canonicalUrl, '360', { timeout: 25000, maxWaitMs: 90000, retries: 2 });
+            if (vRes && vRes.status && vRes.url) {
+                const bufRes = await fetchBufferFromUrl(vRes.url, dlHeaders);
+                if (bufRes?.buffer) {
+                    const mp3Buf = await convertMediaBufferToMp3(bufRes.buffer, 'mp4');
+                    if (mp3Buf) {
+                        return { type: 'audio', buffer: mp3Buf, title: vRes.title || 'صوت يوتيوب' };
+                    }
+                    return { type: 'video', buffer: bufRes.buffer, title: vRes.title || 'صوت يوتيوب' };
+                }
+            }
+        } catch (e) {
+            console.error('⚠️ [YouTube ytmp4->mp3 Error]:', e.message);
+        }
+
+        // المحاولة 3: btch-downloader youtube
+        try {
+            const bt = await btchYoutube(canonicalUrl);
+            if (bt?.status && (bt.mp3 || bt.mp4)) {
+                if (bt.mp3) return { type: 'audio', directUrl: bt.mp3, title: bt.title || 'صوت يوتيوب' };
+                if (bt.mp4) return { type: 'video', directUrl: bt.mp4, title: bt.title || 'صوت يوتيوب' };
+            }
+        } catch (_) {}
+    } else {
+        // فيديو MP4 من يوتيوب (يدعم watch / shorts / youtu.be)
+        for (const q of ['720', '360']) {
+            try {
+                const res = await ytmp4(canonicalUrl, q, { timeout: 25000, maxWaitMs: 90000, retries: 2 });
+                if (res && res.status && res.url) {
+                    const bufRes = await fetchBufferFromUrl(res.url, dlHeaders);
+                    if (bufRes?.buffer) {
+                        return { type: 'video', buffer: bufRes.buffer, title: res.title || 'فيديو يوتيوب' };
+                    }
+                    return { type: 'video', directUrl: res.url, fetchHeaders: dlHeaders, title: res.title || 'فيديو يوتيوب' };
+                }
+            } catch (e) {
+                console.error(`⚠️ [YouTube ytmp4 ${q} Error]:`, e.message);
+            }
+        }
+
+        // بديل btch-downloader للفيديو
+        try {
+            const bt = await btchYoutube(canonicalUrl);
+            if (bt?.status && bt.mp4) {
+                return { type: 'video', directUrl: bt.mp4, title: bt.title || 'فيديو يوتيوب' };
+            }
+        } catch (_) {}
     }
 
-    // المحاولة 2: SaveFrom المباشر مع مهلة 35 ثانية وفك التوجيه السريع
+    // بديل SaveFrom الاحتياطي
     try {
-        const res = await axios.get(`https://api.siputzx.my.id/api/d/savefrom?url=${encodeURIComponent(url)}`, { timeout: 35000 });
-        const firstGroup = res.data?.data?.[0];
-        const item = firstGroup?.data?.[0];
+        const res = await axios.get(`https://api.siputzx.my.id/api/d/savefrom?url=${encodeURIComponent(canonicalUrl)}`, { timeout: 15000 });
+        const item = res.data?.data?.[0]?.data?.[0];
         if (item) {
             const title = item.meta?.title || 'ميديا يوتيوب';
             const urls = item.url || [];
-
             if (preferAudio) {
-                const audioObj = urls.find(u => u.type === 'mp3' || u.ext === 'mp3' || u.audio === true) || urls[0];
-                if (audioObj?.url) {
-                    let finalDl = audioObj.url;
-                    try {
-                        const h = await fetch(audioObj.url, { method: 'HEAD', redirect: 'follow' });
-                        if (h.url && !h.url.includes('convert?')) finalDl = h.url;
-                    } catch (_) {}
-                    return { type: 'audio', directUrl: finalDl, title };
-                }
+                const audioObj = urls.find(u => u.type === 'mp3' || u.ext === 'mp3' || u.audio === true);
+                if (audioObj?.url) return { type: 'audio', directUrl: audioObj.url, title };
             } else {
                 const videoObj = urls.find(u => u.quality === '720' || u.quality === '480' || u.quality === '360') || urls[0];
-                if (videoObj?.url) {
-                    let finalDl = videoObj.url;
-                    try {
-                        const h = await fetch(videoObj.url, { method: 'HEAD', redirect: 'follow' });
-                        if (h.url && !h.url.includes('convert?')) finalDl = h.url;
-                    } catch (_) {}
-                    return { type: 'video', directUrl: finalDl, title };
-                }
+                if (videoObj?.url) return { type: 'video', directUrl: videoObj.url, title };
             }
         }
-    } catch (e) {
-        console.error('⚠️ [YouTube SaveFrom Error]:', e.message);
-    }
-
-    // المحاولة 3: 9xbuddy مع مهلة 35 ثانية
-    try {
-        const res = await axios.get(`https://api.siputzx.my.id/api/d/9xbuddy?url=${encodeURIComponent(url)}`, { timeout: 35000 });
-        if (res.data?.status && res.data?.data) {
-            const d = res.data.data;
-            const title = d.title || 'يوتيوب';
-            const formats = d.formats || [];
-            if (preferAudio) {
-                const a = formats.find(f => f.type === 'audio' && f.url);
-                if (a) {
-                    const dlUrl = a.url.startsWith('//') ? 'https:' + a.url : a.url;
-                    return { type: 'audio', directUrl: dlUrl, title };
-                }
-            } else {
-                const v = formats.find(f => f.type === 'video' && f.url && !f.external);
-                if (v) {
-                    const dlUrl = v.url.startsWith('/') ? 'https://9xbuddy.com' + v.url : v.url;
-                    return { type: 'video', directUrl: dlUrl, title };
-                }
-            }
-        }
-    } catch (e) {
-        console.error('⚠️ [YouTube 9xbuddy Error]:', e.message);
-    }
-
-    // المحاولة 4: مكتبة ytdl-lite
-    try {
-        if (preferAudio) {
-            const res = await ytmp3(url);
-            if (res && res.status && res.url) {
-                return { type: 'audio', directUrl: res.url, title: res.title || 'صوت يوتيوب' };
-            }
-        } else {
-            const res = await ytmp4(url, '360');
-            if (res && res.status && res.url) {
-                return { type: 'video', directUrl: res.url, title: res.title || 'فيديو يوتيوب' };
-            }
-        }
-    } catch (e) {
-        console.error('⚠️ [YouTube ytdl-lite Error]:', e.message);
-    }
-
-    // المحاولة 5: SiputzX YouTube API مع مهلة 35 ثانية
-    try {
-        const res = await axios.get(`https://api.siputzx.my.id/api/d/youtube?url=${encodeURIComponent(url)}`, { timeout: 35000 });
-        if (res.data?.status && res.data?.data) {
-            const d = res.data.data;
-            const title = d.title || 'يوتيوب';
-            if (preferAudio && d.audio) {
-                return { type: 'audio', directUrl: d.audio, title };
-            }
-            if (d.video || d.url) {
-                return { type: 'video', directUrl: d.video || d.url, title };
-            }
-        }
-    } catch (e) {
-        console.error('⚠️ [YouTube SiputzX Error]:', e.message);
-    }
+    } catch (_) {}
 
     return null;
 }
@@ -664,13 +696,14 @@ async function executeDownloadProcess(mek, currentConn, targetUrl, chosenFormat,
                             return true;
                         }
                     }
-                    // إذا رجع فيديو وأردنا تحويله لصوت
+                    // إذا رجع فيديو وأردنا تحويله لصوت MP3
                     if (tiktokResult.type === 'video') {
                         const bufRes = tiktokResult.buffer ? { buffer: tiktokResult.buffer } : await fetchBufferFromUrl(tiktokResult.directUrl);
                         if (bufRes?.buffer) {
+                            const mp3Buf = await convertMediaBufferToMp3(bufRes.buffer, 'mp4');
                             await currentConn.sendMessage(from, {
-                                audio: bufRes.buffer,
-                                mimetype: 'audio/mp4',
+                                audio: mp3Buf || bufRes.buffer,
+                                mimetype: mp3Buf ? 'audio/mpeg' : 'audio/mp4',
                                 ptt: false
                             }, { quoted: quotedMek || mek });
                             await currentConn.sendMessage(from, { react: { text: '✅', key: mek.key } }).catch(() => {});
@@ -709,13 +742,14 @@ async function executeDownloadProcess(mek, currentConn, targetUrl, chosenFormat,
                             return true;
                         }
                     }
-                    // إذا عاد فيديو ونريده كصوت
+                    // إذا عاد فيديو ونريده كصوت MP3
                     if (ytResult.type === 'video') {
-                        const bufRes = ytResult.buffer ? { buffer: ytResult.buffer } : await fetchBufferFromUrl(ytResult.directUrl);
+                        const bufRes = ytResult.buffer ? { buffer: ytResult.buffer } : await fetchBufferFromUrl(ytResult.directUrl, ytResult.fetchHeaders || {});
                         if (bufRes?.buffer) {
+                            const mp3Buf = await convertMediaBufferToMp3(bufRes.buffer, 'mp4');
                             await currentConn.sendMessage(from, {
-                                audio: bufRes.buffer,
-                                mimetype: 'audio/mp4',
+                                audio: mp3Buf || bufRes.buffer,
+                                mimetype: mp3Buf ? 'audio/mpeg' : 'audio/mp4',
                                 ptt: false
                             }, { quoted: quotedMek || mek });
                             await currentConn.sendMessage(from, { react: { text: '✅', key: mek.key } }).catch(() => {});
@@ -741,11 +775,13 @@ async function executeDownloadProcess(mek, currentConn, targetUrl, chosenFormat,
             const igResult = await downloadInstagram(targetUrl);
             if (igResult) {
                 if (chosenFormat === 'audio') {
-                    const bufRes = igResult.buffer ? { buffer: igResult.buffer } : await fetchBufferFromUrl(igResult.directUrl);
+                    const mediaSrcUrl = igResult.directUrl || igResult.list?.[0];
+                    const bufRes = igResult.buffer ? { buffer: igResult.buffer } : await fetchBufferFromUrl(mediaSrcUrl);
                     if (bufRes?.buffer) {
+                        const mp3Buf = await convertMediaBufferToMp3(bufRes.buffer, 'mp4');
                         await currentConn.sendMessage(from, {
-                            audio: bufRes.buffer,
-                            mimetype: 'audio/mp4',
+                            audio: mp3Buf || bufRes.buffer,
+                            mimetype: mp3Buf ? 'audio/mpeg' : 'audio/mp4',
                             ptt: false
                         }, { quoted: quotedMek || mek });
                         await currentConn.sendMessage(from, { react: { text: '✅', key: mek.key } }).catch(() => {});
@@ -759,6 +795,17 @@ async function executeDownloadProcess(mek, currentConn, targetUrl, chosenFormat,
                             await currentConn.sendMessage(from, { react: { text: '✅', key: mek.key } }).catch(() => {});
                             return true;
                         }
+                    } else if (igResult.type === 'images' && Array.isArray(igResult.list)) {
+                        for (const itemUrl of igResult.list.slice(0, 6)) {
+                            const isVidItem = itemUrl.includes('rapidcdn.app/v2') || itemUrl.includes('.mp4');
+                            if (isVidItem) {
+                                await sendVideoSafely(currentConn, from, { directUrl: itemUrl }, caption, quotedMek || mek);
+                            } else {
+                                await currentConn.sendMessage(from, { image: { url: itemUrl }, caption }, { quoted: quotedMek || mek }).catch(() => {});
+                            }
+                        }
+                        await currentConn.sendMessage(from, { react: { text: '✅', key: mek.key } }).catch(() => {});
+                        return true;
                     } else if (igResult.type === 'image') {
                         if (igResult.buffer) {
                             await currentConn.sendMessage(from, { image: igResult.buffer, caption }, { quoted: quotedMek || mek });
@@ -779,9 +826,10 @@ async function executeDownloadProcess(mek, currentConn, targetUrl, chosenFormat,
                 if (chosenFormat === 'audio') {
                     const bufRes = fbResult.buffer ? { buffer: fbResult.buffer } : await fetchBufferFromUrl(fbResult.directUrl);
                     if (bufRes?.buffer) {
+                        const mp3Buf = await convertMediaBufferToMp3(bufRes.buffer, 'mp4');
                         await currentConn.sendMessage(from, {
-                            audio: bufRes.buffer,
-                            mimetype: 'audio/mp4',
+                            audio: mp3Buf || bufRes.buffer,
+                            mimetype: mp3Buf ? 'audio/mpeg' : 'audio/mp4',
                             ptt: false
                         }, { quoted: quotedMek || mek });
                         await currentConn.sendMessage(from, { react: { text: '✅', key: mek.key } }).catch(() => {});
@@ -927,9 +975,10 @@ export async function handleConvertCommand(mek, currentConn, rawBody, customSend
                 for await (const chunk of stream) chunks.push(chunk);
                 const videoBuf = Buffer.concat(chunks);
                 if (videoBuf && videoBuf.length > 0) {
+                    const mp3Buf = await convertMediaBufferToMp3(videoBuf, 'mp4');
                     await currentConn.sendMessage(from, {
-                        audio: videoBuf,
-                        mimetype: 'audio/mp4',
+                        audio: mp3Buf || videoBuf,
+                        mimetype: mp3Buf ? 'audio/mpeg' : 'audio/mp4',
                         ptt: false
                     }, { quoted: mek });
                     await currentConn.sendMessage(from, { react: { text: '✅', key: mek.key } }).catch(() => {});

@@ -2,7 +2,9 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import axios from 'axios';
-import { ytmp3, ytmp4 } from 'ytdl-lite';
+import ffmpegPath from 'ffmpeg-static';
+import btchDownloader from 'btch-downloader';
+import { ytmp3, ytmp4, search as ytdlSearch } from 'ytdl-lite';
 import { spawn } from 'child_process';
 import { downloadContentFromMessage } from '@whiskeysockets/baileys';
 import { loadSubBotsRegistry, saveSubBotsRegistry, updateSubBotHajj, activeSubBots, cleanPhoneNumber } from '../core/subbot.js';
@@ -816,7 +818,7 @@ async function searchYouTubeSong(query) {
         const timeout = setTimeout(() => controller.abort(), 10000);
         const res = await fetch(url, {
             headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
                 'Accept-Language': 'ar,en-US;q=0.9,en;q=0.8'
             },
             signal: controller.signal
@@ -826,31 +828,72 @@ async function searchYouTubeSong(query) {
         const jsonMatch = html.match(/var ytInitialData = ({.*?});<\/script>/);
         if (jsonMatch) {
             const data = JSON.parse(jsonMatch[1]);
-            const contents = data.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents?.[0]?.itemSectionRenderer?.contents;
-            if (contents && Array.isArray(contents)) {
+            const sections = data.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents || [];
+            for (const sec of sections) {
+                const contents = sec?.itemSectionRenderer?.contents;
+                if (!Array.isArray(contents)) continue;
                 for (const item of contents) {
-                    if (item.videoRenderer) {
-                        const v = item.videoRenderer;
-                        const videoId = v.videoId;
-                        if (!videoId) continue;
-                        const title = v.title?.runs?.[0]?.text || query;
-                        const duration = v.lengthText?.simpleText || 'غير محدد';
-                        let durationSec = 0;
-                        if (duration && duration !== 'غير محدد') {
-                            const p = duration.split(':').map(Number);
-                            if (p.length === 2) durationSec = p[0] * 60 + p[1];
-                            else if (p.length === 3) durationSec = p[0] * 3600 + p[1] * 60 + p[2];
-                        }
-                        const channel = v.ownerText?.runs?.[0]?.text || 'YouTube';
-                        const thumbnail = v.thumbnail?.thumbnails?.slice(-1)?.[0]?.url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
-                        return { videoId, title, duration, durationSec, channel, thumbnail, url: 'https://youtu.be/' + videoId };
+                    const v = item.videoRenderer || item.richItemRenderer?.content?.videoRenderer;
+                    if (!v?.videoId) continue;
+                    const videoId = v.videoId;
+                    const title = v.title?.runs?.[0]?.text || query;
+                    const duration = v.lengthText?.simpleText || 'غير محدد';
+                    let durationSec = 0;
+                    if (duration && duration !== 'غير محدد') {
+                        const p = duration.split(':').map(Number);
+                        if (p.length === 2) durationSec = p[0] * 60 + p[1];
+                        else if (p.length === 3) durationSec = p[0] * 3600 + p[1] * 60 + p[2];
                     }
+                    const channel = v.ownerText?.runs?.[0]?.text || 'YouTube';
+                    const thumbnail = v.thumbnail?.thumbnails?.slice(-1)?.[0]?.url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+                    return { videoId, title, duration, durationSec, channel, thumbnail, url: 'https://youtu.be/' + videoId };
                 }
             }
         }
     } catch (e) {
-        console.error('YouTube search error:', e?.message || e);
+        console.error('YouTube search HTML error:', e?.message || e);
     }
+
+    // بديل 1: ytdl-lite search
+    try {
+        const results = await ytdlSearch(query, { limit: 3 });
+        const list = Array.isArray(results) ? results : (results?.videos || results?.results || []);
+        const first = list.find(v => v?.videoId || v?.id);
+        if (first) {
+            const videoId = first.videoId || first.id;
+            return {
+                videoId,
+                title: first.title || query,
+                duration: first.duration?.timestamp || first.duration || 'غير محدد',
+                durationSec: Number(first.duration?.seconds || first.seconds || 0),
+                channel: first.author?.name || first.channel || 'YouTube',
+                thumbnail: first.thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+                url: `https://youtu.be/${videoId}`
+            };
+        }
+    } catch (e) {
+        console.error('ytdl-lite search fallback error:', e?.message || e);
+    }
+
+    // بديل 2: btch-downloader yts
+    try {
+        const ytsRes = await btchDownloader.yts(query);
+        const first = ytsRes?.result?.all?.find(v => v?.videoId);
+        if (first?.videoId) {
+            return {
+                videoId: first.videoId,
+                title: first.title || query,
+                duration: first.timestamp || 'غير محدد',
+                durationSec: Number(first.seconds || 0),
+                channel: first.author?.name || 'YouTube',
+                thumbnail: first.thumbnail || `https://i.ytimg.com/vi/${first.videoId}/hqdefault.jpg`,
+                url: `https://youtu.be/${first.videoId}`
+            };
+        }
+    } catch (e) {
+        console.error('btch yts fallback error:', e?.message || e);
+    }
+
     return null;
 }
 
@@ -859,9 +902,10 @@ function convertMp4BufferToMp3(mp4Buffer) {
         const randId = Math.random().toString(36).substring(2, 8);
         const tmpInput = path.join(os.tmpdir(), `song_in_${Date.now()}_${randId}.mp4`);
         const tmpOutput = path.join(os.tmpdir(), `song_out_${Date.now()}_${randId}.mp3`);
+        const ffBin = ffmpegPath || 'ffmpeg';
         try {
             fs.writeFileSync(tmpInput, mp4Buffer);
-            const ff = spawn('ffmpeg', [
+            const ff = spawn(ffBin, [
                 '-y',
                 '-i', tmpInput,
                 '-vn',
@@ -936,7 +980,7 @@ async function fetchFullSongMp3Buffer(youtubeUrl, songTitle, videoId = null) {
             console.error('⚠️ [Song ytmp3 Error]:', e?.message || e);
         }
 
-        // 2. بديل: سحب الفيديو وتحويله لـ MP3 كامل عبر ffmpeg (لا يقص الأغنية أبداً)
+        // 2. بديل: سحب الفيديو وتحويله لـ MP3 كامل عبر ffmpeg-static (لا يقص الأغنية أبداً)
         try {
             const vRes = await ytmp4(canonicalUrl, '360', { timeout: 25000, maxWaitMs: 90000, retries: 2 });
             if (vRes && vRes.status && vRes.url) {
@@ -952,9 +996,27 @@ async function fetchFullSongMp3Buffer(youtubeUrl, songTitle, videoId = null) {
             console.error('⚠️ [Song ytmp4->mp3 fallback Error]:', e?.message || e);
         }
 
-        // 3. بديل SaveFrom المباشر للأغنية الكاملة
+        // 3. بديل btch-downloader youtube
         try {
-            const sf = await axios.get(`https://api.siputzx.my.id/api/d/savefrom?url=${encodeURIComponent(canonicalUrl)}`, { timeout: 30000 });
+            const bt = await btchDownloader.youtube(canonicalUrl);
+            if (bt?.status) {
+                if (bt.mp3) {
+                    const buf = await downloadFromDirectUrl(bt.mp3);
+                    if (buf) return { buffer: buf, isFull: true };
+                }
+                if (bt.mp4) {
+                    const mp4Buf = await downloadFromDirectUrl(bt.mp4);
+                    if (mp4Buf) {
+                        const mp3FromBt = await convertMp4BufferToMp3(mp4Buf);
+                        if (isValidAudioBuffer(mp3FromBt)) return { buffer: mp3FromBt, isFull: true };
+                    }
+                }
+            }
+        } catch (_) {}
+
+        // 4. بديل SaveFrom المباشر للأغنية الكاملة
+        try {
+            const sf = await axios.get(`https://api.siputzx.my.id/api/d/savefrom?url=${encodeURIComponent(canonicalUrl)}`, { timeout: 20000 });
             const urls = sf.data?.data?.[0]?.data?.[0]?.url || [];
             const audioObj = urls.find(u => u.type === 'mp3' || u.ext === 'mp3' || u.audio === true);
             if (audioObj?.url) {
@@ -964,28 +1026,6 @@ async function fetchFullSongMp3Buffer(youtubeUrl, songTitle, videoId = null) {
         } catch (_) {}
     }
 
-    return null;
-}
-
-async function fetchAudioBufferForSong(songTitle) {
-    if (!songTitle) return null;
-    try {
-        const cleanQuery = songTitle.replace(/\(.*?\)|\[.*?\]/g, '').trim();
-        const url = 'https://api.deezer.com/search?q=' + encodeURIComponent(cleanQuery);
-        const res = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
-        if (res.ok) {
-            const data = await res.json();
-            const previewUrl = data.data?.[0]?.preview;
-            if (previewUrl) {
-                const audioRes = await fetch(previewUrl);
-                if (audioRes.ok) {
-                    return Buffer.from(await audioRes.arrayBuffer());
-                }
-            }
-        }
-    } catch (e) {
-        console.error('Deezer preview fetch error:', e?.message || e);
-    }
     return null;
 }
 
@@ -2634,11 +2674,22 @@ const datelsHandler = {
 
                         const caption = `🎶 *تم العثور على الأغنية:* ✨\n\n📌 *العنوان:* ${songData.title}\n🎙️ *الفنان / القناة:* ${songData.channel}\n⏱️ *المدة:* ${songData.duration}\n\n🔗 *رابط الأغنية على يوتيوب:*\n${songData.url}\n\n🎧 _جاري إرسال الأغنية كاملة بصيغة MP3 مع ${activeBotTitle}..._ 🎵`;
 
-                        // إرسال البوستر مع معلومات الأغنية ورابطها
-                        await currentConn.sendMessage(from, {
-                            image: { url: songData.thumbnail },
-                            caption: caption
-                        }, { quoted: mek });
+                        // إرسال البوستر مع معلومات الأغنية ورابطها (بدون تعطيل إرسال الـ MP3 إذا تعذر جلب الصورة)
+                        try {
+                            await currentConn.sendMessage(from, {
+                                image: { url: songData.thumbnail },
+                                caption: caption
+                            }, { quoted: mek });
+                        } catch (_) {
+                            try {
+                                await currentConn.sendMessage(from, {
+                                    image: { url: `https://i.ytimg.com/vi/${songData.videoId}/hqdefault.jpg` },
+                                    caption: caption
+                                }, { quoted: mek });
+                            } catch (_) {
+                                await currentConn.sendMessage(from, { text: caption }, { quoted: mek }).catch(() => {});
+                            }
+                        }
 
                         // إرسال الأغنية كاملة كملف موسيقى MP3 (وليس فويس PTT قصير)
                         try {
