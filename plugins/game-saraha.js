@@ -946,27 +946,25 @@ const gameSaraha = async (mek, { conn }) => {
                 }
             }, 5 * 60 * 1000);
 
-            let msg = `🎭 *تم فتح غرفة لعبة الصراحة!* 🕵️‍♂️\n\n` +
-                `▪️ للاندماج في اللعبة اكتب: *انضمام*\n` +
-                `▪️ بعد انضمامك (حتى لو لوحدك)، اكتب: *ابدأ*\n` +
-                `💡 لمعرفة طريقة اللعب بالتفصيل اكتب: *كيف لعب صراحه*\n\n` +
-                `⚠️ اللعبة ستلغى تلقائياً إذا لم تبدأ خلال 5 دقائق.`;
             await triggerEffects();
-            await conn.sendMessage(rawId, { text: msg }, { quoted: mek });
-            await delay(500);
-            await sendCommandPoll(conn, rawId, {
-                title: '🔥 غرفة لعبة الصراحة — انضمام أو بدء:',
+            const openPoll = await sendCommandPoll(conn, rawId, {
+                title: '🔥 غرفة لعبة الصراحة — اضغط انضمام ثم ابدأ (تلغى تلقائياً خلال 5 دقائق):',
                 options: [
                     { label: '✋ انضمام للعبة', command: 'انضمام' },
                     { label: '🚀 ابدأ الصراحة الآن', command: 'ابدأ' },
                     { label: '🛑 إيقاف صراحة', command: 'قف صراحه' },
                     { label: '📖 شرح لعبة صراحة', command: 'كيف لعب صراحه' }
                 ],
+                quoted: mek,
                 botIdKey: getConnBotIdKey(conn),
                 deleteOnVote: false,
                 closeOnCommands: ['قف صراحه'],
                 chatScopeKey: 'game_saraha'
             });
+            if (!openPoll) {
+                let msg = `🎭 *تم فتح غرفة لعبة الصراحة!* 🕵️‍♂️\n▪️ للانضمام: *انضمام* ثم *ابدأ*`;
+                await conn.sendMessage(rawId, { text: msg }, { quoted: mek });
+            }
             return true;
         }
 
@@ -1024,23 +1022,21 @@ const gameSaraha = async (mek, { conn }) => {
 
             game.voting = { candidate: sender, candidateName: candidateName, yesVotes: [], noVotes: [], msgId: mek.key.id };
 
-            let voteMsg = `🗳️ *طلب انضمام جديد للعبة الصراحة!* 👀\n\n` +
-                `👤 اللاعب @${rawNum} يطلب الدخول وسط الجيم المشتعل!\n\n` +
-                `📢 *للاعبين المنضمين للعبة حالياً فقط:* \n` +
-                `رد على الطلب بكتابة كلمة (*نعم*) للموافقة أو (*لا*) للرفض.\n` +
-                `⏰ مدة التصويت: *دقيقتين (2)* القرار للأغلبية، وعند التعادل نفتح دقيقة لتبديل الآراء أو قرعة البوت الحرة!`;
-            await conn.sendMessage(rawId, { text: voteMsg, mentions: [sender] }, { quoted: mek });
-            await delay(500);
-            await sendCommandPoll(conn, rawId, {
-                title: '🗳️ تصويت دخول لاعب جديد للصراحة:',
+            const votePoll = await sendCommandPoll(conn, rawId, {
+                title: `🗳️ تصويت دخول (${candidateName || rawNum}) للعبة الصراحة (دقيقتان):`,
                 options: [
                     { label: '✅ نعم أوافق على انضمامه', command: 'نعم' },
                     { label: '❌ لا أرفض انضمامه', command: 'لا' }
                 ],
+                quoted: mek,
                 botIdKey: getConnBotIdKey(conn),
                 deleteOnVote: false,
                 chatScopeKey: 'game_saraha_vote'
             });
+            if (!votePoll) {
+                let voteMsg = `🗳️ *طلب انضمام:* @${rawNum} — اكتب *نعم* أو *لا*`;
+                await conn.sendMessage(rawId, { text: voteMsg, mentions: [sender] }, { quoted: mek });
+            }
 
             game.voteTimeout = setTimeout(async () => {
                 if (conn.sarahaGames[id] && conn.sarahaGames[id].voting) {

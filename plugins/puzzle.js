@@ -132,32 +132,14 @@ const puzzleHandler = {
                 hintsUsed: 0, mode: chosenMode, shapes: randomShapes
             });
 
-            const activeBotName = client?.botName || 'الشادو';
-            let txt = `🧩 *جيم بازل ${activeBotName} الأسطوري بدأ!* 📊\n`;
-            txt += `*━━━━━━━━━━━━━━━━━━━━━*\n\n`;
-            txt += `🎯 المود الحالي: *[ مود الـ${chosenMode === 'اشكال' ? 'أشكال عشوائية 🎲' : 'أرقام سريعة 🔢'} ]*\n\n`;
-            
-            txt += `📋 *اللوحة الحالية الملتخبطة:*\n`;
+            let txt = `🧩 *جيم بازل (${chosenMode === 'اشكال' ? 'أشكال' : 'أرقام'})*\n\n`;
+            txt += `📋 *اللوحة الحالية:*\n`;
             txt += `${chosenMode === 'اشكال' ? renderShapeBoard(board, randomShapes) : renderNumberBoard(board)}\n\n`;
-            
-            txt += `🏆 *الهدف (الترتيب الصحيح للفوز):*\n`;
-            txt += `${renderTargetBoard(chosenMode, randomShapes)}\n\n`;
-            
-            txt += `*━━━━━━━━━━━━━━━━━━━━━*\n`;
-            txt += `❓ *كيف تلعب البازل؟*\n`;
-            txt += `• الهدف هو ترتيب اللوحة الملتخبطة لتصبح تماماً مثل اللوحة الهدف.\n`;
-            txt += `• المربع الأبيض (⬜) هو المكان الفاضي اللي تقدر تنقل القطع فيه.\n`;
-            txt += `• الوقت مفتوح تماماً، فكر بذكاء ورتبها براحتك! ✨\n\n`;
-            txt += `🎮 *الاوامر المتاحة أثناء اللعب:*\n`;
-            txt += `⬅️ *(فوق)*: لسحب القطعة اللي فوق الفراغ لتحت.\n`;
-            txt += `⬅️ *(تحت)*: لسحب القطعة اللي تحت الفراغ لفوق.\n`;
-            txt += `⬅️ *(يمين)*: لسحب القطعة اللي يمين الفراغ للشمال.\n`;
-            txt += `⬅️ *(شمال)*: لسحب القطعة اللي شمال الفراغ لليمين.\n`;
-            txt += `🔍 *(تلميح بازل)*: البوت يعطيك حركة ذكية تساعدك (متاح 3 مرات).\n`;
-            txt += `🛑 *(الغاء بازل)*: لإنهاء الجيم الحالي فوراً في أي وقت.`;
+            txt += `🏆 *الهدف:*\n`;
+            txt += `${renderTargetBoard(chosenMode, randomShapes)}`;
             
             await client.sendMessage(from, { text: txt }, { quoted: m });
-            await gameDelay(500);
+            await gameDelay(400);
             return await sendCommandPoll(client, from, {
                 title: '🧩 تحكم البازل — اضغط للتحريك:',
                 options: [
@@ -289,16 +271,11 @@ const puzzleHandler = {
                     });
                 } else {
                     let updateMsg = `🧩 *الحركة رقم: ${game.moves}*\n`;
-                    updateMsg += `-------------------------\n`;
-                    updateMsg += `📋 *لوحتك الحالية:*\n`;
-                    updateMsg += game.mode === 'اشكال' ? renderShapeBoard(game.board, game.shapes) : renderNumberBoard(game.board);
-                    updateMsg += `\n\n`;
-                    updateMsg += `🏆 *الهدف المطلوب تقليده:*\n`;
+                    updateMsg += `${game.mode === 'اشكال' ? renderShapeBoard(game.board, game.shapes) : renderNumberBoard(game.board)}\n\n`;
+                    updateMsg += `🏆 *الهدف:*\n`;
                     updateMsg += renderTargetBoard(game.mode, game.shapes);
-                    updateMsg += `\n-------------------------\n`;
-                    updateMsg += `🎮 تابع التحريك بالكتابة أو بالضغط على الاستطلاع أسفله...`;
                     await client.sendMessage(from, { text: updateMsg }, { quoted: m });
-                    await gameDelay(500);
+                    await gameDelay(400);
                     return await sendCommandPoll(client, from, {
                         title: `🧩 الحركة القادمة (رقم ${game.moves + 1}):`,
                         options: [

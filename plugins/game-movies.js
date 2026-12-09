@@ -191,22 +191,10 @@ const handler = async (m, conn) => {
         // 4. تأخير طبيعي قبل إرسال بطاقة تعليمات وتفاصيل الجولة مع حالة كتابة (Composing)
         await delay(1500);
         await conn.sendPresenceUpdate('composing', id).catch(() => {});
-        await delay(1200);
+        await delay(600);
 
-        const introCard = 
-            `🎬 *لـعـبـة خـمـن اسـم الـفـيـلـم* 🎬\n\n` +
-            `اسمع الريكورد ده لإفيه أو مشهد شهير وخمن اسم الفيلم إيه! 👂🎙️\n\n` +
-            `✨ *التصنيف:* مشاهد وإفيهات سينمائية حقيقية 100% بأصوات الممثلين الأصلية 🎭🇪🇬\n` +
-            `🎁 *الجائزة:* *1000 نقطة* لأول إجابة صحيحة! 💰\n` +
-            `⏱️ *الوقت المتاح:* 3 دقائق\n\n` +
-            `💡 *[ تلميح افلام ]* : لمساعدتك في معرفة الفيلم\n` +
-            `🛑 *[ انسحاب افلام ]* : للاستسلام وكشف اسم الفيلم\n` +
-            `❌ *[ الغاء افلام ]* : لإلغاء الجولة (لمنشئها)`;
-
-        await conn.sendMessage(id, { text: introCard });
-        await delay(500);
-        await sendCommandPoll(conn, id, {
-            title: '🎬 مساعدات لعبة الأفلام:',
+        const moviePoll = await sendCommandPoll(conn, id, {
+            title: '🎬 لعبة خمن اسم الفيلم (3 دقائق | 1000 نقطة) — استمع للمقطع وخمّن:',
             options: [
                 { label: '💡 تلميح افلام', command: 'تلميح افلام' },
                 { label: '🛑 انسحاب افلام (كشف الفيلم)', command: 'انسحاب افلام' },
@@ -216,6 +204,10 @@ const handler = async (m, conn) => {
             botIdKey: getConnBotIdKey(conn),
             chatScopeKey: 'game_movies'
         });
+        if (!moviePoll) {
+            const introCard = `🎬 *خمن اسم الفيلم* (3 دقائق | 1000 نقطة) — *تلميح افلام* / *انسحاب افلام*`;
+            await conn.sendMessage(id, { text: introCard });
+        }
         return true;
     }
 

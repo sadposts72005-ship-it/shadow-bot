@@ -197,15 +197,9 @@ const handler = async (m, conn) => {
 
     await waitAndReact(conn, id, m);
     await conn.sendMessage(id, { text: theme.build([
-        { type: 'title', text: '🧩 لـعـبـة رتـب الـحـروف 🧩' },
-        { type: 'subtitle', text: 'اجمع الحروف دي عشان تكوّن الكلمة الصح' },
-        { type: 'divider' },
+        { type: 'title', text: '🧩 رتـب الـحـروف 🧩' },
         { type: 'info', label: 'الحروف المبعثرة', value: `[  ${scrambledLetters}  ]` },
-        { type: 'divider' },
-        { type: 'line', text: '⏱️ الوقت: 2 دقيقة | 🎁 الجائزة: 300 نقطة' },
-        { type: 'line', text: `💡 التلميح المباشر للكلمة: من فئة ( ${wordCategory} )` },
-        { type: 'line', text: '💡 لطلب تلميح حروف اكتب: تلميح رتب 💡' },
-        { type: 'line', text: '💡 للاستسلام اكتب: غلب حماري 🛑' }
+        { type: 'line', text: `💡 الفئة: ( ${wordCategory} ) | ⏱️ دقيقتين | 🎁 300 نقطة` }
     ]) }, { quoted: m });
     await sendCommandPoll(conn, id, {
         title: '📝 مساعدات لعبة رتب الحروف:',

@@ -143,7 +143,7 @@ const handler = async (m, conn) => {
 
         await triggerEffects();
         let sentMsg = await conn.sendMessage(id, {
-            text: `🏃‍♂️ *سؤال كروي جديد للاعيبة الجروب!* ⚽\n\n❔ *السؤال:* ${randomQuestion.q}\n\n❌ _لإلغاء السؤال اكتب: *الغاء كوره*_\n⚠️ _تنبيه: لازم تعمل ريبلاي (رد) على الرسالة دي عشان إجابتك تتحسب!_\n⏱️ _الوقت المتاح: دقيقتان فقط!_`
+            text: `⚽ *خمن اللاعب:* ${randomQuestion.q}\n_(اعمل ريبلاي على الرسالة دي بالإجابة)_`
         }, { quoted: m });
 
         conn.football[id] = {

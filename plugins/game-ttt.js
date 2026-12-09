@@ -51,10 +51,9 @@ async function sendBoard(conn, id, board, m, mode, result = null) {
         sections.push({ type: 'line', text: '👉 الدور الحالي على اللاعب التالي.. أرسل رقم المربع (1-9)' });
     }
 
-    await conn.sendMessage(id, { text: shadowTheme.build(sections) }, { quoted: m });
-
     const botIdKey = getConnBotIdKey(conn);
     if (result) {
+        await conn.sendMessage(id, { text: shadowTheme.build(sections) }, { quoted: m });
         await delay(500);
         await sendCommandPoll(conn, id, {
             title: '🎮 انتهت جولة XO — ماذا تريد الآن؟',
@@ -75,7 +74,8 @@ async function sendBoard(conn, id, board, m, mode, result = null) {
             }
         });
         moveOptions.push({ label: '🏳️ إلغاء لعبة XO', command: 'الغاء اكس او' });
-        await delay(500);
+        await conn.sendMessage(id, { text: boardStr }, { quoted: m });
+        await delay(400);
         await sendCommandPoll(conn, id, {
             title: '❌⭕ اضغط على المربع اللي عايز تلعب فيه:',
             options: moveOptions,
@@ -238,28 +238,23 @@ const handler = async (m, conn) => {
             }
         }, 45000);
 
-        let pvpWaitMsg = shadowTheme.build([
-            { type: 'title', text: '📦 تم فتح غرفة تحدي XO جديدة!' },
-            { type: 'spacer' },
-            { type: 'line', text: '🎮 المطلوب لاعبين اثنين للعب معاً.' },
-            { type: 'line', text: '✍️ لانضمام اللاعب الأول واللاعب الثاني، اكتبوا: (*انضمام*)' },
-            { type: 'divider' },
-            { type: 'line', text: '⏱️ وقت انتظار اكتمال الغرفة: 45 ثانية.' }
-        ]);
         await waitAndReact(conn, id, m);
-        await conn.sendMessage(id, { text: pvpWaitMsg }, { quoted: m });
-        await delay(500);
-        await sendCommandPoll(conn, id, {
-            title: '⚔️ غرفة تحدي XO — اضغط للانضمام:',
+        const pvpPoll = await sendCommandPoll(conn, id, {
+            title: '⚔️ غرفة تحدي XO (تنتظر لاعبين — 45 ثانية) — اضغط للانضمام:',
             options: [
                 { label: '✋ انضمام للتحدي الآن', command: 'انضمام' },
                 { label: '🏳️ إلغاء الغرفة', command: 'الغاء اكس او' }
             ],
+            quoted: m,
             botIdKey: getConnBotIdKey(conn),
             deleteOnVote: false,
             closeOnCommands: ['الغاء اكس او'],
             chatScopeKey: 'game_ttt'
         });
+        if (!pvpPoll) {
+            let pvpWaitMsg = `⚔️ *غرفة تحدي XO مفتوحة!* اكتب *انضمام* (45 ثانية)`;
+            await conn.sendMessage(id, { text: pvpWaitMsg }, { quoted: m });
+        }
         return true;
     }
     return false;

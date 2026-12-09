@@ -200,13 +200,7 @@ const handler = async (m, conn) => {
             await triggerEffects();
             await conn.sendMessage(id, {
                 image: { url: img },
-                caption: `🎭 *لـعـبـة احـزر الـشـخـصـيـة* 🎭\n\n` +
-                         `احزر صاحب الصورة الي قدامك دي واكتب اسمه فوراً!\n\n` +
-                         `🎬 *الأنمي:* ${anime}\n` +
-                         `⏱️ الوقت: *60 ثانية* | 🎁 الجائزة: *500 نقطة*\n` +
-                         `💡 لطلب تلميح اكتب: *تلميح احزر*\n` +
-                         `🛑 للاستسلام اكتب: *انسحاب احزر*\n` +
-                         `❌ _لإلغاء السؤال اكتب: *الغاء احزر* (لمنشئ الجولة)_`
+                caption: `🎭 *احزر الشخصية* | 🎬 ${anime}\n⏱️ 60 ثانية | 🎁 500 نقطة`
             }, { quoted: m });
             await delay(500);
             await sendCommandPoll(conn, id, {
