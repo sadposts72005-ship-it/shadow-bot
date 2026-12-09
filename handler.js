@@ -10,7 +10,7 @@ import gameBakasa from './plugins/game-bakasa.js';
 import gamePuzzle from './plugins/puzzle.js';
 import gameMovies from './plugins/game-movies.js';
 import { handleMarriageCommand } from './plugins/game-marriage.js';
-import menuHandler from './plugins/menu.js';
+import menuHandler, { getCommandExplanation } from './plugins/menu.js';
 import fontsModule, { handleFontsCommand } from './plugins/fonts.js';
 import translateModule, { handleTranslateCommand, checkTranslateSession } from './plugins/translate.js';
 import downloaderModule, { handleConvertCommand, checkConvertSession } from './plugins/downloader.js';
@@ -2244,6 +2244,7 @@ export async function handleAllMessages(mek, currentConn) {
                     const cleanCheck = normalizedBody.replace(/^[./#!]/, '').trim();
                     const isGameStarter = /^(كوره|كورة|لعبة الكورة|احزر|احذر|رتب|ترتيب|xo|اكس او|صراحه|صراحة|بكاسه|بكاسة|بازل|puzzle|فيلم|افلام|زواج|جواز|زوجني)$/i.test(cleanCheck);
                     const isGeneralCmd = /^(اوامر|الاوامر|أوامر|الأوامر|منيو|المنيو|مطور|المطور|بنج|ping)$/i.test(cleanCheck) ||
+                        /^شرح_امر(?:\s|$)/i.test(cleanCheck) ||
                         /^(?:سؤال|سوال|السؤال|ai|ذكاء)(?:\s|$)/i.test(cleanCheck) ||
                         /^(?:@\S+\s+)*(?:(?:الغاء|إلغاء|القاء|ايقاف|إيقاف|حذف|مسح|سحب)\s*)?(?:(?:استخدم|استخدام)\s+)?كشف\s*(?:ال)?رقم(?:\s|$)/i.test(cleanCheck);
                     if (isGameStarter || isGeneralCmd) {
@@ -2273,6 +2274,20 @@ export async function handleAllMessages(mek, currentConn) {
             }
         }
 
+
+        // =========================================================================
+        // 📖 [شرح الأمر أو اللعبة عند اختيارها من استطلاع المنيو]
+        // =========================================================================
+        const explainCmdMatch = normalizedBody.match(/^شرح_امر\s+(.+)$/i);
+        if (explainCmdMatch) {
+            const explainText = getCommandExplanation(explainCmdMatch[1], botName);
+            if (explainText) {
+                await respondWithStrictTiming('📖', async () => {
+                    await currentConn.sendMessage(from, { text: explainText }, { quoted: mek });
+                });
+                return;
+            }
+        }
 
         // =========================================================================
         // 🔍 [أوامر كشف رقم + صلاحية استخدام كشف رقم (للحج شادو الأساسي فقط أو من يأذن له)]
