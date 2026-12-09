@@ -810,8 +810,100 @@ function convertMp3ToOpus(mp3Buffer) {
 }
 
 
+const songSearchCache = new Map();
+const SONG_SEARCH_CACHE_MAX = 25;
+const SONG_SEARCH_CACHE_TTL_MS = 10 * 60 * 1000;
+
+function cleanupStaleSongTempFiles() {
+    try {
+        const tmpDir = os.tmpdir();
+        const now = Date.now();
+        for (const name of fs.readdirSync(tmpDir)) {
+            if (!name.startsWith('shadow_song_')) continue;
+            const fullPath = path.join(tmpDir, name);
+            try {
+                const st = fs.statSync(fullPath);
+                if (now - st.mtimeMs > 5 * 60 * 1000) {
+                    fs.unlinkSync(fullPath);
+                }
+            } catch (_) {}
+        }
+    } catch (_) {}
+}
+
+function enqueueSongDownload(taskFn) {
+    const prev = global.__shadowSongQueue || Promise.resolve();
+    const run = prev.catch(() => {}).then(() => taskFn());
+    global.__shadowSongQueue = run.catch(() => {});
+    return run;
+}
+
 async function searchYouTubeSong(query) {
     if (!query) return null;
+    const cacheKey = normalizeArabic(query).toLowerCase().replace(/\s+/g, ' ').trim();
+    const cached = songSearchCache.get(cacheKey);
+    if (cached && (Date.now() - cached.ts) < SONG_SEARCH_CACHE_TTL_MS) {
+        return cached.data;
+    }
+
+    const storeAndReturn = (data) => {
+        if (data && data.videoId) {
+            if (songSearchCache.size >= SONG_SEARCH_CACHE_MAX) {
+                const oldest = songSearchCache.keys().next().value;
+                if (oldest) songSearchCache.delete(oldest);
+            }
+            songSearchCache.set(cacheKey, { ts: Date.now(), data });
+        }
+        return data;
+    };
+
+    // 1. البحث الأخف والأسرع (ytdl-lite JSON ~650ms بدون سحب صفحة HTML ضخمة)
+    try {
+        const results = await ytdlSearch(query, { limit: 2 });
+        const list = Array.isArray(results) ? results : (results?.videos || results?.results || []);
+        const first = list.find(v => v?.videoId || v?.id);
+        if (first) {
+            const videoId = first.videoId || first.id;
+            const durText = typeof first.duration === 'string'
+                ? first.duration
+                : (first.duration?.timestamp || 'غير محدد');
+            const authorText = typeof first.author === 'string'
+                ? first.author
+                : (first.author?.name || first.channel || 'YouTube');
+            return storeAndReturn({
+                videoId,
+                title: first.title || query,
+                duration: durText,
+                durationSec: Number(first.seconds || first.duration?.seconds || 0),
+                channel: authorText,
+                thumbnail: first.thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+                url: `https://youtu.be/${videoId}`
+            });
+        }
+    } catch (e) {
+        console.error('ytdl-lite search error:', e?.message || e);
+    }
+
+    // 2. بديل: btch-downloader yts (JSON خفيف)
+    try {
+        const ytsRes = await btchDownloader.yts(query);
+        const first = ytsRes?.result?.all?.find(v => v?.videoId);
+        if (first?.videoId) {
+            return storeAndReturn({
+                videoId: first.videoId,
+                title: first.title || query,
+                duration: first.timestamp || 'غير محدد',
+                durationSec: Number(first.seconds || 0),
+                channel: first.author?.name || 'YouTube',
+                thumbnail: first.thumbnail || `https://i.ytimg.com/vi/${first.videoId}/hqdefault.jpg`,
+                url: `https://youtu.be/${first.videoId}`
+            });
+        }
+    } catch (e) {
+        console.error('btch yts fallback error:', e?.message || e);
+    }
+
+    // 3. بديل أخير: صفحة يوتيوب (إذا تعطل المصدران الخفيفان)
     try {
         const url = 'https://www.youtube.com/results?search_query=' + encodeURIComponent(query);
         const controller = new AbortController();
@@ -846,184 +938,214 @@ async function searchYouTubeSong(query) {
                     }
                     const channel = v.ownerText?.runs?.[0]?.text || 'YouTube';
                     const thumbnail = v.thumbnail?.thumbnails?.slice(-1)?.[0]?.url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
-                    return { videoId, title, duration, durationSec, channel, thumbnail, url: 'https://youtu.be/' + videoId };
+                    return storeAndReturn({ videoId, title, duration, durationSec, channel, thumbnail, url: 'https://youtu.be/' + videoId });
                 }
             }
         }
     } catch (e) {
-        console.error('YouTube search HTML error:', e?.message || e);
-    }
-
-    // بديل 1: ytdl-lite search
-    try {
-        const results = await ytdlSearch(query, { limit: 3 });
-        const list = Array.isArray(results) ? results : (results?.videos || results?.results || []);
-        const first = list.find(v => v?.videoId || v?.id);
-        if (first) {
-            const videoId = first.videoId || first.id;
-            return {
-                videoId,
-                title: first.title || query,
-                duration: first.duration?.timestamp || first.duration || 'غير محدد',
-                durationSec: Number(first.duration?.seconds || first.seconds || 0),
-                channel: first.author?.name || first.channel || 'YouTube',
-                thumbnail: first.thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-                url: `https://youtu.be/${videoId}`
-            };
-        }
-    } catch (e) {
-        console.error('ytdl-lite search fallback error:', e?.message || e);
-    }
-
-    // بديل 2: btch-downloader yts
-    try {
-        const ytsRes = await btchDownloader.yts(query);
-        const first = ytsRes?.result?.all?.find(v => v?.videoId);
-        if (first?.videoId) {
-            return {
-                videoId: first.videoId,
-                title: first.title || query,
-                duration: first.timestamp || 'غير محدد',
-                durationSec: Number(first.seconds || 0),
-                channel: first.author?.name || 'YouTube',
-                thumbnail: first.thumbnail || `https://i.ytimg.com/vi/${first.videoId}/hqdefault.jpg`,
-                url: `https://youtu.be/${first.videoId}`
-            };
-        }
-    } catch (e) {
-        console.error('btch yts fallback error:', e?.message || e);
+        console.error('YouTube search HTML fallback error:', e?.message || e);
     }
 
     return null;
 }
 
-function convertMp4BufferToMp3(mp4Buffer) {
-    return new Promise((resolve) => {
+function streamUrlToTempFile(dlUrl, ext = 'mp3', minBytes = 32 * 1024, maxBytes = 48 * 1024 * 1024) {
+    if (!dlUrl) return Promise.resolve(null);
+    return new Promise(async (resolve) => {
         const randId = Math.random().toString(36).substring(2, 8);
-        const tmpInput = path.join(os.tmpdir(), `song_in_${Date.now()}_${randId}.mp4`);
-        const tmpOutput = path.join(os.tmpdir(), `song_out_${Date.now()}_${randId}.mp3`);
-        const ffBin = ffmpegPath || 'ffmpeg';
-        try {
-            fs.writeFileSync(tmpInput, mp4Buffer);
-            const ff = spawn(ffBin, [
-                '-y',
-                '-i', tmpInput,
-                '-vn',
-                '-c:a', 'libmp3lame',
-                '-b:a', '128k',
-                tmpOutput
-            ]);
-            ff.on('close', (code) => {
-                try { if (fs.existsSync(tmpInput)) fs.unlinkSync(tmpInput); } catch (_) {}
-                if (code === 0 && fs.existsSync(tmpOutput)) {
-                    try {
-                        const outBuf = fs.readFileSync(tmpOutput);
-                        try { fs.unlinkSync(tmpOutput); } catch (_) {}
-                        if (outBuf && outBuf.length > 32 * 1024) return resolve(outBuf);
-                    } catch (_) {}
-                }
-                try { if (fs.existsSync(tmpOutput)) fs.unlinkSync(tmpOutput); } catch (_) {}
-                resolve(null);
-            });
-            ff.on('error', () => {
-                try { if (fs.existsSync(tmpInput)) fs.unlinkSync(tmpInput); } catch (_) {}
-                try { if (fs.existsSync(tmpOutput)) fs.unlinkSync(tmpOutput); } catch (_) {}
-                resolve(null);
-            });
-        } catch (_) {
-            try { if (fs.existsSync(tmpInput)) fs.unlinkSync(tmpInput); } catch (_) {}
-            try { if (fs.existsSync(tmpOutput)) fs.unlinkSync(tmpOutput); } catch (_) {}
-            resolve(null);
-        }
-    });
-}
+        const tmpFile = path.join(os.tmpdir(), `shadow_song_${Date.now()}_${randId}.${ext}`);
+        let settled = false;
+        const cleanupAndResolve = (val) => {
+            if (settled) return;
+            settled = true;
+            if (!val) {
+                try { if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile); } catch (_) {}
+            }
+            resolve(val);
+        };
 
-async function fetchFullSongMp3Buffer(youtubeUrl, songTitle, videoId = null) {
-    const isValidAudioBuffer = (buf) => {
-        if (!buf || buf.length < 32 * 1024) return false;
-        const headText = buf.subarray(0, 200).toString('utf8').toLowerCase();
-        return !headText.includes('<!doctype') && !headText.includes('<html');
-    };
-
-    const downloadFromDirectUrl = async (dlUrl, minBytes = 64 * 1024) => {
-        if (!dlUrl) return null;
         try {
             const res = await axios.get(dlUrl, {
-                responseType: 'arraybuffer',
-                timeout: 90000,
+                responseType: 'stream',
+                timeout: 35000,
                 maxRedirects: 5,
-                maxContentLength: 65 * 1024 * 1024,
                 headers: {
                     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
                     'Referer': 'https://y2down.cc/'
                 }
             });
-            const buf = Buffer.from(res.data);
-            if (buf.length >= minBytes && isValidAudioBuffer(buf)) return buf;
-        } catch (e) {
-            console.error('⚠️ [Song MP3 Buffer Error]:', e?.message || e);
-        }
-        return null;
-    };
-
-    const canonicalUrl = videoId ? `https://www.youtube.com/watch?v=${videoId}` : youtubeUrl;
-
-    // 1. المحاولة الأساسية: ytdl-lite ytmp3 (الأغنية كاملة بصيغة MP3 من يوتيوب)
-    if (canonicalUrl) {
-        try {
-            const res = await ytmp3(canonicalUrl, 'best', { timeout: 25000, maxWaitMs: 90000, retries: 2 });
-            if (res && res.status && res.url) {
-                const buf = await downloadFromDirectUrl(res.url);
-                if (buf) return { buffer: buf, isFull: true };
+            const ct = String(res.headers?.['content-type'] || '').toLowerCase();
+            if (ct.includes('text/html')) {
+                res.data.destroy();
+                return cleanupAndResolve(null);
             }
-        } catch (e) {
-            console.error('⚠️ [Song ytmp3 Error]:', e?.message || e);
-        }
 
-        // 2. بديل: سحب الفيديو وتحويله لـ MP3 كامل عبر ffmpeg-static (لا يقص الأغنية أبداً)
-        try {
-            const vRes = await ytmp4(canonicalUrl, '360', { timeout: 25000, maxWaitMs: 90000, retries: 2 });
-            if (vRes && vRes.status && vRes.url) {
-                const mp4Buf = await downloadFromDirectUrl(vRes.url);
-                if (mp4Buf) {
-                    const mp3FromVid = await convertMp4BufferToMp3(mp4Buf);
-                    if (isValidAudioBuffer(mp3FromVid)) {
-                        return { buffer: mp3FromVid, isFull: true };
+            const writer = fs.createWriteStream(tmpFile);
+            let totalBytes = 0;
+            let checkedHeader = false;
+
+            const abortStream = () => {
+                try { res.data.destroy(); } catch (_) {}
+                try { writer.destroy(); } catch (_) {}
+                cleanupAndResolve(null);
+            };
+
+            res.data.on('data', (chunk) => {
+                totalBytes += chunk.length;
+                if (!checkedHeader) {
+                    checkedHeader = true;
+                    const head = chunk.subarray(0, 200).toString('utf8').toLowerCase();
+                    if (head.includes('<!doctype') || head.includes('<html')) {
+                        abortStream();
+                        return;
                     }
+                }
+                if (totalBytes > maxBytes) {
+                    abortStream();
+                }
+            });
+
+            res.data.on('error', () => abortStream());
+            writer.on('error', () => abortStream());
+            writer.on('finish', () => {
+                if (settled) return;
+                if (totalBytes < minBytes) {
+                    return cleanupAndResolve(null);
+                }
+                cleanupAndResolve({ filePath: tmpFile, size: totalBytes });
+            });
+
+            res.data.pipe(writer);
+        } catch (e) {
+            console.error('⚠️ [Song Stream Error]:', e?.message || e);
+            cleanupAndResolve(null);
+        }
+    });
+}
+
+function convertMp4FileToMp3File(tmpInputPath) {
+    return new Promise((resolve) => {
+        if (!tmpInputPath || !fs.existsSync(tmpInputPath)) return resolve(null);
+        const randId = Math.random().toString(36).substring(2, 8);
+        const tmpOutput = path.join(os.tmpdir(), `shadow_song_${Date.now()}_${randId}.mp3`);
+        const ffBin = ffmpegPath || 'ffmpeg';
+        let ffProc = null;
+        let killTimer = null;
+        const finish = (resObj) => {
+            if (killTimer) clearTimeout(killTimer);
+            try { if (fs.existsSync(tmpInputPath)) fs.unlinkSync(tmpInputPath); } catch (_) {}
+            if (!resObj) {
+                try { if (fs.existsSync(tmpOutput)) fs.unlinkSync(tmpOutput); } catch (_) {}
+            }
+            resolve(resObj);
+        };
+        try {
+            ffProc = spawn(ffBin, [
+                '-y',
+                '-threads', '1',
+                '-i', tmpInputPath,
+                '-vn',
+                '-c:a', 'libmp3lame',
+                '-b:a', '96k',
+                '-ac', '2',
+                '-ar', '44100',
+                tmpOutput
+            ]);
+            killTimer = setTimeout(() => {
+                try { ffProc?.kill('SIGKILL'); } catch (_) {}
+            }, 45000);
+
+            ffProc.on('close', (code) => {
+                if (code === 0 && fs.existsSync(tmpOutput)) {
+                    try {
+                        const st = fs.statSync(tmpOutput);
+                        if (st.size > 32 * 1024) {
+                            return finish({ filePath: tmpOutput, size: st.size });
+                        }
+                    } catch (_) {}
+                }
+                finish(null);
+            });
+            ffProc.on('error', () => finish(null));
+        } catch (_) {
+            finish(null);
+        }
+    });
+}
+
+async function fetchFullSongMp3File(youtubeUrl, songTitle, videoId = null, durationSec = 0) {
+    cleanupStaleSongTempFiles();
+    const canonicalUrl = videoId ? `https://www.youtube.com/watch?v=${videoId}` : youtubeUrl;
+    if (!canonicalUrl) return null;
+
+    // 1. المصدر الأسرع والأخف: David Cyril MP3 مباشر (بدون ffmpeg وبدون سحب في الرام)
+    try {
+        const dcRes = await axios.get(`https://apis.davidcyriltech.my.id/download/ytmp3?url=${encodeURIComponent(canonicalUrl)}`, { timeout: 12000 });
+        const dlUrl = dcRes.data?.result?.download_url || dcRes.data?.result?.url;
+        if (dlUrl) {
+            const streamed = await streamUrlToTempFile(dlUrl, 'mp3', 64 * 1024);
+            if (streamed) return { ...streamed, isFull: true };
+        }
+    } catch (e) {
+        console.error('⚠️ [Song DavidCyril Error]:', e?.message || e);
+    }
+
+    // 2. بديل خفيف: btch-downloader youtube mp3 (بحد زمني 12 ثانية)
+    let cachedBt = null;
+    try {
+        cachedBt = await Promise.race([
+            btchDownloader.youtube(canonicalUrl),
+            new Promise((_, rej) => setTimeout(() => rej(new Error('btch timeout')), 12000))
+        ]);
+        if (cachedBt?.status && cachedBt.mp3) {
+            const streamed = await streamUrlToTempFile(cachedBt.mp3, 'mp3', 64 * 1024);
+            if (streamed) return { ...streamed, isFull: true };
+        }
+    } catch (_) {}
+
+    // 3. بديل ytdl-lite ytmp3 (جودة 128 بمهلة مختصرة لتجنب تعليق السيرفر)
+    try {
+        const res = await ytmp3(canonicalUrl, '128', { timeout: 10000, maxWaitMs: 22000, retries: 1 });
+        if (res && res.status && res.url) {
+            const streamed = await streamUrlToTempFile(res.url, 'mp3', 64 * 1024);
+            if (streamed) return { ...streamed, isFull: true };
+        }
+    } catch (e) {
+        console.error('⚠️ [Song ytmp3 Error]:', e?.message || e);
+    }
+
+    // 4. بديل SaveFrom المباشر للـ MP3
+    try {
+        const sf = await axios.get(`https://api.siputzx.my.id/api/d/savefrom?url=${encodeURIComponent(canonicalUrl)}`, { timeout: 12000 });
+        const urls = sf.data?.data?.[0]?.data?.[0]?.url || [];
+        const audioObj = urls.find(u => u.type === 'mp3' || u.ext === 'mp3' || u.audio === true);
+        if (audioObj?.url) {
+            const streamed = await streamUrlToTempFile(audioObj.url, 'mp3', 64 * 1024);
+            if (streamed) return { ...streamed, isFull: true };
+        }
+    } catch (_) {}
+
+    // 5. حل طوارئ فقط للأغاني القصيرة/المتوسطة (<= 12 دقيقة): ستريم للقرص ثم تحويل أحادي الثريد بـ 96k
+    if (!durationSec || durationSec <= 720) {
+        if (cachedBt?.status && cachedBt.mp4) {
+            const mp4File = await streamUrlToTempFile(cachedBt.mp4, 'mp4', 64 * 1024);
+            if (mp4File) {
+                const mp3File = await convertMp4FileToMp3File(mp4File.filePath);
+                if (mp3File) return { ...mp3File, isFull: true };
+            }
+        }
+        try {
+            const vRes = await ytmp4(canonicalUrl, '360', { timeout: 10000, maxWaitMs: 25000, retries: 1 });
+            if (vRes && vRes.status && vRes.url) {
+                const mp4File = await streamUrlToTempFile(vRes.url, 'mp4', 64 * 1024);
+                if (mp4File) {
+                    const mp3File = await convertMp4FileToMp3File(mp4File.filePath);
+                    if (mp3File) return { ...mp3File, isFull: true };
                 }
             }
         } catch (e) {
             console.error('⚠️ [Song ytmp4->mp3 fallback Error]:', e?.message || e);
         }
-
-        // 3. بديل btch-downloader youtube
-        try {
-            const bt = await btchDownloader.youtube(canonicalUrl);
-            if (bt?.status) {
-                if (bt.mp3) {
-                    const buf = await downloadFromDirectUrl(bt.mp3);
-                    if (buf) return { buffer: buf, isFull: true };
-                }
-                if (bt.mp4) {
-                    const mp4Buf = await downloadFromDirectUrl(bt.mp4);
-                    if (mp4Buf) {
-                        const mp3FromBt = await convertMp4BufferToMp3(mp4Buf);
-                        if (isValidAudioBuffer(mp3FromBt)) return { buffer: mp3FromBt, isFull: true };
-                    }
-                }
-            }
-        } catch (_) {}
-
-        // 4. بديل SaveFrom المباشر للأغنية الكاملة
-        try {
-            const sf = await axios.get(`https://api.siputzx.my.id/api/d/savefrom?url=${encodeURIComponent(canonicalUrl)}`, { timeout: 20000 });
-            const urls = sf.data?.data?.[0]?.data?.[0]?.url || [];
-            const audioObj = urls.find(u => u.type === 'mp3' || u.ext === 'mp3' || u.audio === true);
-            if (audioObj?.url) {
-                const buf = await downloadFromDirectUrl(audioObj.url);
-                if (buf) return { buffer: buf, isFull: true };
-            }
-        } catch (_) {}
     }
 
     return null;
@@ -2691,30 +2813,37 @@ const datelsHandler = {
                             }
                         }
 
-                        // إرسال الأغنية كاملة كملف موسيقى MP3 (وليس فويس PTT قصير)
+                        // إرسال الأغنية كاملة عبر طابور واحد منظم وبالستريمنج المباشر من القرص لتقليل استهلاك الرام والـ CPU
                         try {
-                            const mp3Res = await fetchFullSongMp3Buffer(songData.url, songData.title, songData.videoId);
-                            if (mp3Res && mp3Res.buffer && mp3Res.buffer.length > 0) {
-                                const safeFileTitle = (songData.title || songName).replace(/[\\/:*?"<>|]/g, '_').slice(0, 70);
-                                if (mp3Res.buffer.length > 45 * 1024 * 1024) {
-                                    await currentConn.sendMessage(from, {
-                                        document: mp3Res.buffer,
-                                        mimetype: 'audio/mpeg',
-                                        fileName: `${safeFileTitle}.mp3`
-                                    }, { quoted: mek });
+                            await enqueueSongDownload(async () => {
+                                const mp3Res = await fetchFullSongMp3File(songData.url, songData.title, songData.videoId, songData.durationSec);
+                                if (mp3Res && mp3Res.filePath && fs.existsSync(mp3Res.filePath)) {
+                                    try {
+                                        const safeFileTitle = (songData.title || songName).replace(/[\\/:*?"<>|]/g, '_').slice(0, 70);
+                                        if (mp3Res.size > 45 * 1024 * 1024) {
+                                            await currentConn.sendMessage(from, {
+                                                document: { url: mp3Res.filePath },
+                                                mimetype: 'audio/mpeg',
+                                                fileName: `${safeFileTitle}.mp3`
+                                            }, { quoted: mek });
+                                        } else {
+                                            await currentConn.sendMessage(from, {
+                                                audio: { url: mp3Res.filePath },
+                                                mimetype: 'audio/mpeg',
+                                                ptt: false,
+                                                fileName: `${safeFileTitle}.mp3`
+                                            }, { quoted: mek });
+                                        }
+                                    } finally {
+                                        try { if (fs.existsSync(mp3Res.filePath)) fs.unlinkSync(mp3Res.filePath); } catch (_) {}
+                                        try { if (typeof global.gc === 'function') global.gc(); } catch (_) {}
+                                    }
                                 } else {
                                     await currentConn.sendMessage(from, {
-                                        audio: mp3Res.buffer,
-                                        mimetype: 'audio/mpeg',
-                                        ptt: false,
-                                        fileName: `${safeFileTitle}.mp3`
+                                        text: '⚠️ تعذر تحميل ملف الـ MP3 الكامل حالياً، يمكنك فتح الأغنية كاملة من رابط يوتيوب أعلاه.'
                                     }, { quoted: mek });
                                 }
-                            } else {
-                                await currentConn.sendMessage(from, {
-                                    text: '⚠️ تعذر تحميل ملف الـ MP3 الكامل حالياً، يمكنك فتح الأغنية كاملة من رابط يوتيوب أعلاه.'
-                                }, { quoted: mek });
-                            }
+                            });
                         } catch (audioErr) {
                             console.error('Audio MP3 fetch error:', audioErr?.message || audioErr);
                         }
