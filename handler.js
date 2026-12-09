@@ -17,7 +17,6 @@ import downloaderModule, { handleConvertCommand, checkConvertSession } from './p
 import datelsHandler, { extractMessageBody, extractTarget } from './plugins/datels.js';
 import { handleAiCommand } from './plugins/ai.js';
 import { decryptIncomingPollVote, getConnBotIdKey } from './core/polls.js';
-import { captureViewOnceMessage, resolveViewOnceMedia } from './core/viewonce.js';
 import { dispatchBalancedSubBotPairing } from './core/bridge_worker.js';
 import { 
     requestSubBotPairing, 
@@ -1334,9 +1333,6 @@ export async function handleAllMessages(mek, currentConn) {
             };
         }
 
-        // 📸 التقاط بيانات رسائل المرة الواحدة (View-Once) فور وصولها حتى بدون نص
-        await captureViewOnceMessage(mek);
-
         // 🔓 جلب النص بأعلى مرونة لفك تشفير كافة أنواع الرسائل
         const body = extractMessageBody(mek);
         let textLower = body.toLowerCase().trim();
@@ -2249,7 +2245,6 @@ export async function handleAllMessages(mek, currentConn) {
                     const isGameStarter = /^(كوره|كورة|لعبة الكورة|احزر|احذر|رتب|ترتيب|xo|اكس او|صراحه|صراحة|بكاسه|بكاسة|بازل|puzzle|فيلم|افلام|زواج|جواز|زوجني)$/i.test(cleanCheck);
                     const isGeneralCmd = /^(اوامر|الاوامر|أوامر|الأوامر|منيو|المنيو|مطور|المطور|بنج|ping)$/i.test(cleanCheck) ||
                         /^(?:سؤال|سوال|السؤال|ai|ذكاء)(?:\s|$)/i.test(cleanCheck) ||
-                        /^(?:كشف(?:\s+(?:الصور[هة]|الفيديو|مرة\s*واحد[هة]|الرساله|الرسالة))?|اكشف)$/i.test(cleanCheck) ||
                         /^(?:@\S+\s+)*(?:(?:الغاء|إلغاء|القاء|ايقاف|إيقاف|حذف|مسح|سحب)\s*)?(?:(?:استخدم|استخدام)\s+)?كشف\s*(?:ال)?رقم(?:\s|$)/i.test(cleanCheck);
                     if (isGameStarter || isGeneralCmd) {
                         if (mainBotPresentInRoom) {
@@ -2488,37 +2483,6 @@ export async function handleAllMessages(mek, currentConn) {
                     await currentConn.sendMessage(from, {
                         text: notFoundMsg,
                         mentions: targetUser.includes('@') ? [targetUser] : []
-                    }, { quoted: mek });
-                }
-            });
-            return;
-        }
-
-        // =========================================================================
-        // 👁️ [أمر كشف - إعادة إرسال الصور والفيديوهات المرسلة مرة واحدة (View-Once)]
-        // =========================================================================
-        if (/^(?:\.|\/|!)?(?:كشف(?:\s+(?:الصور[هة]|الفيديو|مرة\s*واحد[هة]|الرساله|الرسالة))?|اكشف)$/i.test(normalizedBody)) {
-            await respondWithStrictTiming('👁️', async () => {
-                const revealed = await resolveViewOnceMedia(mek, currentConn);
-                if (!revealed || !revealed.buffer) {
-                    const hasQuote = Boolean(extractContextInfo(mek)?.stanzaId || extractContextInfo(mek)?.quotedMessage);
-                    const errText = hasQuote
-                        ? '❌ *تعذر كشف الميديا!* تأكد إنك عامل ريبلاي على صورة أو فيديو مبعوت مرة واحدة لم تنتهِ صلاحيته.'
-                        : '⚠️ *رد (ريبلاي) على الصورة أو الفيديو اللي اتبعت مرة واحدة واكتب:* *(كشف)* 👁️';
-                    await currentConn.sendMessage(from, { text: errText }, { quoted: mek });
-                    return;
-                }
-                if (revealed.type === 'video') {
-                    await currentConn.sendMessage(from, {
-                        video: revealed.buffer,
-                        mimetype: revealed.mimetype || 'video/mp4',
-                        caption: revealed.caption ? `👁️ *تم كشف الفيديو:*\n${revealed.caption}` : '👁️ *تم كشف الفيديو المرسل مرة واحدة!* ✨'
-                    }, { quoted: mek });
-                } else {
-                    await currentConn.sendMessage(from, {
-                        image: revealed.buffer,
-                        mimetype: revealed.mimetype || 'image/jpeg',
-                        caption: revealed.caption ? `👁️ *تم كشف الصورة:*\n${revealed.caption}` : '👁️ *تم كشف الصورة المرسلة مرة واحدة!* ✨'
                     }, { quoted: mek });
                 }
             });

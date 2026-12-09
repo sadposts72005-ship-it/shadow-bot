@@ -8,7 +8,6 @@ import v8 from 'v8';
 import vm from 'vm';
 import { execSync, exec } from 'child_process';
 import { handleAllMessages } from './handler.js';
-import { captureViewOnceMessage } from './core/viewonce.js';
 
 // 🛡️ حارس النسخة الواحدة الصارم: منع تشغيل نسختين من البوت على الجهاز نهائياً لمنع تعارض السوكيت (440) وخروج البوتات
 const INSTANCE_LOCK_PORT = 34567;
@@ -846,7 +845,6 @@ export async function startShadowBot() {
             // 📸 التقاط وتخزين رسائل الـ View-Once وتخزين الكاش فوراً لكل الرسائل (سواء notify أو append من هاتف البوت/واتساب أعمال)
             for (const m of chatUpdate.messages) {
                 if (!m || !m.message) continue;
-                await captureViewOnceMessage(m);
                 if (m.key?.id && m.message) {
                     mainMsgStore.set(m.key.id, m.message);
                     if (mainMsgStore.size > 50) {

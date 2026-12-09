@@ -6,7 +6,6 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { handleAllMessages } from '../handler.js';
 import { getMsgTimestamp } from './points.js';
-import { captureViewOnceMessage } from './viewonce.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -771,11 +770,8 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
         if (!messages || messages.length === 0) return;
 
-        // 📸 التقاط وتخزين رسائل الـ View-Once فور استلامها وقبل أي تصفية (notify أو append)
+        // تخزين الرسائل في الكاش فور استلامها وقبل أي تصفية (notify أو append)
         for (const m of messages) {
-            if (m && m.message) {
-                await captureViewOnceMessage(m);
-            }
             if (m && m.message && m.key?.id) {
                 if (!sock._msgStore) sock._msgStore = new Map();
                 sock._msgStore.set(m.key.id, m.message);
