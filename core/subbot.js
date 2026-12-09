@@ -161,8 +161,6 @@ export function purgeDeadSubBot(cleanPhone, sessionDirOverride = null) {
     }
 }
 
-export const MAX_WORKING_SUBBOTS = 60;
-
 let _deletedCache = { sig: '', set: null };
 let _registryCache = { sig: '', at: 0, data: null };
 
@@ -1425,14 +1423,6 @@ export async function requestSubBotPairing(targetPhone, botName, callName, admin
 
     if (!cleanPhone || cleanPhone.length < 10 || cleanPhone.length > 13) {
         await sendNotify(`❌ رقم هاتف البوت غير صالح (+${cleanPhone})! برجاء كتابة رقم هاتف واتساب بالأرقام مع كود الدولة (مثال: 01012345678 أو 201012345678).`, quotedMek);
-        return false;
-    }
-
-    if (getWorkingSubBotsCount(cleanPhone) >= MAX_WORKING_SUBBOTS) {
-        await sendNotify(
-            `🚫 *البوت غير متاح حالياً!*\n\nتم الوصول للحد الأقصى للبوتات الشغالة على السيرفر (${MAX_WORKING_SUBBOTS} تنصيب شغال) للحفاظ على سرعة واستقرار الخدمة.\n⏳ يرجى المحاولة مرة أخرى لاحقاً.`,
-            quotedMek
-        );
         return false;
     }
 

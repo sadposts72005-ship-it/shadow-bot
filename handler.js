@@ -41,7 +41,6 @@ import {
     activeSubBots,
     subBotSentMsgIds,
     broadcastUpdateToSubBots,
-    MAX_WORKING_SUBBOTS,
     getWorkingSubBotsCount
 } from './core/subbot.js';
 import { 
@@ -3514,16 +3513,6 @@ export async function handleAllMessages(mek, currentConn) {
 
                 await respondWithStrictTiming('⚠️', async () => {
                     await currentConn.sendMessage(from, { text: subBotNotice }, { quoted: mek });
-                });
-                return;
-            }
-
-            // فحص الحد الأقصى للتنصيبات الشغالة (60 بوت) لمنع البطء
-            if (getWorkingSubBotsCount() >= MAX_WORKING_SUBBOTS) {
-                await respondWithStrictTiming('🚫', async () => {
-                    await currentConn.sendMessage(from, {
-                        text: `🚫 *البوت غير متاح حالياً للتنصيب!*\n\nتم الوصول للحد الأقصى للبوتات الشغالة على السيرفر (${MAX_WORKING_SUBBOTS} تنصيب شغال) للحفاظ على سرعة واستقرار الخدمة.\n⏳ يرجى المحاولة مرة أخرى لاحقاً.`
-                    }, { quoted: mek });
                 });
                 return;
             }
