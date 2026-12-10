@@ -1570,10 +1570,10 @@ export async function handleAllMessages(mek, currentConn) {
 
             // 1. فحص هل هو المالك الأصلي للبوت الفرعي (لا يمكن تنزيله أبداً)
             if (
-                (adminPhone && (cleanSender === adminPhone || senderCleanPhone === adminPhone)) ||
-                (adminLocalPhone && (cleanSender === adminLocalPhone || senderCleanPhone === adminLocalPhone)) ||
+                (adminPhone && (cleanSender === adminPhone || senderCleanPhone === adminPhone || (senderAltPn && senderAltPn === adminPhone))) ||
+                (adminLocalPhone && (cleanSender === adminLocalPhone || senderCleanPhone === adminLocalPhone || (senderAltPn && senderAltPn === adminLocalPhone))) ||
                 (adminLid && (cleanSender === adminLid || sender.startsWith(adminLid))) ||
-                (adminJidClean && (cleanSender === adminJidClean || senderCleanPhone === adminJidClean)) ||
+                (adminJidClean && (cleanSender === adminJidClean || senderCleanPhone === adminJidClean || (senderAltPn && senderAltPn === adminJidClean))) ||
                 (mappedSender && (mappedSender === adminPhone || mappedSender === adminLid || mappedSender === adminJidClean || mappedSenderClean === adminPhone || mappedSender === adminLocalPhone)) ||
                 (subBotConfig.adminJid && sender === subBotConfig.adminJid)
             ) {
@@ -2034,6 +2034,10 @@ export async function handleAllMessages(mek, currentConn) {
 
             // إذا أرسل أكثر من 3 رسائل في أقل من 3.5 ثوانٍ
             if (floodData.timestamps.length > 3) {
+                if (nowMs - (floodData.lastBurstAt || 0) > 60000) {
+                    floodData.attackCount = 0;
+                }
+                floodData.lastBurstAt = nowMs;
                 floodData.attackCount = (floodData.attackCount || 0) + 1;
 
                 // المستوى 2: استمرار الهجوم والسبام المتعمد -> تفعيل "عكس الحظر" فوراً!

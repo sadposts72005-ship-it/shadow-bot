@@ -77,7 +77,7 @@ if (typeof global.gc === 'function') {
 // ⏰ استيراد دالة الأذكار التلقائية والترحيب من ملف الـ plugins
 import { startAutoReminders } from './plugins/datels.js';
 // 🤖 استيراد محرك البوتات الفرعية (Sub-Bots)
-import { initAllSubBots, cleanUnlinkedSubBots, createTtlCacheStore } from './core/subbot.js';
+import { initAllSubBots, cleanUnlinkedSubBots, createTtlCacheStore, recoverFromCiphertextDesync, checkAndRecoverZombieSocket } from './core/subbot.js';
 try { cleanUnlinkedSubBots(); } catch (_) {}
 // 🌐 استيراد وتشغيل محرك الجسر السحابي للربط مع موقع الويب وتطبيق الفلاتر (Cloud Bridge Worker)
 import { startBridgeWorker } from './core/bridge_worker.js';
@@ -541,7 +541,7 @@ export async function startShadowBot() {
         }
     } catch (_) {}
 
-    const mainSignalKeyCache = createTtlCacheStore(300);
+    const mainSignalKeyCache = createTtlCacheStore(900, 1500);
     const mainMsgRetryCache = createTtlCacheStore(3600);
 
     const conn = makeWASocket({
@@ -728,6 +728,25 @@ export async function startShadowBot() {
             global.botStartTime = Math.floor(Date.now() / 1000);
             global.latestPairingCode = null; // تم الاقتران بنجاح
             global.mainBot401Retries = 0;
+            conn.connectedAt = Date.now();
+            conn._lastInboundAt = conn.connectedAt;
+            conn._pingMissCount = 0;
+            conn._ciphertextFailCount = 0;
+            if (!global._mainBotZombieWatchdogInterval) {
+                global._mainBotZombieWatchdogInterval = setInterval(async () => {
+                    const live = global.conn;
+                    if (!live || !live.user?.id) return;
+                    await checkAndRecoverZombieSocket(live, 'Main-Bot', async () => {
+                        if (!isReconnecting) {
+                            isReconnecting = true;
+                            setTimeout(() => {
+                                isReconnecting = false;
+                                startShadowBot();
+                            }, 2000);
+                        }
+                    });
+                }, 2 * 60 * 1000);
+            }
             console.log('\n==================================================');
             console.log('✅ [Shadow Bot] متصل الآن وشغال بأعلى كفاءة خاص وجروبات! 🎉');
             console.log('🤖 تم تشغيل البوت بنجاح.. جاهز لاستقبال الأوامر.');
@@ -840,6 +859,7 @@ export async function startShadowBot() {
     // 📩 استقبال وفحص الرسائل الواردة وتوجيهها لملف الهاندلر
     conn.ev.on('messages.upsert', async (chatUpdate) => {
         try {
+            conn._lastInboundAt = Date.now();
             if (!chatUpdate.messages || chatUpdate.messages.length === 0) return;
 
             // 📸 التقاط وتخزين رسائل الـ View-Once وتخزين الكاش فوراً لكل الرسائل (سواء notify أو append من هاتف البوت/واتساب أعمال)
@@ -861,7 +881,12 @@ export async function startShadowBot() {
             const nowSec = Math.floor(Date.now() / 1000);
 
             for (const m of chatUpdate.messages) {
+                if (m?.messageStubType === 2 && !m?.message) {
+                    recoverFromCiphertextDesync(conn, m, path.join(process.cwd(), 'session_data'), 'Main-Bot');
+                    continue;
+                }
                 if (!m || !m.message || m.messageStubType) continue;
+                conn._ciphertextFailCount = 0;
                 const msgKeys = Object.keys(m.message).filter(k => k !== 'messageContextInfo');
                 if (msgKeys.length === 0) continue;
                 if (msgKeys.every(k => k === 'protocolMessage' || k === 'senderKeyDistributionMessage')) continue;
