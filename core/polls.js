@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { decryptPollVote, getKeyAuthor, jidNormalizedUser } from '@whiskeysockets/baileys';
+import { loadLocalDB } from './database.js';
 
 const POLL_TTL_MS = 24 * 60 * 60 * 1000; // 24 ساعة صلاحية للاستطلاع التفاعلي
 const MAX_STORED_POLLS = 1000;
@@ -65,12 +66,61 @@ export function cleanPhoneNum(jid) {
 
 function loadLidMapSafe() {
     try {
-        const dbPath = path.join(process.cwd(), 'scramble_db.json');
-        if (!fs.existsSync(dbPath)) return {};
-        const parsed = JSON.parse(fs.readFileSync(dbPath, 'utf8'));
-        return parsed?.lidMap && typeof parsed.lidMap === 'object' ? parsed.lidMap : {};
+        const db = loadLocalDB();
+        return db?.lidMap && typeof db.lidMap === 'object' ? db.lidMap : {};
     } catch (_) {
         return {};
+    }
+}
+
+function getSubBotBannedListSafe(conn, botIdKey = null) {
+    const out = [];
+    if (Array.isArray(conn?.subBotConfig?.bannedUsers)) {
+        out.push(...conn.subBotConfig.bannedUsers);
+    }
+    const subPhone = cleanPhoneNum(
+        conn?.subBotConfig?.phone ||
+        conn?.subBotPhone ||
+        (botIdKey && botIdKey !== 'main_bot' ? botIdKey : '') ||
+        conn?.user?.id
+    );
+    if (subPhone) {
+        try {
+            const cfgPath = path.join(process.cwd(), 'sessions', 'sub_bots', subPhone, 'config.json');
+            if (fs.existsSync(cfgPath)) {
+                const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+                if (Array.isArray(cfg?.bannedUsers)) out.push(...cfg.bannedUsers);
+            }
+        } catch (_) {}
+    }
+    return out;
+}
+
+function isPollVoterBanned(conn, voterCandidates = [], botIdKey = null) {
+    try {
+        const db = loadLocalDB();
+        const lidMap = db?.lidMap && typeof db.lidMap === 'object' ? db.lidMap : {};
+        const voterTokens = buildIdentityTokens(voterCandidates, lidMap);
+        if (voterTokens.size === 0) return false;
+
+        const ownerTokens = buildIdentityTokens(['201129249396', '01129249396', '194961618301016'], lidMap);
+        for (const tok of voterTokens) {
+            if (ownerTokens.has(tok)) return false;
+        }
+
+        const isSub = Boolean(conn?.isSubBot || conn?.subBotPhone || conn?.subBotConfig || (botIdKey && botIdKey !== 'main_bot' && botIdKey !== 'sub'));
+        const bannedList = isSub
+            ? getSubBotBannedListSafe(conn, botIdKey)
+            : (Array.isArray(db?.bannedUsers) ? db.bannedUsers : []);
+        if (!Array.isArray(bannedList) || bannedList.length === 0) return false;
+
+        const bannedTokens = buildIdentityTokens(bannedList, lidMap);
+        for (const tok of voterTokens) {
+            if (bannedTokens.has(tok)) return true;
+        }
+        return false;
+    } catch (_) {
+        return false;
     }
 }
 
@@ -525,6 +575,11 @@ export function decryptIncomingPollVote(mek, conn, botIdKey = null) {
             ? (mek.key?.fromMe ? [mePn, meLid] : [mek.key?.remoteJid])
             : [])
     ].filter(Boolean);
+
+    if (isPollVoterBanned(conn, voterCheckCandidates, myBotKey)) {
+        // تجاهل تصويت المستخدم المحظور بالكامل بدون رد أو رياكشن أو مسح الاستطلاع
+        return { ignored: true };
+    }
 
     if (!isVoterAllowed(record, voterCheckCandidates)) {
         // تجاهل تصويت غير صاحب الدور دون إغلاق أو مسح الاستطلاع

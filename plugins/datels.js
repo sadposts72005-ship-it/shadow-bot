@@ -4974,7 +4974,27 @@ const datelsHandler = {
                     return true;
                 }
                 let targetNum = getCleanNumber(target);
-                if (targetNum === ownerPhone || targetNum === ownerLid || localDB.lidMap?.[targetNum] === ownerPhone) {
+                const quotedAlt = mek.message?.extendedTextMessage?.contextInfo?.participantAlt;
+                let extraAltNum = getCleanNumber(quotedAlt);
+                if (!extraAltNum && currentConn?.signalRepository?.lidMapping) {
+                    try {
+                        if (String(target).endsWith('@lid') && typeof currentConn.signalRepository.lidMapping.getPNForLID === 'function') {
+                            const pn = await currentConn.signalRepository.lidMapping.getPNForLID(target);
+                            if (pn) extraAltNum = getCleanNumber(pn);
+                        } else if (String(target).endsWith('@s.whatsapp.net') && typeof currentConn.signalRepository.lidMapping.getLIDForPN === 'function') {
+                            const lid = await currentConn.signalRepository.lidMapping.getLIDForPN(target);
+                            if (lid) extraAltNum = getCleanNumber(lid);
+                        }
+                    } catch (_) {}
+                }
+                if (extraAltNum && targetNum && extraAltNum !== targetNum) {
+                    if (!localDB.lidMap) localDB.lidMap = {};
+                    localDB.lidMap[targetNum] = extraAltNum;
+                    localDB.lidMap[extraAltNum] = targetNum;
+                    saveLocalDB(localDB);
+                }
+
+                if (targetNum === ownerPhone || targetNum === ownerLid || extraAltNum === ownerPhone || extraAltNum === ownerLid || localDB.lidMap?.[targetNum] === ownerPhone) {
                     await handleCommandTiming('❌');
                     await currentConn.sendMessage(from, { text: '❌ هوب هوب يا فنان! ده الحج شادو الأصلي صاحب البوت ومحدش يقدر يحظره نهائياً! 👑🛡️' }, { quoted: mek });
                     return true;
@@ -4982,7 +5002,7 @@ const datelsHandler = {
                 // حماية مالك البوت الفرعي من الحظر في بوته
                 if (currentConn?.isSubBot) {
                     const subCfg = currentConn.subBotConfig || {};
-                    if (targetNum === subCfg.adminPhone || targetNum === subCfg.adminLid || (subCfg.adminNumbers && subCfg.adminNumbers.includes(targetNum))) {
+                    if (targetNum === subCfg.adminPhone || targetNum === subCfg.adminLid || (extraAltNum && (extraAltNum === subCfg.adminPhone || extraAltNum === subCfg.adminLid)) || (subCfg.adminNumbers && subCfg.adminNumbers.includes(targetNum))) {
                         await handleCommandTiming('❌');
                         await currentConn.sendMessage(from, { text: '❌ لا يمكنك حظر مالك هذا البوت الفرعي! 👑🚫' }, { quoted: mek });
                         return true;
@@ -4995,24 +5015,28 @@ const datelsHandler = {
                     return true;
                 }
 
-                if (isUserBanned(target, localDB, currentConn)) {
+                if (isUserBanned(target, localDB, currentConn) || (extraAltNum && isUserBanned(extraAltNum, localDB, currentConn))) {
                     await handleCommandTiming('⚠️');
                     await currentConn.sendMessage(from, { text: `⚠️ المستخدم @${targetNum} محظور بالفعل من استخدام البوت يا فنان! 🚫`, mentions: [target] }, { quoted: mek });
                     return true;
                 }
                 let cleanTargetJid = cleanUserJid(target);
-                let mapped = localDB.lidMap?.[targetNum];
+                let mapped = localDB.lidMap?.[targetNum] || extraAltNum;
+                const banEntries = Array.from(new Set([
+                    target,
+                    cleanTargetJid,
+                    targetNum,
+                    targetNum ? `${targetNum}@s.whatsapp.net` : '',
+                    targetNum ? `${targetNum}@lid` : '',
+                    ...(mapped ? [mapped, `${mapped}@s.whatsapp.net`, `${mapped}@lid`] : [])
+                ].filter(Boolean)));
 
                 // إذا كنا في بوت فرعي: الحظر ينفذ على هذا البوت الفرعي فقط
                 if (currentConn?.isSubBot) {
                     const subCfg = currentConn.subBotConfig || {};
                     if (!subCfg.bannedUsers) subCfg.bannedUsers = [];
-                    if (!subCfg.bannedUsers.includes(cleanTargetJid)) subCfg.bannedUsers.push(cleanTargetJid);
-                    if (!subCfg.bannedUsers.includes(targetNum)) subCfg.bannedUsers.push(targetNum);
-                    if (mapped) {
-                        subCfg.bannedUsers.push(`${mapped}@s.whatsapp.net`);
-                        subCfg.bannedUsers.push(`${mapped}@lid`);
-                        subCfg.bannedUsers.push(mapped);
+                    for (const be of banEntries) {
+                        if (!subCfg.bannedUsers.includes(be)) subCfg.bannedUsers.push(be);
                     }
                     currentConn.subBotConfig = subCfg;
                     const subPhone = subCfg.phone || myBotNum;
@@ -5027,16 +5051,17 @@ const datelsHandler = {
                         reg[subPhone].bannedUsers = subCfg.bannedUsers;
                         saveSubBotsRegistry(reg);
                     }
+                    if (typeof global.onSubBotConfigUpdatedForBridge === 'function') {
+                        try { global.onSubBotConfigUpdatedForBridge(subPhone, subCfg, sessionDir); } catch (_) {}
+                    }
                     await handleCommandTiming('🚫');
                     await currentConn.sendMessage(from, { text: `🚫 تم حظر المستخدم @${targetNum} من استخدام هذا البوت الفرعي بنجاح!`, mentions: [target] }, { quoted: mek });
                     return true;
                 } else {
                     // في البوت الأساسي: الحظر يسجل في قاعدة البيانات العامة
                     if (!localDB.bannedUsers) localDB.bannedUsers = [];
-                    localDB.bannedUsers.push(cleanTargetJid);
-                    if (mapped) {
-                        localDB.bannedUsers.push(`${mapped}@s.whatsapp.net`);
-                        localDB.bannedUsers.push(`${mapped}@lid`);
+                    for (const be of banEntries) {
+                        if (!localDB.bannedUsers.includes(be)) localDB.bannedUsers.push(be);
                     }
                     saveLocalDB(localDB);
 
@@ -5062,19 +5087,35 @@ const datelsHandler = {
                     return true;
                 }
                 let targetNum = getCleanNumber(target);
-                if (!isUserBanned(target, localDB, currentConn)) {
+                const quotedAlt = mek.message?.extendedTextMessage?.contextInfo?.participantAlt;
+                let extraAltNum = getCleanNumber(quotedAlt);
+                if (!extraAltNum && currentConn?.signalRepository?.lidMapping) {
+                    try {
+                        if (String(target).endsWith('@lid') && typeof currentConn.signalRepository.lidMapping.getPNForLID === 'function') {
+                            const pn = await currentConn.signalRepository.lidMapping.getPNForLID(target);
+                            if (pn) extraAltNum = getCleanNumber(pn);
+                        } else if (String(target).endsWith('@s.whatsapp.net') && typeof currentConn.signalRepository.lidMapping.getLIDForPN === 'function') {
+                            const lid = await currentConn.signalRepository.lidMapping.getLIDForPN(target);
+                            if (lid) extraAltNum = getCleanNumber(lid);
+                        }
+                    } catch (_) {}
+                }
+                let mapped = localDB.lidMap?.[targetNum] || extraAltNum;
+                const reverseMapped = Object.keys(localDB.lidMap || {}).filter(k => localDB.lidMap[k] === targetNum);
+                const unbanNums = new Set([targetNum, mapped, extraAltNum, ...reverseMapped].filter(Boolean));
+                const isCurrentlyBanned = isUserBanned(target, localDB, currentConn) || (extraAltNum && isUserBanned(extraAltNum, localDB, currentConn));
+                if (!isCurrentlyBanned) {
                     await handleCommandTiming('⚠️');
                     await currentConn.sendMessage(from, { text: `⚠️ المستخدم @${targetNum} غير محظور بالفعل يا فنان! هو يقدر يستخدم البوت عادي. ✅`, mentions: [target] }, { quoted: mek });
                     return true;
                 }
-                let mapped = localDB.lidMap?.[targetNum];
 
                 // إذا كنا في بوت فرعي: فك الحظر من قائمة البوت الفرعي
                 if (currentConn?.isSubBot) {
                     const subCfg = currentConn.subBotConfig || {};
                     subCfg.bannedUsers = (subCfg.bannedUsers || []).filter(u => {
                         let clean = getCleanNumber(u);
-                        return clean !== targetNum && (!mapped || clean !== mapped);
+                        return !unbanNums.has(clean);
                     });
                     currentConn.subBotConfig = subCfg;
                     const subPhone = subCfg.phone || myBotNum;
@@ -5089,6 +5130,9 @@ const datelsHandler = {
                         reg[subPhone].bannedUsers = subCfg.bannedUsers;
                         saveSubBotsRegistry(reg);
                     }
+                    if (typeof global.onSubBotConfigUpdatedForBridge === 'function') {
+                        try { global.onSubBotConfigUpdatedForBridge(subPhone, subCfg, sessionDir); } catch (_) {}
+                    }
                     await handleCommandTiming('✅');
                     await currentConn.sendMessage(from, { text: `✅ تم فك حظر المستخدم @${targetNum} وعاد لاستخدام هذا البوت الفرعي بنجاح!`, mentions: [target] }, { quoted: mek });
                     return true;
@@ -5096,7 +5140,7 @@ const datelsHandler = {
                     // في البوت الأساسي: فك الحظر من قاعدة البيانات العامة
                     localDB.bannedUsers = (localDB.bannedUsers || []).filter(u => {
                         let clean = getCleanNumber(u);
-                        return clean !== targetNum && (!mapped || clean !== mapped);
+                        return !unbanNums.has(clean);
                     });
                     saveLocalDB(localDB);
 

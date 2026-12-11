@@ -1052,36 +1052,61 @@ function isUserMuted(senderJid, fromGid, localDB, currentBotNum = '', currentBot
     return false;
 }
 
-function isUserInList(jid, list = []) {
-    if (!jid || !Array.isArray(list)) return false;
-    const cleanNum = getCleanNumber(jid);
-    if (!cleanNum) return false;
-    const localDB = loadLocalDB();
-    const mapped = localDB.lidMap?.[cleanNum];
-    return list.includes(jid) || list.some(item => {
-        let cleanItem = getCleanNumber(item);
-        return cleanItem === cleanNum || (mapped && cleanItem === mapped);
+function isUserInList(jidOrList, list = [], localDBOverride = null) {
+    if (!jidOrList || !Array.isArray(list) || list.length === 0) return false;
+    const candidates = Array.isArray(jidOrList) ? jidOrList.filter(Boolean) : [jidOrList];
+    if (candidates.length === 0) return false;
+    const localDB = localDBOverride || loadLocalDB();
+    const lidMap = localDB?.lidMap || {};
+
+    const candidateNums = new Set();
+    const addWithVariants = (raw) => {
+        const clean = getCleanNumber(raw);
+        if (!clean) return;
+        candidateNums.add(clean);
+        if (clean.startsWith('01') && clean.length === 11) candidateNums.add(`20${clean.slice(1)}`);
+        if (clean.startsWith('201') && clean.length === 12) candidateNums.add(`0${clean.slice(2)}`);
+        const mapped = lidMap?.[clean];
+        if (mapped) {
+            const cm = getCleanNumber(mapped);
+            if (cm) candidateNums.add(cm);
+        }
+        for (const [k, v] of Object.entries(lidMap)) {
+            if (getCleanNumber(v) === clean) {
+                const ck = getCleanNumber(k);
+                if (ck) candidateNums.add(ck);
+            }
+        }
+    };
+    candidates.forEach(addWithVariants);
+
+    return candidates.some(c => list.includes(c)) || list.some(item => {
+        const cleanItem = getCleanNumber(item);
+        return Boolean(cleanItem && candidateNums.has(cleanItem));
     });
 }
 
-function isUserBanned(jid, localDB, currentConn = null) {
-    if (!jid) return false;
-    const cleanNum = getCleanNumber(jid);
-    if (!cleanNum) return false;
-    const mapped = localDB?.lidMap?.[cleanNum];
+function isUserBanned(jidOrList, localDB, currentConn = null) {
+    if (!jidOrList) return false;
 
-    // إذا كان البوت فرعياً، نفحص قائمة المحظورين الخاصة بهذا البوت الفرعي
-    if (currentConn?.isSubBot) {
-        const subBanned = currentConn.subBotConfig?.bannedUsers || [];
-        if (Array.isArray(subBanned) && subBanned.length > 0) {
-            return isUserInList(jid, subBanned) || (mapped && isUserInList(mapped, subBanned));
+    // إذا كان البوت فرعياً، نفحص قائمة المحظورين الخاصة بهذا البوت الفرعي (والسجل الاحتياطي)
+    if (currentConn?.isSubBot || currentConn?.subBotPhone || currentConn?.subBotConfig) {
+        const subBanned = Array.isArray(currentConn.subBotConfig?.bannedUsers) ? [...currentConn.subBotConfig.bannedUsers] : [];
+        if (subBanned.length === 0) {
+            const subPhone = cleanPhoneNumber(currentConn.subBotConfig?.phone || currentConn.subBotPhone || currentConn.user?.id);
+            if (subPhone) {
+                const reg = loadSubBotsRegistry();
+                if (Array.isArray(reg?.[subPhone]?.bannedUsers)) {
+                    subBanned.push(...reg[subPhone].bannedUsers);
+                }
+            }
         }
-        return false;
+        return subBanned.length > 0 && isUserInList(jidOrList, subBanned, localDB);
     }
 
     // إذا كان البوت الأساسي، نفحص bannedUsers في قاعدة البيانات العامة
-    if (!localDB || !localDB.bannedUsers) return false;
-    return isUserInList(jid, localDB.bannedUsers) || (mapped && isUserInList(mapped, localDB.bannedUsers));
+    if (!localDB || !Array.isArray(localDB.bannedUsers) || localDB.bannedUsers.length === 0) return false;
+    return isUserInList(jidOrList, localDB.bannedUsers, localDB);
 }
 
 function findUserData(jid, localDB) {
@@ -1316,10 +1341,22 @@ export async function handleAllMessages(mek, currentConn) {
         let cleanSenderNum = cleanSender;
         let standardSenderJid = cleanUserJid(sender);
 
+        // 🚫 فحص مبكر لحظر المستخدم قبل أي استطلاع أو تفاعل أو رياكشن (في الجروبات والخاص)
+        const earlyLocalDB = loadLocalDB();
+        const earlyOwnerList = ['201129249396', '01129249396', '194961618301016'];
+        const earlySenderCandidates = [sender, mek.key?.participantAlt, mek.key?.remoteJidAlt].filter(Boolean);
+        const isEarlyOwner = isUserInList(earlySenderCandidates, earlyOwnerList, earlyLocalDB);
+        if (!isEarlyOwner && isUserBanned(earlySenderCandidates, earlyLocalDB, currentConn)) {
+            return;
+        }
+
         // 📊 فك تشفير ضغطات الاستطلاعات التفاعلية (Polls) وتحويلها لأوامر فورية
         const pollVoteRes = decryptIncomingPollVote(mek, currentConn, getConnBotIdKey(currentConn));
         if (pollVoteRes) {
             if (pollVoteRes.ignored || !pollVoteRes.commandText) {
+                return;
+            }
+            if (!isEarlyOwner && pollVoteRes.voterJid && isUserBanned([pollVoteRes.voterJid, ...earlySenderCandidates], earlyLocalDB, currentConn)) {
                 return;
             }
             const cmdFromPoll = pollVoteRes.commandText;
@@ -1928,7 +1965,7 @@ export async function handleAllMessages(mek, currentConn) {
         }
 
         // 🚫 فحص حظر المستخدم
-        if (isUserBanned(sender, localDB, currentConn) && !isAbsoluteOwner) return;
+        if (isUserBanned([sender, mek.key?.participantAlt, mek.key?.remoteJidAlt, mek._pollVoterJid].filter(Boolean), localDB, currentConn) && !isAbsoluteOwner) return;
 
         // 📩 [أمر سجل رد + الرد التلقائي في الخاص مرة واحدة كل 12 ساعة - خاص بصاحب البوت الفرعي والحج الأساسي فقط]
         const canConfigureDmReply = isAbsoluteOwner || (currentConn.isSubBot && isSubBotMainOwner);
