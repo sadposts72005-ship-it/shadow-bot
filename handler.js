@@ -58,6 +58,7 @@ const botSleepMap = new Map();
 // 👥 كاش بيانات ومشاركي المجموعات لتسريع الفحص ومنع تكرار الاستعلامات
 const groupMetaCache = new Map();
 const GROUP_META_CACHE_TTL = 300000; // 5 دقائق
+const GROUP_META_CACHE_MAX = 40;
 async function getCachedGroupMetadata(conn, gid) {
     if (!conn || !gid || !gid.endsWith('@g.us')) return null;
     const now = Date.now();
@@ -70,6 +71,14 @@ async function getCachedGroupMetadata(conn, gid) {
         const timeoutPromise = new Promise(resolve => setTimeout(() => resolve(null), 6000));
         const data = await Promise.race([metaPromise, timeoutPromise]);
         if (data && Array.isArray(data.participants) && data.participants.length > 0) {
+            if (groupMetaCache.size >= GROUP_META_CACHE_MAX) {
+                for (const [k, v] of groupMetaCache.entries()) {
+                    if ((now - (v?.timestamp || 0)) >= GROUP_META_CACHE_TTL) groupMetaCache.delete(k);
+                }
+                while (groupMetaCache.size >= GROUP_META_CACHE_MAX) {
+                    groupMetaCache.delete(groupMetaCache.keys().next().value);
+                }
+            }
             groupMetaCache.set(gid, { data, timestamp: now });
             return data;
         }
@@ -2059,6 +2068,17 @@ export async function handleAllMessages(mek, currentConn) {
         if (!isProtectedUser) {
             const nowMs = Date.now();
             if (!global.userFloodMap) global.userFloodMap = new Map();
+            if (global.userFloodMap.size > 300) {
+                for (const [k, v] of global.userFloodMap.entries()) {
+                    if (!v?.blocked && (nowMs - (v?.lastBurstAt || 0)) > 120000) {
+                        global.userFloodMap.delete(k);
+                    }
+                    if (global.userFloodMap.size <= 250) break;
+                }
+                while (global.userFloodMap.size > 300) {
+                    global.userFloodMap.delete(global.userFloodMap.keys().next().value);
+                }
+            }
             let floodData = global.userFloodMap.get(cleanSender);
             if (!floodData) {
                 floodData = { timestamps: [], attackCount: 0, blocked: false };

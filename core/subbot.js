@@ -22,7 +22,6 @@ export function createTtlCacheStore(ttlSeconds = 300, maxSize = 3000) {
     const map = new Map();
     const limit = Math.max(50, Number(maxSize) || 3000);
     const cleanup = () => {
-        if (map.size <= limit) return;
         const now = Date.now();
         for (const [k, v] of map.entries()) {
             if (!v || v.exp <= now) map.delete(k);
@@ -728,8 +727,8 @@ async function createSubBotSocket(phone, sessionDir) {
     const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
     const version = await getCachedBaileysVersion();
 
-    const signalKeyCache = createTtlCacheStore(900, 1200);
-    const msgRetryCounterCache = createTtlCacheStore(1800, 300);
+    const signalKeyCache = createTtlCacheStore(300, 350);
+    const msgRetryCounterCache = createTtlCacheStore(600, 120);
 
     const sock = makeWASocket({
         version,
@@ -1035,7 +1034,7 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
                 }
                 if (global.mainMsgStore) {
                     global.mainMsgStore.set(m.key.id, m.message);
-                    if (global.mainMsgStore.size > 200) {
+                    if (global.mainMsgStore.size > 40) {
                         const firstK = global.mainMsgStore.keys().next().value;
                         global.mainMsgStore.delete(firstK);
                     }

@@ -56,7 +56,8 @@ export const WORKER_ID = resolveStableWorkerId();
 const WORKER_STARTED_AT = Date.now();
 const CLUSTER_BACKUP_KEY = crypto.createHash('sha256').update('ShadowBot_Cluster_Session_Vault_2026_v1').digest();
 const lastCloudBackupAt = new Map();
-const BACKUP_DEBOUNCE_MS = 2 * 60 * 60 * 1000; // كل ساعتين للنسخ الاحتياطي التلقائي لتوفير الباندويث مع حفظ فوري عند أي ربط أو تعديل
+const lastLiveMetaDigest = new Map();
+const BACKUP_DEBOUNCE_MS = 8 * 60 * 60 * 1000; // كل 8 ساعات للنسخ الاحتياطي التلقائي لتوفير الباندويث مع حفظ فوري عند أي ربط أو تعديل
 
 let isBridgeStarted = false;
 const processedTaskIds = new Set();
@@ -227,14 +228,14 @@ export function packSubBotSessionBundle(sessionDir, cfgOverride = null) {
             }
         }
 
-        for (const name of critical.slice(0, 200)) {
+        for (const name of critical.slice(0, 40)) {
             try {
                 files[name] = fs.readFileSync(path.join(sessionDir, name), 'utf8');
             } catch (_) {}
         }
 
         dynamicKeys.sort((a, b) => b.mtimeMs - a.mtimeMs);
-        for (const item of dynamicKeys.slice(0, 120)) {
+        for (const item of dynamicKeys.slice(0, 35)) {
             try {
                 files[item.name] = fs.readFileSync(path.join(sessionDir, item.name), 'utf8');
             } catch (_) {}
@@ -326,7 +327,20 @@ async function syncSubBotLiveAndBackup(cleanP, cfgOverride = null, sessionDirOve
 
         const connFlag = isConnected !== null ? isConnected : activeSubBots.has(cleanP);
         const liveMeta = buildSubBotMetaRecord(cleanP, cfg, connFlag);
-        await rtdbPut(`subbots_live/${cleanP}`, liveMeta).catch(() => {});
+        const digest = JSON.stringify({
+            botName: liveMeta.botName,
+            callName: liveMeta.callName,
+            gender: liveMeta.gender,
+            personality: liveMeta.personality,
+            status: liveMeta.status,
+            connected: liveMeta.connected,
+            workerId: liveMeta.workerId,
+            adminPhone: liveMeta.adminPhone
+        });
+        if (forceBackup || lastLiveMetaDigest.get(cleanP) !== digest) {
+            const putOk = await rtdbPut(`subbots_live/${cleanP}`, liveMeta).catch(() => false);
+            if (putOk) lastLiveMetaDigest.set(cleanP, digest);
+        }
 
         if (backup) {
             const now = Date.now();
@@ -406,11 +420,12 @@ global.onSubBotRemovedForBridge = (cleanP) => {
  */
 global.restoreSubBotsFromCloudForWorker = async () => {
     try {
-        const [backups, liveMap] = await Promise.all([
-            rtdbGet(`subbot_backups/${encodeURIComponent(WORKER_ID)}`),
-            rtdbGet('subbots_live')
-        ]);
-        if (!backups || typeof backups !== 'object') return 0;
+        const backups = await rtdbGet(`subbot_backups/${encodeURIComponent(WORKER_ID)}`);
+        if (!backups || typeof backups !== 'object' || Object.keys(backups).length === 0) {
+            global._cloudRestoreCompleted = true;
+            return 0;
+        }
+        const liveMap = await rtdbGet('subbots_live');
 
         const deletedList = typeof loadDeletedSubBots === 'function' ? loadDeletedSubBots() : new Set();
         const registry = typeof loadSubBotsRegistry === 'function' ? (loadSubBotsRegistry() || {}) : {};
@@ -866,21 +881,21 @@ export function startBridgeWorker() {
 
     console.log(`\n🔥 [Bridge Worker: ${WORKER_ID}] تم تفعيل الجسر السحابي المباشر عبر Firebase Realtime (SSE Stream) بدون أي حدود طلبات!`);
 
-    // 1. نبضة خفيفة كل 50 ثانية لتحديث حالة السيرفر وعدد البوتات فقط (توفير نصف استهلاك النبضات)
+    // 1. نبضة خفيفة كل دقيقتين لتقليل استهلاك Firebase بشكل كبير مع الحفاظ على دقة توزيع الحمل
     setTimeout(syncWorkerMetaNow, 800);
-    setInterval(syncWorkerMetaNow, 50000);
+    setInterval(syncWorkerMetaNow, 120000);
 
-    // 1b. مزامنة البوتات الشغالة وتنظيف البوتات الميتة تلقائياً كل 15 دقيقة
+    // 1b. مزامنة البوتات الشغالة وتنظيف البوتات الميتة تلقائياً كل ساعتين لتوفير استهلاك الباندويث
     setTimeout(() => {
         if (typeof global.reconcileSubBotsWithCloud === 'function') {
             global.reconcileSubBotsWithCloud().catch(() => {});
         }
-    }, 75000);
+    }, 10 * 60 * 1000);
     setInterval(() => {
         if (typeof global.reconcileSubBotsWithCloud === 'function') {
             global.reconcileSubBotsWithCloud().catch(() => {});
         }
-    }, 15 * 60 * 1000);
+    }, 2 * 60 * 60 * 1000);
 
     // 2. اتصال بث مباشر (Server-Sent Events) لاستقبال المهام في جزء من الثانية بدون Polling
     async function startSSEListener() {
@@ -982,7 +997,7 @@ export async function getActiveClusterWorkers() {
         for (const [key, val] of Object.entries(data)) {
             if (val && typeof val === 'object' && val.meta && typeof val.meta === 'object') {
                 const lastHb = Number(val.meta.lastHeartbeat) || 0;
-                if ((now - lastHb) < 130000) {
+                if ((now - lastHb) < 300000) {
                     active.push({
                         workerId: String(val.meta.workerId || key),
                         botsCount: Number(val.meta.botsCount) || 0,

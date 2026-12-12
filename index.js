@@ -541,8 +541,8 @@ export async function startShadowBot() {
         }
     } catch (_) {}
 
-    const mainSignalKeyCache = createTtlCacheStore(900, 1500);
-    const mainMsgRetryCache = createTtlCacheStore(3600);
+    const mainSignalKeyCache = createTtlCacheStore(300, 500);
+    const mainMsgRetryCache = createTtlCacheStore(900, 200);
 
     const conn = makeWASocket({
         version,
@@ -791,17 +791,18 @@ export async function startShadowBot() {
                 console.error('❌ خطأ في تشغيل البوتات الفرعية:', err);
             }
 
-            // 🧹 تنظيف مجلد الـ Tmp تلقائياً عند اتصال البوت لتوفير المساحة
+            // 🧹 تنظيف مجلدات الملفات المؤقتة تلقائياً عند اتصال البوت لتوفير المساحة
             if (global.setting.clearTmp) {
-                const tmpDir = path.join(process.cwd(), 'tmp');
-                if (fs.existsSync(tmpDir)) {
-                    fs.readdirSync(tmpDir).forEach(file => {
+                for (const dirName of ['tmp', 'temp']) {
+                    const targetDir = path.join(process.cwd(), dirName);
+                    if (fs.existsSync(targetDir)) {
                         try {
-                            fs.unlinkSync(path.join(tmpDir, file));
-                        } catch (e) {}
-                    });
-                    console.log('🧹 [System] تم تنظيف مجلد الملفات المؤقتة (tmp) بنجاح.');
+                            fs.rmSync(targetDir, { recursive: true, force: true });
+                            if (dirName === 'tmp') fs.mkdirSync(targetDir, { recursive: true });
+                        } catch (_) {}
+                    }
                 }
+                console.log('🧹 [System] تم تنظيف المجلدات المؤقتة (tmp/temp) بنجاح.');
             }
         }
 

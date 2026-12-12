@@ -15,8 +15,11 @@ import { handleQuranCommand } from './quran.js';
 
 const dbPath = path.join(process.cwd(), 'scramble_db.json');
 
-// 📸 كاش فوري لتخزين رسائل الـ View-Once فور استلامها لكشفها فوراً وبدون تعليق
-const viewOnceCache = global.viewOnceCache || new Map();
+// 🧹 تحرير أي بقايا كاش قديمة من الذاكرة
+if (global.viewOnceCache instanceof Map) {
+    try { global.viewOnceCache.clear(); } catch (_) {}
+    delete global.viewOnceCache;
+}
 
 // ⏱️ فترات التأخير المضبوطة بالملي ثانية للحماية من الحظر (مخففة ثانية لسرعة الاستجابة)
 const DELAYS = {
@@ -368,6 +371,7 @@ function convertArabicNumbers(text) {
 // 🗄️ ذاكرة التخزين المؤقت لبيانات الجروبات لسرعة الاستجابة ومنع الـ Rate-limit
 const groupMetaCache = new Map();
 const GROUP_META_CACHE_TTL = 300000; // 5 دقائق
+const GROUP_META_CACHE_MAX = 40;
 
 // ⏳ تأكيدات أمر الإضافة (.ضيفف) لحماية الأرقام من الحظر
 const pendingAddConfirmations = new Map();
@@ -384,6 +388,14 @@ async function getCachedGroupMetadata(conn, gid) {
         const timeoutPromise = new Promise(resolve => setTimeout(() => resolve(null), 6000));
         const data = await Promise.race([metaPromise, timeoutPromise]);
         if (data && Array.isArray(data.participants) && data.participants.length > 0) {
+            if (groupMetaCache.size >= GROUP_META_CACHE_MAX) {
+                for (const [k, v] of groupMetaCache.entries()) {
+                    if ((now - (v?.timestamp || 0)) >= GROUP_META_CACHE_TTL) groupMetaCache.delete(k);
+                }
+                while (groupMetaCache.size >= GROUP_META_CACHE_MAX) {
+                    groupMetaCache.delete(groupMetaCache.keys().next().value);
+                }
+            }
             groupMetaCache.set(gid, { data, timestamp: now });
             return data;
         }
@@ -811,8 +823,10 @@ function convertMp3ToOpus(mp3Buffer) {
 
 
 const songSearchCache = new Map();
-const SONG_SEARCH_CACHE_MAX = 25;
-const SONG_SEARCH_CACHE_TTL_MS = 10 * 60 * 1000;
+const SONG_SEARCH_CACHE_MAX = 15;
+const SONG_SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
+const MAX_QUEUED_SONGS = 3;
+const MAX_SONG_STREAM_BYTES = 22 * 1024 * 1024;
 
 function cleanupStaleSongTempFiles() {
     try {
@@ -832,8 +846,15 @@ function cleanupStaleSongTempFiles() {
 }
 
 function enqueueSongDownload(taskFn) {
+    global.__shadowSongPending = (global.__shadowSongPending || 0) + 1;
     const prev = global.__shadowSongQueue || Promise.resolve();
-    const run = prev.catch(() => {}).then(() => taskFn());
+    const run = prev
+        .catch(() => {})
+        .then(() => taskFn())
+        .finally(() => {
+            global.__shadowSongPending = Math.max(0, (global.__shadowSongPending || 1) - 1);
+            try { if (typeof global.gc === 'function') global.gc(); } catch (_) {}
+        });
     global.__shadowSongQueue = run.catch(() => {});
     return run;
 }
@@ -949,30 +970,46 @@ async function searchYouTubeSong(query) {
     return null;
 }
 
-function streamUrlToTempFile(dlUrl, ext = 'mp3', minBytes = 32 * 1024, maxBytes = 48 * 1024 * 1024) {
+function streamUrlToTempFile(dlUrl, ext = 'mp3', minBytes = 32 * 1024, maxBytes = MAX_SONG_STREAM_BYTES) {
     if (!dlUrl) return Promise.resolve(null);
     return new Promise(async (resolve) => {
         const randId = Math.random().toString(36).substring(2, 8);
         const tmpFile = path.join(os.tmpdir(), `shadow_song_${Date.now()}_${randId}.${ext}`);
+        const abortCtrl = new AbortController();
         let settled = false;
+        let hardTimer = null;
+        let idleTimer = null;
         const cleanupAndResolve = (val) => {
             if (settled) return;
             settled = true;
+            if (hardTimer) clearTimeout(hardTimer);
+            if (idleTimer) clearTimeout(idleTimer);
             if (!val) {
+                try { abortCtrl.abort(); } catch (_) {}
                 try { if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile); } catch (_) {}
             }
             resolve(val);
         };
+        const resetIdleTimer = () => {
+            if (idleTimer) clearTimeout(idleTimer);
+            idleTimer = setTimeout(() => cleanupAndResolve(null), 25000);
+        };
+        hardTimer = setTimeout(() => cleanupAndResolve(null), 180000);
+        resetIdleTimer();
 
         try {
+            const reqHeaders = {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+            };
+            if (!String(dlUrl).includes('savenow.to')) {
+                reqHeaders.Referer = 'https://y2down.cc/';
+            }
             const res = await axios.get(dlUrl, {
                 responseType: 'stream',
-                timeout: 35000,
+                signal: abortCtrl.signal,
+                timeout: 25000,
                 maxRedirects: 5,
-                headers: {
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-                    'Referer': 'https://y2down.cc/'
-                }
+                headers: reqHeaders
             });
             const ct = String(res.headers?.['content-type'] || '').toLowerCase();
             if (ct.includes('text/html')) {
@@ -991,6 +1028,7 @@ function streamUrlToTempFile(dlUrl, ext = 'mp3', minBytes = 32 * 1024, maxBytes 
             };
 
             res.data.on('data', (chunk) => {
+                resetIdleTimer();
                 totalBytes += chunk.length;
                 if (!checkedHeader) {
                     checkedHeader = true;
@@ -1078,9 +1116,9 @@ async function fetchFullSongMp3File(youtubeUrl, songTitle, videoId = null, durat
     const canonicalUrl = videoId ? `https://www.youtube.com/watch?v=${videoId}` : youtubeUrl;
     if (!canonicalUrl) return null;
 
-    // 1. المصدر الأسرع والأخف: David Cyril MP3 مباشر (بدون ffmpeg وبدون سحب في الرام)
+    // 1. المصدر السريع: David Cyril MP3 مباشر (بدون ffmpeg وبدون سحب في الرام)
     try {
-        const dcRes = await axios.get(`https://apis.davidcyriltech.my.id/download/ytmp3?url=${encodeURIComponent(canonicalUrl)}`, { timeout: 12000 });
+        const dcRes = await axios.get(`https://apis.davidcyriltech.my.id/download/ytmp3?url=${encodeURIComponent(canonicalUrl)}`, { timeout: 8000 });
         const dlUrl = dcRes.data?.result?.download_url || dcRes.data?.result?.url;
         if (dlUrl) {
             const streamed = await streamUrlToTempFile(dlUrl, 'mp3', 64 * 1024);
@@ -1090,22 +1128,9 @@ async function fetchFullSongMp3File(youtubeUrl, songTitle, videoId = null, durat
         console.error('⚠️ [Song DavidCyril Error]:', e?.message || e);
     }
 
-    // 2. بديل خفيف: btch-downloader youtube mp3 (بحد زمني 12 ثانية)
-    let cachedBt = null;
+    // 2. المصدر الرئيسي الثابت: ytdl-lite ytmp3 ('best') بالستريمنج للقرص بدون ffmpeg
     try {
-        cachedBt = await Promise.race([
-            btchDownloader.youtube(canonicalUrl),
-            new Promise((_, rej) => setTimeout(() => rej(new Error('btch timeout')), 12000))
-        ]);
-        if (cachedBt?.status && cachedBt.mp3) {
-            const streamed = await streamUrlToTempFile(cachedBt.mp3, 'mp3', 64 * 1024);
-            if (streamed) return { ...streamed, isFull: true };
-        }
-    } catch (_) {}
-
-    // 3. بديل ytdl-lite ytmp3 (جودة 128 بمهلة مختصرة لتجنب تعليق السيرفر)
-    try {
-        const res = await ytmp3(canonicalUrl, '128', { timeout: 10000, maxWaitMs: 22000, retries: 1 });
+        const res = await ytmp3(canonicalUrl, 'best', { timeout: 12000, maxWaitMs: 45000, retries: 1 });
         if (res && res.status && res.url) {
             const streamed = await streamUrlToTempFile(res.url, 'mp3', 64 * 1024);
             if (streamed) return { ...streamed, isFull: true };
@@ -1114,9 +1139,22 @@ async function fetchFullSongMp3File(youtubeUrl, songTitle, videoId = null, durat
         console.error('⚠️ [Song ytmp3 Error]:', e?.message || e);
     }
 
+    // 3. بديل خفيف: btch-downloader youtube mp3 (بحد زمني 10 ثواني)
+    let cachedBt = null;
+    try {
+        cachedBt = await Promise.race([
+            btchDownloader.youtube(canonicalUrl),
+            new Promise((_, rej) => setTimeout(() => rej(new Error('btch timeout')), 10000))
+        ]);
+        if (cachedBt?.status && cachedBt.mp3) {
+            const streamed = await streamUrlToTempFile(cachedBt.mp3, 'mp3', 64 * 1024);
+            if (streamed) return { ...streamed, isFull: true };
+        }
+    } catch (_) {}
+
     // 4. بديل SaveFrom المباشر للـ MP3
     try {
-        const sf = await axios.get(`https://api.siputzx.my.id/api/d/savefrom?url=${encodeURIComponent(canonicalUrl)}`, { timeout: 12000 });
+        const sf = await axios.get(`https://api.siputzx.my.id/api/d/savefrom?url=${encodeURIComponent(canonicalUrl)}`, { timeout: 8000 });
         const urls = sf.data?.data?.[0]?.data?.[0]?.url || [];
         const audioObj = urls.find(u => u.type === 'mp3' || u.ext === 'mp3' || u.audio === true);
         if (audioObj?.url) {
@@ -1125,8 +1163,10 @@ async function fetchFullSongMp3File(youtubeUrl, songTitle, videoId = null, durat
         }
     } catch (_) {}
 
-    // 5. حل طوارئ فقط للأغاني القصيرة/المتوسطة (<= 12 دقيقة): ستريم للقرص ثم تحويل أحادي الثريد بـ 96k
-    if (!durationSec || durationSec <= 720) {
+    // 5. حل طوارئ فقط للأغاني القصيرة (<= 7 دقائق) وعندما تكون الرام مريحة (< 155 MB) ولا يوجد ضغط طابور
+    const rssMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
+    const canRunLightFfmpeg = rssMb < 155 && (global.__shadowSongPending || 0) <= 1 && (!durationSec || durationSec <= 420);
+    if (canRunLightFfmpeg) {
         if (cachedBt?.status && cachedBt.mp4) {
             const mp4File = await streamUrlToTempFile(cachedBt.mp4, 'mp4', 64 * 1024);
             if (mp4File) {
@@ -1135,7 +1175,7 @@ async function fetchFullSongMp3File(youtubeUrl, songTitle, videoId = null, durat
             }
         }
         try {
-            const vRes = await ytmp4(canonicalUrl, '360', { timeout: 10000, maxWaitMs: 25000, retries: 1 });
+            const vRes = await ytmp4(canonicalUrl, '360', { timeout: 10000, maxWaitMs: 20000, retries: 1 });
             if (vRes && vRes.status && vRes.url) {
                 const mp4File = await streamUrlToTempFile(vRes.url, 'mp4', 64 * 1024);
                 if (mp4File) {
@@ -2788,6 +2828,12 @@ const datelsHandler = {
                     return true;
                 }
 
+                if ((global.__shadowSongPending || 0) >= MAX_QUEUED_SONGS) {
+                    await handleCommandTiming('⏳');
+                    await currentConn.sendMessage(from, { text: '⏳ *طابور الأغاني مزدحم حالياً للحفاظ على خفة السيرفر!* جرب تطلبها تاني بعد ثواني قليلة.' }, { quoted: mek });
+                    return true;
+                }
+
                 await handleCommandTiming('🎧');
                 try {
                     const songData = await searchYouTubeSong(songName);
@@ -2796,16 +2842,14 @@ const datelsHandler = {
 
                         const caption = `🎶 *تم العثور على الأغنية:* ✨\n\n📌 *العنوان:* ${songData.title}\n🎙️ *الفنان / القناة:* ${songData.channel}\n⏱️ *المدة:* ${songData.duration}\n\n🔗 *رابط الأغنية على يوتيوب:*\n${songData.url}\n\n🎧 _جاري إرسال الأغنية كاملة بصيغة MP3 مع ${activeBotTitle}..._ 🎵`;
 
-                        // إرسال البوستر مع معلومات الأغنية ورابطها (بدون تعطيل إرسال الـ MP3 إذا تعذر جلب الصورة)
-                        try {
-                            await currentConn.sendMessage(from, {
-                                image: { url: songData.thumbnail },
-                                caption: caption
-                            }, { quoted: mek });
-                        } catch (_) {
+                        const rssMbNow = Math.round(process.memoryUsage().rss / (1024 * 1024));
+                        if (rssMbNow >= 165 || (global.__shadowSongPending || 0) >= 2) {
+                            await currentConn.sendMessage(from, { text: caption }, { quoted: mek }).catch(() => {});
+                        } else {
+                            // إرسال البوستر مع معلومات الأغنية ورابطها (بدون تعطيل إرسال الـ MP3 إذا تعذر جلب الصورة)
                             try {
                                 await currentConn.sendMessage(from, {
-                                    image: { url: `https://i.ytimg.com/vi/${songData.videoId}/hqdefault.jpg` },
+                                    image: { url: songData.thumbnail },
                                     caption: caption
                                 }, { quoted: mek });
                             } catch (_) {
