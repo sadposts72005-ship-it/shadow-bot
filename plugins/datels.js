@@ -826,7 +826,7 @@ const songSearchCache = new Map();
 const SONG_SEARCH_CACHE_MAX = 15;
 const SONG_SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
 const MAX_QUEUED_SONGS = 3;
-const MAX_SONG_STREAM_BYTES = 22 * 1024 * 1024;
+const MAX_SONG_STREAM_BYTES = 30 * 1024 * 1024;
 
 function cleanupStaleSongTempFiles() {
     try {
@@ -1163,9 +1163,10 @@ async function fetchFullSongMp3File(youtubeUrl, songTitle, videoId = null, durat
         }
     } catch (_) {}
 
-    // 5. حل طوارئ فقط للأغاني القصيرة (<= 7 دقائق) وعندما تكون الرام مريحة (< 155 MB) ولا يوجد ضغط طابور
+    // 5. حل طوارئ فقط للأغاني القصيرة (<= 6 دقائق) وعند توفر ffmpeg والرام مريحة (< 185 MB)
     const rssMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
-    const canRunLightFfmpeg = rssMb < 155 && (global.__shadowSongPending || 0) <= 1 && (!durationSec || durationSec <= 420);
+    const hasFfmpegBin = Boolean(ffmpegPath && fs.existsSync(ffmpegPath));
+    const canRunLightFfmpeg = hasFfmpegBin && rssMb < 185 && (global.__shadowSongPending || 0) <= 1 && (!durationSec || durationSec <= 360);
     if (canRunLightFfmpeg) {
         if (cachedBt?.status && cachedBt.mp4) {
             const mp4File = await streamUrlToTempFile(cachedBt.mp4, 'mp4', 64 * 1024);
@@ -2842,14 +2843,16 @@ const datelsHandler = {
 
                         const caption = `🎶 *تم العثور على الأغنية:* ✨\n\n📌 *العنوان:* ${songData.title}\n🎙️ *الفنان / القناة:* ${songData.channel}\n⏱️ *المدة:* ${songData.duration}\n\n🔗 *رابط الأغنية على يوتيوب:*\n${songData.url}\n\n🎧 _جاري إرسال الأغنية كاملة بصيغة MP3 مع ${activeBotTitle}..._ 🎵`;
 
-                        const rssMbNow = Math.round(process.memoryUsage().rss / (1024 * 1024));
-                        if (rssMbNow >= 165 || (global.__shadowSongPending || 0) >= 2) {
-                            await currentConn.sendMessage(from, { text: caption }, { quoted: mek }).catch(() => {});
-                        } else {
-                            // إرسال البوستر مع معلومات الأغنية ورابطها (بدون تعطيل إرسال الـ MP3 إذا تعذر جلب الصورة)
+                        // إرسال البوستر دائماً مع معلومات الأغنية ورابطها (مع بديل hqdefault أو نص إذا تعذر جلب الصورة)
+                        try {
+                            await currentConn.sendMessage(from, {
+                                image: { url: songData.thumbnail },
+                                caption: caption
+                            }, { quoted: mek });
+                        } catch (_) {
                             try {
                                 await currentConn.sendMessage(from, {
-                                    image: { url: songData.thumbnail },
+                                    image: { url: `https://i.ytimg.com/vi/${songData.videoId}/hqdefault.jpg` },
                                     caption: caption
                                 }, { quoted: mek });
                             } catch (_) {
