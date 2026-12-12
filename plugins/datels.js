@@ -1074,42 +1074,242 @@ async function streamUrlToTempFile(dlUrl, ext = 'mp3', minBytes = 32 * 1024, max
 }
 
 let _songYtdlClient = null;
+let _visionOsCooldownUntil = 0;
+
 async function getSongYtdlClient() {
     if (!_songYtdlClient) {
-        const { Ytdl } = await import('@distube/ytdl-core');
-        _songYtdlClient = new Ytdl({ timeoutMs: 25000 });
+        const { Ytdl, Client } = await import('@distube/ytdl-core');
+        // تقييد العملاء بـ VisionOS فقط لمنع تحميل player.js/meriyah الذي يرفع الرام إلى 427 MB
+        _songYtdlClient = new Ytdl({ clients: [Client.VisionOS], timeoutMs: 9000 });
     }
     return _songYtdlClient;
 }
 
-async function fetchAudioViaYtdlCore(canonicalUrl) {
-    const filterAttempts = [
-        { ext: 'm4a', mimetype: 'audio/mp4', filter: { hasAudio: true, hasVideo: false, container: 'mp4' } },
-        { ext: 'webm', mimetype: 'audio/webm', filter: { hasAudio: true, hasVideo: false } }
-    ];
+async function fetchAudioViaYtdlCore(canonicalUrl, durationSec = 0) {
+    if (Date.now() < _visionOsCooldownUntil) return null;
     const ytdl = await getSongYtdlClient();
-    for (const attempt of filterAttempts) {
-        const abortCtrl = new AbortController();
-        try {
-            const audioStream = ytdl.download(canonicalUrl, {
-                quality: 'highestaudio',
-                filter: attempt.filter,
-                signal: abortCtrl.signal
-            });
-            const streamed = await pipeReadableToTempFile(audioStream, {
-                ext: attempt.ext,
-                minBytes: 64 * 1024,
-                abortCtrl
-            });
-            if (streamed) {
-                return { ...streamed, mimetype: attempt.mimetype, ext: attempt.ext, isFull: true };
+    const abortCtrl = new AbortController();
+    try {
+        const audioStream = ytdl.download(canonicalUrl, {
+            quality: durationSec > 210 ? 'lowestaudio' : 'highestaudio',
+            filter: { hasAudio: true, hasVideo: false, container: 'mp4' },
+            signal: abortCtrl.signal
+        });
+        const streamed = await pipeReadableToTempFile(audioStream, {
+            ext: 'm4a',
+            minBytes: 64 * 1024,
+            abortCtrl
+        });
+        if (streamed) {
+            return { ...streamed, mimetype: 'audio/mp4', ext: 'm4a', isFull: true };
+        }
+    } catch (e) {
+        try { abortCtrl.abort(); } catch (_) {}
+        const msg = String(e?.message || e);
+        const code = String(e?.code || '');
+        if (code === 'BOT_CHECK' || code === 'RATE_LIMITED' || msg.includes('Sign in') || msg.includes('403') || msg.includes('bot')) {
+            _visionOsCooldownUntil = Date.now() + (10 * 60 * 1000);
+        }
+        console.error('⚠️ [Song VisionOS Error]:', msg);
+    }
+    return null;
+}
+
+const SC_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
+let _scClientIdCache = { value: null, ts: 0 };
+const SC_CLIENT_ID_TTL_MS = 6 * 60 * 60 * 1000;
+
+async function getSoundCloudClientId(forceRefresh = false) {
+    if (!forceRefresh && _scClientIdCache.value && (Date.now() - _scClientIdCache.ts) < SC_CLIENT_ID_TTL_MS) {
+        return _scClientIdCache.value;
+    }
+    try {
+        const homeRes = await fetch('https://soundcloud.com', {
+            headers: { 'User-Agent': SC_UA },
+            signal: AbortSignal.timeout(6000)
+        });
+        if (!homeRes.ok) return _scClientIdCache.value;
+        const html = await homeRes.text();
+        const scripts = [...html.matchAll(/https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+\.js/g)].map(m => m[0]);
+        for (const jsUrl of scripts.slice(-6)) {
+            try {
+                const jsRes = await fetch(jsUrl, {
+                    headers: { 'User-Agent': SC_UA },
+                    signal: AbortSignal.timeout(5000)
+                });
+                if (!jsRes.ok) continue;
+                const js = await jsRes.text();
+                const m = js.match(/client_id\s*:\s*"([A-Za-z0-9]{20,40})"/);
+                if (m?.[1]) {
+                    _scClientIdCache = { value: m[1], ts: Date.now() };
+                    return m[1];
+                }
+            } catch (_) {}
+        }
+    } catch (_) {}
+    return _scClientIdCache.value;
+}
+
+function pickBestSoundCloudTrack(collection, query, targetDurationSec = 0) {
+    if (!Array.isArray(collection) || collection.length === 0) return null;
+    const words = normalizeArabic(query).toLowerCase().split(/\s+/).filter(w => w.length >= 2);
+    let best = null;
+    let bestScore = -Infinity;
+
+    for (const track of collection) {
+        if (!track || track.policy === 'SNIP') continue;
+        const trans = track.media?.transcodings || [];
+        const hasPlayable = trans.some(tr =>
+            (tr.format?.protocol === 'progressive' && tr.format?.mime_type?.includes('mpeg')) ||
+            (tr.format?.protocol === 'hls' && tr.format?.mime_type?.includes('audio/mp4'))
+        );
+        if (!hasPlayable) continue;
+
+        const durSec = Math.round((track.duration || 0) / 1000);
+        if (durSec < 45 && (!targetDurationSec || targetDurationSec >= 60)) continue;
+
+        let score = 0;
+        const hay = normalizeArabic(`${track.title || ''} ${track.user?.username || ''}`).toLowerCase();
+        for (const w of words) {
+            if (hay.includes(w)) score += 20;
+        }
+        if (targetDurationSec > 0 && durSec > 0) {
+            const diff = Math.abs(durSec - targetDurationSec);
+            if (diff <= 15) score += 35;
+            else if (diff <= 45) score += 20;
+            else score -= Math.min(40, Math.floor(diff / 15));
+        }
+        if (score > bestScore) {
+            bestScore = score;
+            best = track;
+        }
+    }
+    return best;
+}
+
+async function streamHlsFmp4ToTempFile(m3u8Url) {
+    const m3u8Res = await fetch(m3u8Url, {
+        headers: { 'User-Agent': SC_UA },
+        signal: AbortSignal.timeout(6000)
+    });
+    if (!m3u8Res.ok) return null;
+    const m3u8 = await m3u8Res.text();
+    if (m3u8.includes('#EXT-X-KEY')) return null;
+
+    const mapMatch = m3u8.match(/#EXT-X-MAP:URI="([^"]+)"/);
+    const segs = m3u8.split(/\r?\n/).filter(l => l && !l.startsWith('#'));
+    const allUrls = [...(mapMatch?.[1] ? [mapMatch[1]] : []), ...segs];
+    if (allUrls.length < 2) return null;
+
+    const randId = Math.random().toString(36).substring(2, 8);
+    const tmpFile = path.join(os.tmpdir(), `shadow_song_${Date.now()}_${randId}.m4a`);
+    const writer = fs.createWriteStream(tmpFile);
+    let totalBytes = 0;
+    let ok = false;
+
+    try {
+        const BATCH = 6;
+        for (let i = 0; i < allUrls.length; i += BATCH) {
+            const batchUrls = allUrls.slice(i, i + BATCH);
+            const bufs = await Promise.all(batchUrls.map(async (u) => {
+                const segRes = await fetch(u, {
+                    headers: { 'User-Agent': SC_UA },
+                    signal: AbortSignal.timeout(8000)
+                });
+                if (!segRes.ok) throw new Error(`SC segment HTTP ${segRes.status}`);
+                return Buffer.from(await segRes.arrayBuffer());
+            }));
+            for (const b of bufs) {
+                totalBytes += b.length;
+                if (totalBytes > MAX_SONG_STREAM_BYTES) {
+                    throw new Error('SC stream exceeded max size');
+                }
+                if (!writer.write(b)) {
+                    await new Promise((res, rej) => {
+                        const onDrain = () => {
+                            writer.off('error', onErr);
+                            res();
+                        };
+                        const onErr = (err) => {
+                            writer.off('drain', onDrain);
+                            rej(err);
+                        };
+                        writer.once('drain', onDrain);
+                        writer.once('error', onErr);
+                    });
+                }
             }
-        } catch (e) {
-            try { abortCtrl.abort(); } catch (_) {}
-            console.error(`⚠️ [Song ytdl-core (${attempt.ext}) Error]:`, e?.message || e);
+        }
+        await new Promise((res, rej) => {
+            writer.once('finish', res);
+            writer.once('error', rej);
+            writer.end();
+        });
+        if (totalBytes >= 64 * 1024) {
+            ok = true;
+            return { filePath: tmpFile, size: totalBytes, mimetype: 'audio/mp4', ext: 'm4a', isFull: true };
+        }
+    } catch (_) {
+        try { writer.destroy(); } catch (_) {}
+    } finally {
+        if (!ok) {
+            try { if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile); } catch (_) {}
         }
     }
     return null;
+}
+
+async function fetchAudioViaSoundCloud(query, targetDurationSec = 0) {
+    if (!query) return null;
+    try {
+        let clientId = await getSoundCloudClientId(false);
+        if (!clientId) return null;
+
+        let searchRes = await fetch(
+            `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&client_id=${clientId}&limit=6`,
+            { headers: { 'User-Agent': SC_UA }, signal: AbortSignal.timeout(6000) }
+        );
+        if (searchRes.status === 401 || searchRes.status === 403) {
+            clientId = await getSoundCloudClientId(true);
+            if (!clientId) return null;
+            searchRes = await fetch(
+                `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&client_id=${clientId}&limit=6`,
+                { headers: { 'User-Agent': SC_UA }, signal: AbortSignal.timeout(6000) }
+            );
+        }
+        if (!searchRes.ok) return null;
+        const searchJson = await searchRes.json();
+        const track = pickBestSoundCloudTrack(searchJson?.collection, query, targetDurationSec);
+        if (!track) return null;
+
+        const trans = track.media?.transcodings || [];
+        const progMp3 = trans.find(tr => tr.format?.protocol === 'progressive' && tr.format?.mime_type?.includes('mpeg'));
+        const hlsAac = trans.find(tr => tr.format?.protocol === 'hls' && tr.format?.mime_type?.includes('audio/mp4'));
+        const picked = progMp3 || hlsAac;
+        if (!picked?.url) return null;
+
+        const authParam = track.track_authorization ? `&track_authorization=${encodeURIComponent(track.track_authorization)}` : '';
+        const resolveRes = await fetch(`${picked.url}?client_id=${clientId}${authParam}`, {
+            headers: {
+                'User-Agent': SC_UA,
+                'Origin': 'https://soundcloud.com',
+                'Referer': 'https://soundcloud.com/'
+            },
+            signal: AbortSignal.timeout(6000)
+        });
+        if (!resolveRes.ok) return null;
+        const resolveJson = await resolveRes.json();
+        if (!resolveJson?.url) return null;
+
+        if (picked === progMp3) {
+            const streamed = await streamUrlToTempFile(resolveJson.url, 'mp3', 64 * 1024);
+            if (streamed) return { ...streamed, mimetype: 'audio/mpeg', ext: 'mp3', isFull: true };
+        }
+        return await streamHlsFmp4ToTempFile(resolveJson.url);
+    } catch (e) {
+        console.error('⚠️ [Song SoundCloud Error]:', e?.message || e);
+        return null;
+    }
 }
 
 function convertMp4FileToMp3File(tmpInputPath) {
@@ -1162,47 +1362,60 @@ function convertMp4FileToMp3File(tmpInputPath) {
     });
 }
 
-async function fetchFullSongMp3File(youtubeUrl, songTitle, videoId = null, durationSec = 0) {
+async function fetchFullSongMp3File(youtubeUrl, songTitle, videoId = null, durationSec = 0, rawQuery = '') {
     cleanupStaleSongTempFiles();
     const canonicalUrl = videoId ? `https://www.youtube.com/watch?v=${videoId}` : youtubeUrl;
-    if (!canonicalUrl) return null;
+    if (!canonicalUrl && !rawQuery && !songTitle) return null;
 
-    // 1. المصدر الرئيسي المباشر (يعمل على سيرفرات Bot-Hosting بدون 403 وبدون ffmpeg)
-    try {
-        const directYtdl = await fetchAudioViaYtdlCore(canonicalUrl);
-        if (directYtdl) return directYtdl;
-    } catch (e) {
-        console.error('⚠️ [Song ytdl-core Error]:', e?.message || e);
-    }
-
-    // 2. بديل ytdl-lite ytmp3 ('best') بالستريمنج للقرص بدون ffmpeg (فشل سريع بدون تكرار عند 403)
-    try {
-        const res = await ytmp3(canonicalUrl, 'best', { timeout: 10000, maxWaitMs: 30000, retries: 0 });
-        if (res && res.status && res.url) {
-            const streamed = await streamUrlToTempFile(res.url, 'mp3', 64 * 1024);
-            if (streamed) return { ...streamed, mimetype: 'audio/mpeg', ext: 'mp3', isFull: true };
+    // 1. المصدر الأسرع على اليوتيوب: VisionOS فقط (~70 MB RAM، بدون player.js أو meriyah)
+    if (canonicalUrl) {
+        try {
+            const directYtdl = await fetchAudioViaYtdlCore(canonicalUrl, durationSec);
+            if (directYtdl) return directYtdl;
+        } catch (e) {
+            console.error('⚠️ [Song VisionOS Error]:', e?.message || e);
         }
-    } catch (e) {
-        console.error('⚠️ [Song ytmp3 Error]:', e?.message || e);
     }
 
-    // 3. بديل خفيف: btch-downloader youtube mp3 (بحد زمني 10 ثواني)
+    // 2. المصدر السريع المقاوم لحظر سيرفرات الاستضافة: SoundCloud AAC/MP3 مباشر بدون ffmpeg
+    const scQuery = (rawQuery || songTitle || '').trim();
+    if (scQuery) {
+        const scRes = await fetchAudioViaSoundCloud(scQuery, durationSec);
+        if (scRes) return scRes;
+    }
+
+    // 3. بديل ytdl-lite ytmp3 ('best') بالستريمنج للقرص بدون ffmpeg (فشل سريع بدون تكرار عند 403)
+    if (canonicalUrl) {
+        try {
+            const res = await ytmp3(canonicalUrl, 'best', { timeout: 10000, maxWaitMs: 25000, retries: 0 });
+            if (res && res.status && res.url) {
+                const streamed = await streamUrlToTempFile(res.url, 'mp3', 64 * 1024);
+                if (streamed) return { ...streamed, mimetype: 'audio/mpeg', ext: 'mp3', isFull: true };
+            }
+        } catch (e) {
+            console.error('⚠️ [Song ytmp3 Error]:', e?.message || e);
+        }
+    }
+
+    // 4. بديل خفيف: btch-downloader youtube mp3 (بحد زمني 8 ثواني)
     let cachedBt = null;
-    try {
-        cachedBt = await Promise.race([
-            btchDownloader.youtube(canonicalUrl),
-            new Promise((_, rej) => setTimeout(() => rej(new Error('btch timeout')), 10000))
-        ]);
-        if (cachedBt?.status && cachedBt.mp3) {
-            const streamed = await streamUrlToTempFile(cachedBt.mp3, 'mp3', 64 * 1024);
-            if (streamed) return { ...streamed, mimetype: 'audio/mpeg', ext: 'mp3', isFull: true };
-        }
-    } catch (_) {}
+    if (canonicalUrl) {
+        try {
+            cachedBt = await Promise.race([
+                btchDownloader.youtube(canonicalUrl),
+                new Promise((_, rej) => setTimeout(() => rej(new Error('btch timeout')), 8000))
+            ]);
+            if (cachedBt?.status && cachedBt.mp3) {
+                const streamed = await streamUrlToTempFile(cachedBt.mp3, 'mp3', 64 * 1024);
+                if (streamed) return { ...streamed, mimetype: 'audio/mpeg', ext: 'mp3', isFull: true };
+            }
+        } catch (_) {}
+    }
 
-    // 4. حل طوارئ فقط للأغاني القصيرة (<= 6 دقائق) وعند توفر ffmpeg والرام مريحة (< 185 MB)
+    // 5. حل طوارئ فقط للأغاني القصيرة (<= 6 دقائق) وعند توفر ffmpeg والرام مريحة (< 185 MB)
     const rssMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
     const hasFfmpegBin = Boolean(ffmpegPath && fs.existsSync(ffmpegPath));
-    const canRunLightFfmpeg = hasFfmpegBin && rssMb < 185 && (global.__shadowSongPending || 0) <= 1 && (!durationSec || durationSec <= 360);
+    const canRunLightFfmpeg = canonicalUrl && hasFfmpegBin && rssMb < 185 && (global.__shadowSongPending || 0) <= 1 && (!durationSec || durationSec <= 360);
     if (canRunLightFfmpeg) {
         if (cachedBt?.status && cachedBt.mp4) {
             const mp4File = await streamUrlToTempFile(cachedBt.mp4, 'mp4', 64 * 1024);
@@ -2871,9 +3084,11 @@ const datelsHandler = {
                     return true;
                 }
 
-                await handleCommandTiming('🎧');
                 try {
-                    const songData = await searchYouTubeSong(songName);
+                    const [, songData] = await Promise.all([
+                        handleCommandTiming('🎧'),
+                        searchYouTubeSong(songName)
+                    ]);
                     if (songData && songData.url) {
                         const activeBotTitle = botName || currentConn.botName || 'شادو';
 
@@ -2899,7 +3114,7 @@ const datelsHandler = {
                         // إرسال الأغنية كاملة عبر طابور واحد منظم وبالستريمنج المباشر من القرص لتقليل استهلاك الرام والـ CPU
                         try {
                             await enqueueSongDownload(async () => {
-                                const mp3Res = await fetchFullSongMp3File(songData.url, songData.title, songData.videoId, songData.durationSec);
+                                const mp3Res = await fetchFullSongMp3File(songData.url, songData.title, songData.videoId, songData.durationSec, songName);
                                 if (mp3Res && mp3Res.filePath && fs.existsSync(mp3Res.filePath)) {
                                     try {
                                         const safeFileTitle = (songData.title || songName).replace(/[\\/:*?"<>|]/g, '_').slice(0, 70);
