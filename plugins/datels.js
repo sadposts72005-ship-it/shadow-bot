@@ -970,7 +970,7 @@ async function searchYouTubeSong(query) {
     return null;
 }
 
-function pipeReadableToTempFile(readableStream, { ext = 'mp3', minBytes = 32 * 1024, maxBytes = MAX_SONG_STREAM_BYTES, abortCtrl = null, onCleanup = null } = {}) {
+export function pipeReadableToTempFile(readableStream, { ext = 'mp3', minBytes = 32 * 1024, maxBytes = MAX_SONG_STREAM_BYTES, abortCtrl = null, onCleanup = null } = {}) {
     if (!readableStream) return Promise.resolve(null);
     return new Promise((resolve) => {
         const randId = Math.random().toString(36).substring(2, 8);
@@ -1043,21 +1043,29 @@ function pipeReadableToTempFile(readableStream, { ext = 'mp3', minBytes = 32 * 1
     });
 }
 
-async function streamUrlToTempFile(dlUrl, ext = 'mp3', minBytes = 32 * 1024, maxBytes = MAX_SONG_STREAM_BYTES) {
+export async function streamUrlToTempFile(dlUrl, ext = 'mp3', minBytes = 32 * 1024, maxBytes = MAX_SONG_STREAM_BYTES, customHeaders = null) {
     if (!dlUrl) return null;
     const abortCtrl = new AbortController();
     try {
-        const reqHeaders = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
-        };
-        if (!String(dlUrl).includes('savenow.to')) {
-            reqHeaders.Referer = 'https://y2down.cc/';
+        let reqHeaders;
+        if (customHeaders && typeof customHeaders === 'object') {
+            reqHeaders = {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                ...customHeaders
+            };
+        } else {
+            reqHeaders = {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+            };
+            if (!String(dlUrl).includes('savenow.to')) {
+                reqHeaders.Referer = 'https://y2down.cc/';
+            }
         }
         const res = await axios.get(dlUrl, {
             responseType: 'stream',
             signal: abortCtrl.signal,
             timeout: 25000,
-            maxRedirects: 5,
+            maxRedirects: 8,
             headers: reqHeaders
         });
         const ct = String(res.headers?.['content-type'] || '').toLowerCase();
@@ -1076,7 +1084,15 @@ async function streamUrlToTempFile(dlUrl, ext = 'mp3', minBytes = 32 * 1024, max
 let _songYtdlClient = null;
 let _visionOsCooldownUntil = 0;
 
-async function getSongYtdlClient() {
+export function isVisionOsBlocked() {
+    return Date.now() < _visionOsCooldownUntil;
+}
+
+export function markVisionOsBlocked() {
+    _visionOsCooldownUntil = Date.now() + (10 * 60 * 1000);
+}
+
+export async function getSongYtdlClient() {
     if (!_songYtdlClient) {
         const { Ytdl, Client } = await import('@distube/ytdl-core');
         // تقييد العملاء بـ VisionOS فقط لمنع تحميل player.js/meriyah الذي يرفع الرام إلى 427 MB
@@ -1312,7 +1328,7 @@ async function fetchAudioViaSoundCloud(query, targetDurationSec = 0) {
     }
 }
 
-function convertMp4FileToMp3File(tmpInputPath) {
+export function convertMp4FileToMp3File(tmpInputPath) {
     return new Promise((resolve) => {
         if (!tmpInputPath || !fs.existsSync(tmpInputPath)) return resolve(null);
         const randId = Math.random().toString(36).substring(2, 8);
@@ -1362,7 +1378,7 @@ function convertMp4FileToMp3File(tmpInputPath) {
     });
 }
 
-async function fetchFullSongMp3File(youtubeUrl, songTitle, videoId = null, durationSec = 0, rawQuery = '') {
+export async function fetchFullSongMp3File(youtubeUrl, songTitle, videoId = null, durationSec = 0, rawQuery = '') {
     cleanupStaleSongTempFiles();
     const canonicalUrl = videoId ? `https://www.youtube.com/watch?v=${videoId}` : youtubeUrl;
     if (!canonicalUrl && !rawQuery && !songTitle) return null;
@@ -2837,8 +2853,11 @@ const datelsHandler = {
             // 🛡️ 2️⃣ [مسح الروابط بالجروبات ومكافحة السبام]
             // =========================================================================
             if (isGroup && !isSenderAdmin && !isMainHajj && !isAbsoluteOwner) {
+                const isSafeDownloadCmd = /^(?:\.|\/|!)?(?:تحويل|تحميل|تنزيل|download)\s+/i.test(normalizedBody)
+                    && /(?:tiktok\.com|douyin\.com|instagram\.com|instagr\.am|facebook\.com|fb\.watch|fb\.com|fb\.me|youtube\.com|youtu\.be)/i.test(body)
+                    && !/chat\.whatsapp\.com/i.test(body);
                 const linkRegex = /(?:https?:\/\/)?chat\.whatsapp\.com\/[a-zA-Z0-9]{20,26}|(https?:\/\/)?(www\.)?[-a-zA-Z0-9@:%._+~#=]{1,256}\.[a-zA-Z0-9()]{1,256}\b([-a-zA-Z0-9()@:%_+.~#?&//=]*)/gi;
-                if (linkRegex.test(body) && !/sarhne\.com/i.test(body)) {
+                if (!isSafeDownloadCmd && linkRegex.test(body) && !/sarhne\.com/i.test(body)) {
                     if (!linkSpamCounter[from]) linkSpamCounter[from] = {};
                     if (!linkSpamCounter[from][cleanSenderNum]) linkSpamCounter[from][cleanSenderNum] = 0;
                     linkSpamCounter[from][cleanSenderNum]++;
