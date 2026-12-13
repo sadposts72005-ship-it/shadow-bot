@@ -1106,7 +1106,7 @@ export async function getSongYtdlClient() {
     if (!_songYtdlClient) {
         const { Ytdl, Client } = await import('@distube/ytdl-core');
         // تقييد العملاء بـ VisionOS فقط لمنع تحميل player.js/meriyah الذي يرفع الرام إلى 427 MB
-        _songYtdlClient = new Ytdl({ clients: [Client.VisionOS], timeoutMs: 6500 });
+        _songYtdlClient = new Ytdl({ clients: [Client.VisionOS], timeoutMs: 9000 });
     }
     return _songYtdlClient;
 }
@@ -1427,45 +1427,7 @@ export function convertMp4FileToMp3File(tmpInputPath) {
     });
 }
 
-let _cliptoSongBlockedUntil = 0;
 let _savenowBlockedUntil = 0;
-
-async function fetchAudioViaClipto(canonicalUrl) {
-    if (!canonicalUrl || Date.now() < _cliptoSongBlockedUntil) return null;
-    try {
-        const res = await axios.post('https://www.clipto.com/api/youtube', { url: canonicalUrl }, {
-            timeout: 8500,
-            headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-                'Content-Type': 'application/json',
-                'Origin': 'https://www.clipto.com',
-                'Referer': 'https://www.clipto.com/'
-            }
-        });
-        const medias = res.data?.medias || [];
-        const audioCandidates = [
-            medias.find(m => m.itag === 139 && m.url),
-            medias.find(m => m.itag === 140 && m.url),
-            ...medias.filter(m => m.type === 'audio' && (m.ext || m.extension) === 'm4a' && m.url)
-        ].filter(Boolean);
-
-        const seen = new Set();
-        for (const aud of audioCandidates) {
-            if (seen.has(aud.url)) continue;
-            seen.add(aud.url);
-            const len = Number(aud.contentLength || 0);
-            const headers = len > 0 ? { Range: `bytes=0-${len - 1}` } : { Range: 'bytes=0-' };
-            const streamed = await streamUrlToTempFile(aud.url, 'm4a', 64 * 1024, MAX_SONG_STREAM_BYTES, headers);
-            if (streamed?.filePath) {
-                return { ...streamed, mimetype: 'audio/mp4', ext: 'm4a', isFull: true };
-            }
-        }
-    } catch (e) {
-        if (e?.response?.status === 403) _cliptoSongBlockedUntil = Date.now() + (10 * 60 * 1000);
-        console.error('⚠️ [Song Clipto Error]:', e?.response?.status || e?.message || e);
-    }
-    return null;
-}
 
 export async function fetchFullSongMp3File(youtubeUrl, songTitle, videoId = null, durationSec = 0, rawQuery = '') {
     cleanupStaleSongTempFiles();
@@ -1489,13 +1451,7 @@ export async function fetchFullSongMp3File(youtubeUrl, songTitle, videoId = null
         if (scRes) return scRes;
     }
 
-    // 3. بديل Clipto المباشر للصوت بنطاق Range (يتجاوز LOGIN_REQUIRED و savenow 403 بدون ffmpeg)
-    if (canonicalUrl) {
-        const cliptoRes = await fetchAudioViaClipto(canonicalUrl);
-        if (cliptoRes) return cliptoRes;
-    }
-
-    // 4. بديل ytdl-lite ytmp3 ('best') بالستريمنج للقرص بدون تكرار 403
+    // 3. بديل ytdl-lite ytmp3 ('best') بالستريمنج للقرص بدون تكرار 403
     if (canonicalUrl && Date.now() >= _savenowBlockedUntil) {
         try {
             const res = await ytmp3(canonicalUrl, 'best', { timeout: 7000, maxWaitMs: 18000, retries: 0 });
@@ -1509,7 +1465,7 @@ export async function fetchFullSongMp3File(youtubeUrl, songTitle, videoId = null
         }
     }
 
-    // 5. بديل خفيف: btch-downloader youtube mp3 (بحد زمني 4.5 ثواني)
+    // 4. بديل خفيف: btch-downloader youtube mp3 (بحد زمني 4.5 ثواني)
     let cachedBt = null;
     if (canonicalUrl) {
         try {
@@ -1524,7 +1480,7 @@ export async function fetchFullSongMp3File(youtubeUrl, songTitle, videoId = null
         } catch (_) {}
     }
 
-    // 6. حل طوارئ فقط للأغاني القصيرة (<= 6 دقائق) وعند توفر ffmpeg والرام مريحة (< 185 MB)
+    // 5. حل طوارئ فقط للأغاني القصيرة (<= 6 دقائق) وعند توفر ffmpeg والرام مريحة (< 185 MB)
     const rssMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
     const hasFfmpegBin = Boolean(resolveFfmpegBinary());
     const canRunLightFfmpeg = canonicalUrl && hasFfmpegBin && rssMb < 185 && (global.__shadowSongPending || 0) <= 1 && (!durationSec || durationSec <= 360);
