@@ -454,42 +454,50 @@ async function waitTikWmRateLimit() {
 /**
  * 1. 🎵 تحميل تيك توك بدون علامة مائية (فيديو MP4 أو صوت MP3 أو صور)
  */
+let _tikWmBlockedUntil = 0;
+
 async function downloadTikTok(url, format = 'video') {
     const wantAudio = (format === 'audio');
     const cleanTtUrl = String(url || '').trim();
 
-    // المحاولة 1: TikWM بمهلة سريعة (5 ثواني) حتى لا يعطل البدائل المستقلة عند بطء أو حظر TikWM
-    try {
-        await waitTikWmRateLimit();
-        const res = await axios.get(`https://www.tikwm.com/api/?url=${encodeURIComponent(cleanTtUrl)}&hd=1`, {
-            headers: {
-                'User-Agent': BROWSER_UA,
-                'Accept': 'application/json, text/javascript, */*; q=0.01',
-                'Referer': 'https://www.tikwm.com/',
-                'Origin': 'https://www.tikwm.com'
-            },
-            timeout: 5000
-        });
+    // المحاولة 1: TikWM بمهلة سريعة (5 ثواني) وتوقف مؤقت 10 دقائق إذا رجع 403/timeout
+    if (Date.now() >= _tikWmBlockedUntil) {
+        try {
+            await waitTikWmRateLimit();
+            const res = await axios.get(`https://www.tikwm.com/api/?url=${encodeURIComponent(cleanTtUrl)}&hd=1`, {
+                headers: {
+                    'User-Agent': BROWSER_UA,
+                    'Accept': 'application/json, text/javascript, */*; q=0.01',
+                    'Referer': 'https://www.tikwm.com/',
+                    'Origin': 'https://www.tikwm.com'
+                },
+                timeout: 5000
+            });
 
-        const data = res.data;
-        if (data && data.code === 0 && data.data) {
-            const title = data.data.title || 'تيك توك';
-            const musicUrl = data.data.music || data.data.music_info?.play;
-            const videoUrls = [data.data.play, data.data.hdplay, data.data.wmplay].filter(Boolean);
-            const images = data.data.images;
+            const data = res.data;
+            if (data && data.code === 0 && data.data) {
+                const title = data.data.title || 'تيك توك';
+                const musicUrl = data.data.music || data.data.music_info?.play;
+                const videoUrls = [data.data.play, data.data.hdplay, data.data.wmplay].filter(Boolean);
+                const images = data.data.images;
 
-            if (wantAudio && musicUrl) {
-                return { type: 'audio', directUrl: musicUrl, mimetype: 'audio/mpeg', ext: 'mp3', title, fetchHeaders: { Referer: 'https://www.tikwm.com/' } };
+                if (wantAudio && musicUrl) {
+                    return { type: 'audio', directUrl: musicUrl, mimetype: 'audio/mpeg', ext: 'mp3', title, fetchHeaders: { Referer: 'https://www.tikwm.com/' } };
+                }
+                if (videoUrls.length > 0) {
+                    return { type: 'video', candidateUrls: videoUrls, directUrl: videoUrls[0], title, musicUrl, fetchHeaders: { Referer: 'https://www.tikwm.com/' } };
+                }
+                if (images && Array.isArray(images) && images.length > 0) {
+                    return { type: 'images', list: images, title };
+                }
             }
-            if (videoUrls.length > 0) {
-                return { type: 'video', candidateUrls: videoUrls, directUrl: videoUrls[0], title, musicUrl, fetchHeaders: { Referer: 'https://www.tikwm.com/' } };
+        } catch (e) {
+            const msg = String(e?.message || e);
+            if (e?.response?.status === 403 || msg.includes('403') || msg.includes('timeout')) {
+                _tikWmBlockedUntil = Date.now() + (10 * 60 * 1000);
             }
-            if (images && Array.isArray(images) && images.length > 0) {
-                return { type: 'images', list: images, title };
-            }
+            console.error('⚠️ [TikTok TikWM Error]:', msg);
         }
-    } catch (e) {
-        console.error('⚠️ [TikTok TikWM Error]:', e.message);
     }
 
     // المحاولة 2: TikVideo.app (يعيد MP4 بدون علامة مائية + MP3 مباشر + يدعم vt.tiktok.com)
@@ -506,16 +514,20 @@ async function downloadTikTok(url, format = 'video') {
         const rawLinks = [...rawHtml.matchAll(/href="(https?:\/\/[^"]+)"/g)].map(m => m[1].replace(/&amp;/g, '&'));
         if (rawLinks.length > 0) {
             const mp3Links = [];
-            const mp4Links = [];
+            const directCdnMp4s = [];
+            const proxyMp4s = [];
             for (const link of rawLinks) {
                 const payload = decodeRapidCdnPayload(link);
                 const fname = String(payload?.filename || '').toLowerCase();
                 if (fname.endsWith('.mp3') || link.includes('audio_mpeg')) {
                     mp3Links.push(link);
+                } else if (link.includes('tiktokcdn')) {
+                    directCdnMp4s.push(link);
                 } else {
-                    mp4Links.push(link);
+                    proxyMp4s.push(link);
                 }
             }
+            const mp4Links = [...directCdnMp4s, ...proxyMp4s];
             if (wantAudio && mp3Links.length > 0) {
                 return { type: 'audio', candidateUrls: mp3Links, directUrl: mp3Links[0], mimetype: 'audio/mpeg', ext: 'mp3', title: 'تيك توك' };
             }

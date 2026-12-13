@@ -1283,7 +1283,10 @@ async function fetchAudioViaSoundCloud(query, targetDurationSec = 0) {
     if (!query) return null;
     try {
         let clientId = await getSoundCloudClientId(false);
-        if (!clientId) return null;
+        if (!clientId) {
+            console.error('⚠️ [Song SoundCloud Error]: failed to obtain client_id');
+            return null;
+        }
 
         let searchRes = await fetch(
             `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&client_id=${clientId}&limit=6`,
@@ -1297,7 +1300,10 @@ async function fetchAudioViaSoundCloud(query, targetDurationSec = 0) {
                 { headers: { 'User-Agent': SC_UA }, signal: AbortSignal.timeout(6000) }
             );
         }
-        if (!searchRes.ok) return null;
+        if (!searchRes.ok) {
+            console.error('⚠️ [Song SoundCloud Error]: search HTTP', searchRes.status);
+            return null;
+        }
         const searchJson = await searchRes.json();
         const track = pickBestSoundCloudTrack(searchJson?.collection, query, targetDurationSec);
         if (!track) return null;
@@ -1410,6 +1416,42 @@ export function convertMp4FileToMp3File(tmpInputPath) {
     });
 }
 
+async function fetchAudioViaClipto(canonicalUrl) {
+    if (!canonicalUrl) return null;
+    try {
+        const res = await axios.post('https://www.clipto.com/api/youtube', { url: canonicalUrl }, {
+            timeout: 14000,
+            headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                'Content-Type': 'application/json',
+                'Origin': 'https://www.clipto.com',
+                'Referer': 'https://www.clipto.com/'
+            }
+        });
+        const medias = res.data?.medias || [];
+        const audioCandidates = [
+            medias.find(m => m.itag === 139 && m.url),
+            medias.find(m => m.itag === 140 && m.url),
+            ...medias.filter(m => m.type === 'audio' && (m.ext || m.extension) === 'm4a' && m.url)
+        ].filter(Boolean);
+
+        const seen = new Set();
+        for (const aud of audioCandidates) {
+            if (seen.has(aud.url)) continue;
+            seen.add(aud.url);
+            const len = Number(aud.contentLength || 0);
+            const headers = len > 0 ? { Range: `bytes=0-${len - 1}` } : { Range: 'bytes=0-' };
+            const streamed = await streamUrlToTempFile(aud.url, 'm4a', 64 * 1024, MAX_SONG_STREAM_BYTES, headers);
+            if (streamed?.filePath) {
+                return { ...streamed, mimetype: 'audio/mp4', ext: 'm4a', isFull: true };
+            }
+        }
+    } catch (e) {
+        console.error('⚠️ [Song Clipto Error]:', e?.response?.status || e?.message || e);
+    }
+    return null;
+}
+
 export async function fetchFullSongMp3File(youtubeUrl, songTitle, videoId = null, durationSec = 0, rawQuery = '') {
     cleanupStaleSongTempFiles();
     const canonicalUrl = videoId ? `https://www.youtube.com/watch?v=${videoId}` : youtubeUrl;
@@ -1432,7 +1474,13 @@ export async function fetchFullSongMp3File(youtubeUrl, songTitle, videoId = null
         if (scRes) return scRes;
     }
 
-    // 3. بديل ytdl-lite ytmp3 ('best') بالستريمنج للقرص بدون ffmpeg (فشل سريع بدون تكرار عند 403)
+    // 3. بديل Clipto المباشر للصوت بنطاق Range (يتجاوز LOGIN_REQUIRED و savenow 403 بدون ffmpeg)
+    if (canonicalUrl) {
+        const cliptoRes = await fetchAudioViaClipto(canonicalUrl);
+        if (cliptoRes) return cliptoRes;
+    }
+
+    // 4. بديل ytdl-lite ytmp3 ('best') بالستريمنج للقرص بدون ffmpeg (فشل سريع بدون تكرار عند 403)
     if (canonicalUrl) {
         try {
             const res = await ytmp3(canonicalUrl, 'best', { timeout: 10000, maxWaitMs: 25000, retries: 0 });
