@@ -5,7 +5,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { spawn } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import axios from 'axios';
 import ffmpegPath from 'ffmpeg-static';
 import btchDownloader from 'btch-downloader';
@@ -33,6 +33,24 @@ const convertSessions = new Map();
 const convertTimers = new Map();
 
 let _lastTikWmRequestAt = 0;
+let _resolvedFfmpegBinCache = undefined;
+
+function resolveFfmpegBinary() {
+    if (_resolvedFfmpegBinCache !== undefined) return _resolvedFfmpegBinCache;
+    if (ffmpegPath && fs.existsSync(ffmpegPath)) {
+        _resolvedFfmpegBinCache = ffmpegPath;
+        return _resolvedFfmpegBinCache;
+    }
+    try {
+        const probe = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore', timeout: 3000 });
+        if (probe.status === 0) {
+            _resolvedFfmpegBinCache = 'ffmpeg';
+            return _resolvedFfmpegBinCache;
+        }
+    } catch (_) {}
+    _resolvedFfmpegBinCache = null;
+    return null;
+}
 
 /**
  * تنظيف جلسة التحويل
@@ -244,11 +262,24 @@ function extractYouTubeVideoId(rawUrl) {
  */
 async function resolveRedirectUrl(url) {
     try {
+        const hopRes = await axios.get(url, {
+            maxRedirects: 0,
+            validateStatus: () => true,
+            timeout: 8000,
+            headers: { 'User-Agent': BROWSER_UA }
+        });
+        const loc = hopRes.headers?.location;
+        if (loc && /^https?:\/\//i.test(loc) && !loc.includes('/login') && !loc.includes('/share/')) {
+            return loc;
+        }
+    } catch (_) {}
+
+    try {
         const res = await axios.get(url, {
             maxRedirects: 8,
-            timeout: 12000,
+            timeout: 10000,
             responseType: 'text',
-            maxContentLength: 512 * 1024,
+            maxContentLength: 2 * 1024 * 1024,
             headers: {
                 'User-Agent': BROWSER_UA,
                 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
@@ -267,7 +298,7 @@ async function resolveRedirectUrl(url) {
         return finalUrl.includes('/login') ? url : finalUrl;
     } catch (_) {
         try {
-            const f = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(10000) });
+            const f = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': BROWSER_UA }, signal: AbortSignal.timeout(10000) });
             if (f.url && !f.url.includes('/login')) return f.url;
         } catch (_) {}
         return url;
@@ -279,7 +310,8 @@ async function resolveRedirectUrl(url) {
  */
 function muxVideoAndAudioToMp4(videoPath, audioPath) {
     return new Promise((resolve) => {
-        if (!videoPath || !audioPath || !ffmpegPath || !fs.existsSync(ffmpegPath)) return resolve(null);
+        const ffBin = resolveFfmpegBinary();
+        if (!videoPath || !audioPath || !ffBin) return resolve(null);
         const randId = Math.random().toString(36).substring(2, 8);
         const outPath = path.join(os.tmpdir(), `shadow_dl_${Date.now()}_${randId}.mp4`);
         let ff = null;
@@ -302,7 +334,7 @@ function muxVideoAndAudioToMp4(videoPath, audioPath) {
             resolve(null);
         };
         try {
-            ff = spawn(ffmpegPath, [
+            ff = spawn(ffBin, [
                 '-y',
                 '-threads', '1',
                 '-i', videoPath,
@@ -437,70 +469,72 @@ async function waitTikWmRateLimit() {
  * 1. 🎵 تحميل تيك توك بدون علامة مائية (فيديو MP4 أو صوت MP3 أو صور)
  */
 async function downloadTikTok(url, format = 'video') {
-    const finalUrl = /(?:vt\.tiktok\.com|vm\.tiktok\.com|tiktok\.com\/t\/)/i.test(url) ? await resolveRedirectUrl(url) : url;
     const wantAudio = (format === 'audio');
+    const cleanTtUrl = String(url || '').trim();
 
-    // المحاولة 1: TikWM (GET أولاً ثم POST بعد مهلة Rate Limit إذا لزم)
-    for (const method of ['get', 'post']) {
-        try {
-            await waitTikWmRateLimit();
-            let res;
-            if (method === 'get') {
-                res = await axios.get(`https://www.tikwm.com/api/?url=${encodeURIComponent(finalUrl)}&hd=1`, {
-                    headers: {
-                        'User-Agent': BROWSER_UA,
-                        'Accept': 'application/json, text/javascript, */*; q=0.01',
-                        'Referer': 'https://www.tikwm.com/',
-                        'Origin': 'https://www.tikwm.com'
-                    },
-                    timeout: 15000
-                });
-            } else {
-                const form = new URLSearchParams();
-                form.set('url', finalUrl);
-                form.set('hd', '1');
-                res = await axios.post('https://www.tikwm.com/api/', form.toString(), {
-                    headers: {
-                        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-                        'User-Agent': BROWSER_UA,
-                        'Referer': 'https://www.tikwm.com/',
-                        'Origin': 'https://www.tikwm.com'
-                    },
-                    timeout: 15000
-                });
+    // المحاولة 1: TikWM (يدعم روابط vt.tiktok.com و vm.tiktok.com مباشرة؛ إذا رفض أو تأخر ننتقل فوراً للبدائل)
+    try {
+        await waitTikWmRateLimit();
+        const res = await axios.get(`https://www.tikwm.com/api/?url=${encodeURIComponent(cleanTtUrl)}&hd=1`, {
+            headers: {
+                'User-Agent': BROWSER_UA,
+                'Accept': 'application/json, text/javascript, */*; q=0.01',
+                'Referer': 'https://www.tikwm.com/',
+                'Origin': 'https://www.tikwm.com'
+            },
+            timeout: 12000
+        });
+
+        const data = res.data;
+        if (data && data.code === 0 && data.data) {
+            const title = data.data.title || 'تيك توك';
+            const musicUrl = data.data.music || data.data.music_info?.play;
+            const videoUrls = [data.data.play, data.data.hdplay, data.data.wmplay].filter(Boolean);
+            const images = data.data.images;
+
+            if (wantAudio && musicUrl) {
+                return { type: 'audio', directUrl: musicUrl, mimetype: 'audio/mpeg', ext: 'mp3', title, fetchHeaders: { Referer: 'https://www.tikwm.com/' } };
             }
-
-            const data = res.data;
-            if (data && data.code === 0 && data.data) {
-                const title = data.data.title || 'تيك توك';
-                const musicUrl = data.data.music || data.data.music_info?.play;
-                const videoUrls = [data.data.play, data.data.hdplay, data.data.wmplay].filter(Boolean);
-                const images = data.data.images;
-
-                if (wantAudio && musicUrl) {
-                    return { type: 'audio', directUrl: musicUrl, mimetype: 'audio/mpeg', ext: 'mp3', title, fetchHeaders: { Referer: 'https://www.tikwm.com/' } };
-                }
-                if (videoUrls.length > 0) {
-                    return { type: 'video', candidateUrls: videoUrls, directUrl: videoUrls[0], title, musicUrl, fetchHeaders: { Referer: 'https://www.tikwm.com/' } };
-                }
-                if (images && Array.isArray(images) && images.length > 0) {
-                    return { type: 'images', list: images, title };
-                }
+            if (videoUrls.length > 0) {
+                return { type: 'video', candidateUrls: videoUrls, directUrl: videoUrls[0], title, musicUrl, fetchHeaders: { Referer: 'https://www.tikwm.com/' } };
             }
-        } catch (e) {
-            console.error(`⚠️ [TikTok TikWM ${method.toUpperCase()} Error]:`, e.message);
+            if (images && Array.isArray(images) && images.length > 0) {
+                return { type: 'images', list: images, title };
+            }
         }
+    } catch (e) {
+        console.error('⚠️ [TikTok TikWM Error]:', e.message);
     }
 
-    // المحاولة 2: Clipto (يعيد HD و No-Watermark و MP3 مباشر)
-    const clipto = await fetchViaClipto(finalUrl);
+    // المحاولة 2: TikMate API (مستقل عن TikWM ولا يتأثر بحد الطلب الواحد، يدعم الروابط القصيرة أيضاً)
+    try {
+        const form = new URLSearchParams({ url: cleanTtUrl });
+        const tm = await axios.post('https://api.tikmate.app/api/lookup', form.toString(), {
+            headers: {
+                'User-Agent': BROWSER_UA,
+                'Content-Type': 'application/x-www-form-urlencoded'
+            },
+            timeout: 12000
+        });
+        if (tm.data?.token && tm.data?.id) {
+            const sdUrl = `https://tikmate.app/download/${tm.data.token}/${tm.data.id}.mp4`;
+            const hdUrl = tm.data.hd_token ? `https://tikmate.app/download/${tm.data.hd_token}/${tm.data.id}.mp4?hd=1` : null;
+            const candidates = [sdUrl, hdUrl].filter(Boolean);
+            return { type: 'video', candidateUrls: candidates, directUrl: candidates[0], title: tm.data.desc || 'تيك توك' };
+        }
+    } catch (e) {
+        console.error('⚠️ [TikTok TikMate Error]:', e.message);
+    }
+
+    // المحاولة 3: Clipto (يعيد No-Watermark و HD و MP3 مباشر)
+    const clipto = await fetchViaClipto(cleanTtUrl);
     if (clipto) {
         const title = clipto.title || 'تيك توك';
         const medias = clipto.medias || [];
         if (wantAudio) {
             const audioItem = medias.find(m => m.type === 'audio' && m.url);
             if (audioItem?.url) {
-                const ext = audioItem.ext === 'm4a' ? 'm4a' : 'mp3';
+                const ext = (audioItem.ext || audioItem.extension) === 'm4a' ? 'm4a' : 'mp3';
                 return { type: 'audio', directUrl: audioItem.url, mimetype: ext === 'm4a' ? 'audio/mp4' : 'audio/mpeg', ext, title };
             }
         }
@@ -710,12 +744,42 @@ async function fetchYouTubeTitleQuick(canonicalUrl) {
     return '';
 }
 
+async function fetchYouTubeViaLoaderTo(canonicalUrl, format = '360') {
+    try {
+        const initRes = await axios.get(`https://loader.to/ajax/download.php?format=${encodeURIComponent(format)}&url=${encodeURIComponent(canonicalUrl)}`, {
+            timeout: 9000,
+            headers: { 'User-Agent': BROWSER_UA, Referer: 'https://loader.to/' }
+        });
+        const progressUrl = initRes.data?.progress_url;
+        const title = initRes.data?.title || (format === 'mp3' ? 'صوت يوتيوب' : 'فيديو يوتيوب');
+        if (!progressUrl) return null;
+
+        for (let i = 0; i < 10; i++) {
+            await delay(1500);
+            const pRes = await axios.get(progressUrl, { timeout: 6000, headers: { 'User-Agent': BROWSER_UA } });
+            if (pRes.data?.download_url) {
+                const ext = format === 'mp3' ? 'mp3' : 'mp4';
+                const streamed = await sharedStreamUrlToTempFile(pRes.data.download_url, ext, 16 * 1024, MAX_MEDIA_STREAM_BYTES, {});
+                if (streamed?.filePath) {
+                    return { ...streamed, title };
+                }
+                return null;
+            }
+            if (Number(pRes.data?.success) === 1 && !pRes.data?.download_url) break;
+        }
+    } catch (e) {
+        console.error(`⚠️ [YouTube loader.to (${format}) Error]:`, e?.message || e);
+    }
+    return null;
+}
+
 /**
- * 4. 🎬 تحميل يوتيوب (صوت عبر VisionOS/SoundCloud وفيديو عبر VisionOS mux أو بدائل MP4)
+ * 4. 🎬 تحميل يوتيوب (صوت وفيديو مقاوم لحظر الاستضافة مع دعم العمل بدون ffmpeg)
  */
 async function downloadYouTube(url, preferAudio = false) {
     const videoId = extractYouTubeVideoId(url);
     const canonicalUrl = videoId ? `https://www.youtube.com/watch?v=${videoId}` : url;
+    const ffmpegBin = resolveFfmpegBinary();
 
     if (preferAudio) {
         const ytTitle = await fetchYouTubeTitleQuick(canonicalUrl);
@@ -729,20 +793,30 @@ async function downloadYouTube(url, preferAudio = false) {
             console.error('⚠️ [YouTube Audio Shared Engine Error]:', e?.message || e);
         }
 
-        // 2. بديل Clipto للصوت
+        // 2. بديل Clipto للصوت بنطاق Range (يعمل مباشرة مع googlevideo.com بدون ffmpeg)
         const clipto = await fetchViaClipto(canonicalUrl);
-        const cAudio = clipto?.medias?.filter(m => m.type === 'audio' && m.ext === 'm4a' && m.url) || [];
-        if (cAudio.length > 0) {
-            return { type: 'audio', candidateUrls: cAudio.map(m => m.url), mimetype: 'audio/mp4', ext: 'm4a', title: clipto.title || ytTitle || 'صوت يوتيوب' };
+        const cAudio = clipto?.medias?.filter(m => m.type === 'audio' && (m.ext || m.extension) === 'm4a' && m.url) || [];
+        for (const aud of cAudio) {
+            const len = Number(aud.contentLength || 0);
+            const headers = len > 0 ? { Range: `bytes=0-${len - 1}` } : { Range: 'bytes=0-' };
+            const streamed = await sharedStreamUrlToTempFile(aud.url, 'm4a', 16 * 1024, MAX_MEDIA_STREAM_BYTES, headers);
+            if (streamed?.filePath) {
+                return { type: 'audio', ...streamed, mimetype: 'audio/mp4', ext: 'm4a', title: clipto.title || ytTitle || 'صوت يوتيوب' };
+            }
+        }
+
+        // 3. بديل Loader.to MP3 المباشر
+        const loaderMp3 = await fetchYouTubeViaLoaderTo(canonicalUrl, 'mp3');
+        if (loaderMp3?.filePath) {
+            return { type: 'audio', ...loaderMp3, mimetype: 'audio/mpeg', ext: 'mp3' };
         }
         return null;
     }
 
     // فيديو MP4 من يوتيوب (يدعم watch / shorts / youtu.be)
-    // المحاولة 1: VisionOS + دمج ffmpeg (-c copy بدون إعادة ترميز) إذا كان ffmpeg متاحاً
-    const hasFfmpegBin = Boolean(ffmpegPath && fs.existsSync(ffmpegPath));
+    // المحاولة 1: VisionOS + دمج ffmpeg (-c copy بدون إعادة ترميز) إذا توفر ffmpeg ولم يكن محظوراً
     const rssMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
-    if (hasFfmpegBin && rssMb < 185 && !isVisionOsBlocked()) {
+    if (ffmpegBin && rssMb < 185 && !isVisionOsBlocked()) {
         try {
             const ytdl = await getSongYtdlClient();
             const info = await ytdl.getInfo(canonicalUrl);
@@ -781,7 +855,45 @@ async function downloadYouTube(url, preferAudio = false) {
         }
     }
 
-    // المحاولة 2: ytdl-lite ytmp4 بفشل سريع عند 403
+    // المحاولة 2: Clipto YT (يرسل MP4 مدمج أو يدمج 360p/480p + m4a عبر Range إذا توفر ffmpeg)
+    const clipto = await fetchViaClipto(canonicalUrl);
+    if (clipto?.medias?.length) {
+        const title = clipto.title || 'فيديو يوتيوب';
+        const muxed = clipto.medias.find(m => m.itag === 18 || m.itag === 22 || ((m.mimeType || '').includes('video/mp4') && (m.mimeType || '').includes('mp4a')));
+        if (muxed?.url) {
+            const len = Number(muxed.contentLength || 0);
+            const streamedMuxed = await sharedStreamUrlToTempFile(muxed.url, 'mp4', 16 * 1024, MAX_MEDIA_STREAM_BYTES, len > 0 ? { Range: `bytes=0-${len - 1}` } : { Range: 'bytes=0-' });
+            if (streamedMuxed?.filePath) return { type: 'video', ...streamedMuxed, title };
+        }
+        if (ffmpegBin && rssMb < 185) {
+            const vidItem = clipto.medias.find(m => m.type === 'video' && (m.ext || m.extension) === 'mp4' && (m.quality === '360p' || m.quality === '480p'))
+                         || clipto.medias.find(m => m.type === 'video' && (m.ext || m.extension) === 'mp4');
+            const audItem = clipto.medias.find(m => m.type === 'audio' && (m.ext || m.extension) === 'm4a');
+            if (vidItem?.url && audItem?.url) {
+                const vLen = Number(vidItem.contentLength || 0);
+                const aLen = Number(audItem.contentLength || 0);
+                const [vFile, aFile] = await Promise.all([
+                    sharedStreamUrlToTempFile(vidItem.url, 'mp4', 16 * 1024, 38 * 1024 * 1024, vLen > 0 ? { Range: `bytes=0-${vLen - 1}` } : { Range: 'bytes=0-' }),
+                    sharedStreamUrlToTempFile(audItem.url, 'm4a', 8 * 1024, 15 * 1024 * 1024, aLen > 0 ? { Range: `bytes=0-${aLen - 1}` } : { Range: 'bytes=0-' })
+                ]);
+                if (vFile?.filePath && aFile?.filePath) {
+                    const muxedFile = await muxVideoAndAudioToMp4(vFile.filePath, aFile.filePath);
+                    if (muxedFile?.filePath) return { type: 'video', filePath: muxedFile.filePath, size: muxedFile.size, title };
+                } else {
+                    safeUnlink(vFile?.filePath);
+                    safeUnlink(aFile?.filePath);
+                }
+            }
+        }
+    }
+
+    // المحاولة 3: Loader.to MP4 360p (ملف جاهز بالصوت ولا يحتاج ffmpeg)
+    const loaderMp4 = await fetchYouTubeViaLoaderTo(canonicalUrl, '360');
+    if (loaderMp4?.filePath) {
+        return { type: 'video', ...loaderMp4 };
+    }
+
+    // المحاولة 4: ytdl-lite ytmp4 بفشل سريع عند 403
     for (const q of ['360', '720']) {
         try {
             const res = await ytmp4(canonicalUrl, q, { timeout: 10000, maxWaitMs: 25000, retries: 0 });
@@ -797,7 +909,7 @@ async function downloadYouTube(url, preferAudio = false) {
         }
     }
 
-    // المحاولة 3: btch-downloader youtube mp4
+    // المحاولة 5: btch-downloader youtube mp4
     try {
         const bt = await Promise.race([
             btchYoutube(canonicalUrl),
@@ -807,34 +919,6 @@ async function downloadYouTube(url, preferAudio = false) {
             return { type: 'video', directUrl: bt.mp4, title: bt.title || 'فيديو يوتيوب' };
         }
     } catch (_) {}
-
-    // المحاولة 4: Clipto YT (يدمج 360p/480p + m4a إذا توفر ffmpeg، أو يرسل رابط MP4 مدمج إن وجد)
-    const clipto = await fetchViaClipto(canonicalUrl);
-    if (clipto?.medias?.length) {
-        const title = clipto.title || 'فيديو يوتيوب';
-        const muxed = clipto.medias.find(m => m.itag === 18 || m.itag === 22 || ((m.mimeType || '').includes('video/mp4') && (m.mimeType || '').includes('mp4a')));
-        if (muxed?.url) {
-            return { type: 'video', directUrl: muxed.url, title };
-        }
-        if (hasFfmpegBin) {
-            const vidItem = clipto.medias.find(m => m.type === 'video' && m.ext === 'mp4' && (m.quality === '360p' || m.quality === '480p'))
-                         || clipto.medias.find(m => m.type === 'video' && m.ext === 'mp4');
-            const audItem = clipto.medias.find(m => m.type === 'audio' && m.ext === 'm4a');
-            if (vidItem?.url && audItem?.url) {
-                const [vFile, aFile] = await Promise.all([
-                    sharedStreamUrlToTempFile(vidItem.url, 'mp4', 16 * 1024, 38 * 1024 * 1024, {}),
-                    sharedStreamUrlToTempFile(audItem.url, 'm4a', 8 * 1024, 15 * 1024 * 1024, {})
-                ]);
-                if (vFile?.filePath && aFile?.filePath) {
-                    const muxedFile = await muxVideoAndAudioToMp4(vFile.filePath, aFile.filePath);
-                    if (muxedFile?.filePath) return { type: 'video', filePath: muxedFile.filePath, size: muxedFile.size, title };
-                } else {
-                    safeUnlink(vFile?.filePath);
-                    safeUnlink(aFile?.filePath);
-                }
-            }
-        }
-    }
 
     return null;
 }
@@ -856,8 +940,7 @@ async function deliverDownloadedMedia(mek, currentConn, from, quotedMek, platfor
             if (!vidFile?.filePath) return false;
 
             const rssMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
-            const hasFfmpegBin = Boolean(ffmpegPath && fs.existsSync(ffmpegPath));
-            if (hasFfmpegBin && rssMb < 185) {
+            if (resolveFfmpegBinary() && rssMb < 185) {
                 const mp3Res = await convertMp4FileToMp3File(vidFile.filePath);
                 if (mp3Res?.filePath) {
                     return await sendAudioSafely(currentConn, from, { ...mp3Res, mimetype: 'audio/mpeg', ext: 'mp3', title: result.title }, quotedMek || mek);

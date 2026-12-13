@@ -5083,7 +5083,7 @@ export async function handleAllMessages(mek, currentConn) {
         // =========================================================================
         // 📥 [أمر تحويل / تنزيل - تحميل وتنزيل الفيديوهات والصور والأغاني]
         // =========================================================================
-        if (/^(?:\.|\/|!)?(?:تحويل|تحميل|تنزيل|download)(?:\s+.*)?$/i.test(normalizedBody)) {
+        if (/^(?:\.|\/|!)?(?:تحويل|تحميل|تنزيل|download)(?:\s+[\s\S]*)?$/i.test(normalizedBody)) {
             await respondWithStrictTiming('📥', async () => {
                 await handleConvertCommand(mek, currentConn, body, cleanSender);
             });

@@ -1061,6 +1061,9 @@ export async function streamUrlToTempFile(dlUrl, ext = 'mp3', minBytes = 32 * 10
                 reqHeaders.Referer = 'https://y2down.cc/';
             }
         }
+        if (String(dlUrl).includes('googlevideo.com') && !reqHeaders.Range && !reqHeaders.range) {
+            reqHeaders.Range = 'bytes=0-';
+        }
         const res = await axios.get(dlUrl, {
             responseType: 'stream',
             signal: abortCtrl.signal,
