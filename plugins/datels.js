@@ -879,9 +879,12 @@ async function searchYouTubeSong(query) {
         return data;
     };
 
-    // 1. البحث الأخف والأسرع (ytdl-lite JSON ~650ms بدون سحب صفحة HTML ضخمة)
+    // 1. البحث الأخف والأسرع (ytdl-lite JSON ~650ms مع حد أقصى 4.5 ثواني)
     try {
-        const results = await ytdlSearch(query, { limit: 2 });
+        const results = await Promise.race([
+            ytdlSearch(query, { limit: 2 }),
+            new Promise((_, rej) => setTimeout(() => rej(new Error('ytdlSearch timeout')), 4500))
+        ]);
         const list = Array.isArray(results) ? results : (results?.videos || results?.results || []);
         const first = list.find(v => v?.videoId || v?.id);
         if (first) {
@@ -906,9 +909,12 @@ async function searchYouTubeSong(query) {
         console.error('ytdl-lite search error:', e?.message || e);
     }
 
-    // 2. بديل: btch-downloader yts (JSON خفيف)
+    // 2. بديل: btch-downloader yts (JSON خفيف بمهلة 4.5 ثواني)
     try {
-        const ytsRes = await btchDownloader.yts(query);
+        const ytsRes = await Promise.race([
+            btchDownloader.yts(query),
+            new Promise((_, rej) => setTimeout(() => rej(new Error('btch yts timeout')), 4500))
+        ]);
         const first = ytsRes?.result?.all?.find(v => v?.videoId);
         if (first?.videoId) {
             return storeAndReturn({
@@ -971,7 +977,7 @@ async function searchYouTubeSong(query) {
     return null;
 }
 
-export function pipeReadableToTempFile(readableStream, { ext = 'mp3', minBytes = 32 * 1024, maxBytes = MAX_SONG_STREAM_BYTES, abortCtrl = null, onCleanup = null } = {}) {
+export function pipeReadableToTempFile(readableStream, { ext = 'mp3', minBytes = 32 * 1024, maxBytes = MAX_SONG_STREAM_BYTES, idleTimeoutMs = 15000, abortCtrl = null, onCleanup = null } = {}) {
     if (!readableStream) return Promise.resolve(null);
     return new Promise((resolve) => {
         const randId = Math.random().toString(36).substring(2, 8);
@@ -998,7 +1004,7 @@ export function pipeReadableToTempFile(readableStream, { ext = 'mp3', minBytes =
 
         const resetIdleTimer = () => {
             if (idleTimer) clearTimeout(idleTimer);
-            idleTimer = setTimeout(() => cleanupAndResolve(null), 25000);
+            idleTimer = setTimeout(() => cleanupAndResolve(null), idleTimeoutMs);
         };
 
         hardTimer = setTimeout(() => cleanupAndResolve(null), 180000);
@@ -1100,7 +1106,7 @@ export async function getSongYtdlClient() {
     if (!_songYtdlClient) {
         const { Ytdl, Client } = await import('@distube/ytdl-core');
         // تقييد العملاء بـ VisionOS فقط لمنع تحميل player.js/meriyah الذي يرفع الرام إلى 427 MB
-        _songYtdlClient = new Ytdl({ clients: [Client.VisionOS], timeoutMs: 9000 });
+        _songYtdlClient = new Ytdl({ clients: [Client.VisionOS], timeoutMs: 6500 });
     }
     return _songYtdlClient;
 }
@@ -1137,34 +1143,38 @@ async function fetchAudioViaYtdlCore(canonicalUrl, durationSec = 0) {
 
 const SC_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
 let _scClientIdCache = { value: null, ts: 0 };
+let _soundCloudBlockedUntil = 0;
 const SC_CLIENT_ID_TTL_MS = 6 * 60 * 60 * 1000;
 
 async function getSoundCloudClientId(forceRefresh = false) {
+    if (Date.now() < _soundCloudBlockedUntil) return null;
     if (!forceRefresh && _scClientIdCache.value && (Date.now() - _scClientIdCache.ts) < SC_CLIENT_ID_TTL_MS) {
         return _scClientIdCache.value;
     }
     try {
         const homeRes = await fetch('https://soundcloud.com', {
             headers: { 'User-Agent': SC_UA },
-            signal: AbortSignal.timeout(6000)
+            signal: AbortSignal.timeout(4500)
         });
-        if (!homeRes.ok) return _scClientIdCache.value;
+        if (!homeRes.ok) {
+            if (homeRes.status === 403) _soundCloudBlockedUntil = Date.now() + (10 * 60 * 1000);
+            return _scClientIdCache.value;
+        }
         const html = await homeRes.text();
-        const scripts = [...html.matchAll(/https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+\.js/g)].map(m => m[0]);
-        for (const jsUrl of scripts.slice(-6)) {
-            try {
-                const jsRes = await fetch(jsUrl, {
-                    headers: { 'User-Agent': SC_UA },
-                    signal: AbortSignal.timeout(5000)
-                });
-                if (!jsRes.ok) continue;
+        const scripts = [...html.matchAll(/https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+\.js/g)].map(m => m[0]).slice(-4);
+        if (scripts.length > 0) {
+            const foundId = await Promise.any(scripts.map(async (jsUrl) => {
+                const jsRes = await fetch(jsUrl, { headers: { 'User-Agent': SC_UA }, signal: AbortSignal.timeout(4000) });
+                if (!jsRes.ok) throw new Error('bad status');
                 const js = await jsRes.text();
                 const m = js.match(/client_id\s*:\s*"([A-Za-z0-9]{20,40})"/);
-                if (m?.[1]) {
-                    _scClientIdCache = { value: m[1], ts: Date.now() };
-                    return m[1];
-                }
-            } catch (_) {}
+                if (!m?.[1]) throw new Error('no id');
+                return m[1];
+            })).catch(() => null);
+            if (foundId) {
+                _scClientIdCache = { value: foundId, ts: Date.now() };
+                return foundId;
+            }
         }
     } catch (_) {}
     return _scClientIdCache.value;
@@ -1228,13 +1238,13 @@ async function streamHlsFmp4ToTempFile(m3u8Url) {
     let ok = false;
 
     try {
-        const BATCH = 6;
+        const BATCH = 8;
         for (let i = 0; i < allUrls.length; i += BATCH) {
             const batchUrls = allUrls.slice(i, i + BATCH);
             const bufs = await Promise.all(batchUrls.map(async (u) => {
                 const segRes = await fetch(u, {
                     headers: { 'User-Agent': SC_UA },
-                    signal: AbortSignal.timeout(8000)
+                    signal: AbortSignal.timeout(4500)
                 });
                 if (!segRes.ok) throw new Error(`SC segment HTTP ${segRes.status}`);
                 return Buffer.from(await segRes.arrayBuffer());
@@ -1280,7 +1290,7 @@ async function streamHlsFmp4ToTempFile(m3u8Url) {
 }
 
 async function fetchAudioViaSoundCloud(query, targetDurationSec = 0) {
-    if (!query) return null;
+    if (!query || Date.now() < _soundCloudBlockedUntil) return null;
     try {
         let clientId = await getSoundCloudClientId(false);
         if (!clientId) {
@@ -1290,17 +1300,18 @@ async function fetchAudioViaSoundCloud(query, targetDurationSec = 0) {
 
         let searchRes = await fetch(
             `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&client_id=${clientId}&limit=6`,
-            { headers: { 'User-Agent': SC_UA }, signal: AbortSignal.timeout(6000) }
+            { headers: { 'User-Agent': SC_UA }, signal: AbortSignal.timeout(4500) }
         );
         if (searchRes.status === 401 || searchRes.status === 403) {
             clientId = await getSoundCloudClientId(true);
             if (!clientId) return null;
             searchRes = await fetch(
                 `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&client_id=${clientId}&limit=6`,
-                { headers: { 'User-Agent': SC_UA }, signal: AbortSignal.timeout(6000) }
+                { headers: { 'User-Agent': SC_UA }, signal: AbortSignal.timeout(4500) }
             );
         }
         if (!searchRes.ok) {
+            if (searchRes.status === 403) _soundCloudBlockedUntil = Date.now() + (10 * 60 * 1000);
             console.error('⚠️ [Song SoundCloud Error]: search HTTP', searchRes.status);
             return null;
         }
@@ -1416,11 +1427,14 @@ export function convertMp4FileToMp3File(tmpInputPath) {
     });
 }
 
+let _cliptoSongBlockedUntil = 0;
+let _savenowBlockedUntil = 0;
+
 async function fetchAudioViaClipto(canonicalUrl) {
-    if (!canonicalUrl) return null;
+    if (!canonicalUrl || Date.now() < _cliptoSongBlockedUntil) return null;
     try {
         const res = await axios.post('https://www.clipto.com/api/youtube', { url: canonicalUrl }, {
-            timeout: 14000,
+            timeout: 8500,
             headers: {
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
                 'Content-Type': 'application/json',
@@ -1447,6 +1461,7 @@ async function fetchAudioViaClipto(canonicalUrl) {
             }
         }
     } catch (e) {
+        if (e?.response?.status === 403) _cliptoSongBlockedUntil = Date.now() + (10 * 60 * 1000);
         console.error('⚠️ [Song Clipto Error]:', e?.response?.status || e?.message || e);
     }
     return null;
@@ -1480,26 +1495,27 @@ export async function fetchFullSongMp3File(youtubeUrl, songTitle, videoId = null
         if (cliptoRes) return cliptoRes;
     }
 
-    // 4. بديل ytdl-lite ytmp3 ('best') بالستريمنج للقرص بدون ffmpeg (فشل سريع بدون تكرار عند 403)
-    if (canonicalUrl) {
+    // 4. بديل ytdl-lite ytmp3 ('best') بالستريمنج للقرص بدون تكرار 403
+    if (canonicalUrl && Date.now() >= _savenowBlockedUntil) {
         try {
-            const res = await ytmp3(canonicalUrl, 'best', { timeout: 10000, maxWaitMs: 25000, retries: 0 });
+            const res = await ytmp3(canonicalUrl, 'best', { timeout: 7000, maxWaitMs: 18000, retries: 0 });
             if (res && res.status && res.url) {
                 const streamed = await streamUrlToTempFile(res.url, 'mp3', 64 * 1024);
                 if (streamed) return { ...streamed, mimetype: 'audio/mpeg', ext: 'mp3', isFull: true };
             }
         } catch (e) {
+            if (String(e?.message || '').includes('403')) _savenowBlockedUntil = Date.now() + (10 * 60 * 1000);
             console.error('⚠️ [Song ytmp3 Error]:', e?.message || e);
         }
     }
 
-    // 4. بديل خفيف: btch-downloader youtube mp3 (بحد زمني 8 ثواني)
+    // 5. بديل خفيف: btch-downloader youtube mp3 (بحد زمني 4.5 ثواني)
     let cachedBt = null;
     if (canonicalUrl) {
         try {
             cachedBt = await Promise.race([
                 btchDownloader.youtube(canonicalUrl),
-                new Promise((_, rej) => setTimeout(() => rej(new Error('btch timeout')), 8000))
+                new Promise((_, rej) => setTimeout(() => rej(new Error('btch timeout')), 4500))
             ]);
             if (cachedBt?.status && cachedBt.mp3) {
                 const streamed = await streamUrlToTempFile(cachedBt.mp3, 'mp3', 64 * 1024);
@@ -1508,7 +1524,7 @@ export async function fetchFullSongMp3File(youtubeUrl, songTitle, videoId = null
         } catch (_) {}
     }
 
-    // 5. حل طوارئ فقط للأغاني القصيرة (<= 6 دقائق) وعند توفر ffmpeg والرام مريحة (< 185 MB)
+    // 6. حل طوارئ فقط للأغاني القصيرة (<= 6 دقائق) وعند توفر ffmpeg والرام مريحة (< 185 MB)
     const rssMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
     const hasFfmpegBin = Boolean(resolveFfmpegBinary());
     const canRunLightFfmpeg = canonicalUrl && hasFfmpegBin && rssMb < 185 && (global.__shadowSongPending || 0) <= 1 && (!durationSec || durationSec <= 360);
@@ -1520,17 +1536,20 @@ export async function fetchFullSongMp3File(youtubeUrl, songTitle, videoId = null
                 if (mp3File) return { ...mp3File, mimetype: 'audio/mpeg', ext: 'mp3', isFull: true };
             }
         }
-        try {
-            const vRes = await ytmp4(canonicalUrl, '360', { timeout: 10000, maxWaitMs: 20000, retries: 0 });
-            if (vRes && vRes.status && vRes.url) {
-                const mp4File = await streamUrlToTempFile(vRes.url, 'mp4', 64 * 1024);
-                if (mp4File) {
-                    const mp3File = await convertMp4FileToMp3File(mp4File.filePath);
-                    if (mp3File) return { ...mp3File, mimetype: 'audio/mpeg', ext: 'mp3', isFull: true };
+        if (Date.now() >= _savenowBlockedUntil) {
+            try {
+                const vRes = await ytmp4(canonicalUrl, '360', { timeout: 7000, maxWaitMs: 15000, retries: 0 });
+                if (vRes && vRes.status && vRes.url) {
+                    const mp4File = await streamUrlToTempFile(vRes.url, 'mp4', 64 * 1024);
+                    if (mp4File) {
+                        const mp3File = await convertMp4FileToMp3File(mp4File.filePath);
+                        if (mp3File) return { ...mp3File, mimetype: 'audio/mpeg', ext: 'mp3', isFull: true };
+                    }
                 }
+            } catch (e) {
+                if (String(e?.message || '').includes('403')) _savenowBlockedUntil = Date.now() + (10 * 60 * 1000);
+                console.error('⚠️ [Song ytmp4->mp3 fallback Error]:', e?.message || e);
             }
-        } catch (e) {
-            console.error('⚠️ [Song ytmp4->mp3 fallback Error]:', e?.message || e);
         }
     }
 
