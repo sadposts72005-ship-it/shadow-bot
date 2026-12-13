@@ -5,7 +5,8 @@ import axios from 'axios';
 import ffmpegPath from 'ffmpeg-static';
 import btchDownloader from 'btch-downloader';
 import { ytmp3, ytmp4, search as ytdlSearch } from 'ytdl-lite';
-import { spawn } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
+import { createRequire } from 'module';
 import { downloadContentFromMessage } from '@whiskeysockets/baileys';
 import { loadSubBotsRegistry, saveSubBotsRegistry, updateSubBotHajj, activeSubBots, cleanPhoneNumber } from '../core/subbot.js';
 import { loadLocalDB, saveLocalDB } from '../core/database.js';
@@ -1331,12 +1332,40 @@ async function fetchAudioViaSoundCloud(query, targetDurationSec = 0) {
     }
 }
 
+let _resolvedFfmpegBinCache = undefined;
+export function resolveFfmpegBinary() {
+    if (_resolvedFfmpegBinCache !== undefined) return _resolvedFfmpegBinCache;
+    if (ffmpegPath && fs.existsSync(ffmpegPath)) {
+        try { fs.chmodSync(ffmpegPath, 0o755); } catch (_) {}
+        _resolvedFfmpegBinCache = ffmpegPath;
+        return _resolvedFfmpegBinCache;
+    }
+    try {
+        const req = createRequire(import.meta.url);
+        const installer = req('@ffmpeg-installer/ffmpeg');
+        if (installer?.path && fs.existsSync(installer.path)) {
+            try { fs.chmodSync(installer.path, 0o755); } catch (_) {}
+            _resolvedFfmpegBinCache = installer.path;
+            return _resolvedFfmpegBinCache;
+        }
+    } catch (_) {}
+    try {
+        const probe = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore', timeout: 3000 });
+        if (probe.status === 0) {
+            _resolvedFfmpegBinCache = 'ffmpeg';
+            return _resolvedFfmpegBinCache;
+        }
+    } catch (_) {}
+    _resolvedFfmpegBinCache = null;
+    return null;
+}
+
 export function convertMp4FileToMp3File(tmpInputPath) {
     return new Promise((resolve) => {
         if (!tmpInputPath || !fs.existsSync(tmpInputPath)) return resolve(null);
         const randId = Math.random().toString(36).substring(2, 8);
         const tmpOutput = path.join(os.tmpdir(), `shadow_song_${Date.now()}_${randId}.mp3`);
-        const ffBin = ffmpegPath || 'ffmpeg';
+        const ffBin = resolveFfmpegBinary() || 'ffmpeg';
         let ffProc = null;
         let killTimer = null;
         const finish = (resObj) => {
@@ -1433,7 +1462,7 @@ export async function fetchFullSongMp3File(youtubeUrl, songTitle, videoId = null
 
     // 5. حل طوارئ فقط للأغاني القصيرة (<= 6 دقائق) وعند توفر ffmpeg والرام مريحة (< 185 MB)
     const rssMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
-    const hasFfmpegBin = Boolean(ffmpegPath && fs.existsSync(ffmpegPath));
+    const hasFfmpegBin = Boolean(resolveFfmpegBinary());
     const canRunLightFfmpeg = canonicalUrl && hasFfmpegBin && rssMb < 185 && (global.__shadowSongPending || 0) <= 1 && (!durationSec || durationSec <= 360);
     if (canRunLightFfmpeg) {
         if (cachedBt?.status && cachedBt.mp4) {
@@ -2856,9 +2885,10 @@ const datelsHandler = {
             // 🛡️ 2️⃣ [مسح الروابط بالجروبات ومكافحة السبام]
             // =========================================================================
             if (isGroup && !isSenderAdmin && !isMainHajj && !isAbsoluteOwner) {
-                const isSafeDownloadCmd = /^(?:\.|\/|!)?(?:تحويل|تحميل|تنزيل|download)\s+/i.test(normalizedBody)
-                    && /(?:tiktok\.com|douyin\.com|instagram\.com|instagr\.am|facebook\.com|fb\.watch|fb\.com|fb\.me|youtube\.com|youtu\.be)/i.test(body)
+                const isSupportedMediaUrl = /(?:tiktok\.com|douyin\.com|instagram\.com|instagr\.am|facebook\.com|fb\.watch|fb\.com|fb\.me|youtube\.com|youtu\.be)/i.test(body)
                     && !/chat\.whatsapp\.com/i.test(body);
+                const awaitingConvertUrl = Boolean(global.__shadowConvertAwaitingUrl?.has(`${from}_${cleanSenderNum}`));
+                const isSafeDownloadCmd = isSupportedMediaUrl && (awaitingConvertUrl || /^(?:\.|\/|!)?(?:تحويل|تحميل|تنزيل|download)\s+/i.test(normalizedBody));
                 const linkRegex = /(?:https?:\/\/)?chat\.whatsapp\.com\/[a-zA-Z0-9]{20,26}|(https?:\/\/)?(www\.)?[-a-zA-Z0-9@:%._+~#=]{1,256}\.[a-zA-Z0-9()]{1,256}\b([-a-zA-Z0-9()@:%_+.~#?&//=]*)/gi;
                 if (!isSafeDownloadCmd && linkRegex.test(body) && !/sarhne\.com/i.test(body)) {
                     if (!linkSpamCounter[from]) linkSpamCounter[from] = {};

@@ -5,9 +5,8 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { spawn, spawnSync } from 'child_process';
+import { spawn } from 'child_process';
 import axios from 'axios';
-import ffmpegPath from 'ffmpeg-static';
 import btchDownloader from 'btch-downloader';
 import { downloadContentFromMessage } from '@whiskeysockets/baileys';
 import { ytmp4 } from 'ytdl-lite';
@@ -17,6 +16,7 @@ import {
     getSongYtdlClient,
     isVisionOsBlocked,
     markVisionOsBlocked,
+    resolveFfmpegBinary,
     convertMp4FileToMp3File,
     fetchFullSongMp3File
 } from './datels.js';
@@ -28,29 +28,11 @@ const MAX_WHATSAPP_INLINE_BYTES = 45 * 1024 * 1024;
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-// إدارة جلسات اختيار الصيغة التفاعلية (فيديو MP4 أو صوت MP3)
+// إدارة جلسات اختيار الصيغة التفاعلية (فيديو MP4 أو صوت MP3 أو انتظار إرسال الرابط)
 const convertSessions = new Map();
 const convertTimers = new Map();
 
 let _lastTikWmRequestAt = 0;
-let _resolvedFfmpegBinCache = undefined;
-
-function resolveFfmpegBinary() {
-    if (_resolvedFfmpegBinCache !== undefined) return _resolvedFfmpegBinCache;
-    if (ffmpegPath && fs.existsSync(ffmpegPath)) {
-        _resolvedFfmpegBinCache = ffmpegPath;
-        return _resolvedFfmpegBinCache;
-    }
-    try {
-        const probe = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore', timeout: 3000 });
-        if (probe.status === 0) {
-            _resolvedFfmpegBinCache = 'ffmpeg';
-            return _resolvedFfmpegBinCache;
-        }
-    } catch (_) {}
-    _resolvedFfmpegBinCache = null;
-    return null;
-}
 
 /**
  * تنظيف جلسة التحويل
@@ -59,6 +41,10 @@ function clearConvertSession(cleanSender) {
     if (convertTimers.has(cleanSender)) {
         clearTimeout(convertTimers.get(cleanSender));
         convertTimers.delete(cleanSender);
+    }
+    const prev = convertSessions.get(cleanSender);
+    if (prev?.chat && global.__shadowConvertAwaitingUrl) {
+        global.__shadowConvertAwaitingUrl.delete(`${prev.chat}_${cleanSender}`);
     }
     convertSessions.delete(cleanSender);
 }
@@ -472,7 +458,7 @@ async function downloadTikTok(url, format = 'video') {
     const wantAudio = (format === 'audio');
     const cleanTtUrl = String(url || '').trim();
 
-    // المحاولة 1: TikWM (يدعم روابط vt.tiktok.com و vm.tiktok.com مباشرة؛ إذا رفض أو تأخر ننتقل فوراً للبدائل)
+    // المحاولة 1: TikWM بمهلة سريعة (5 ثواني) حتى لا يعطل البدائل المستقلة عند بطء أو حظر TikWM
     try {
         await waitTikWmRateLimit();
         const res = await axios.get(`https://www.tikwm.com/api/?url=${encodeURIComponent(cleanTtUrl)}&hd=1`, {
@@ -482,7 +468,7 @@ async function downloadTikTok(url, format = 'video') {
                 'Referer': 'https://www.tikwm.com/',
                 'Origin': 'https://www.tikwm.com'
             },
-            timeout: 12000
+            timeout: 5000
         });
 
         const data = res.data;
@@ -506,7 +492,42 @@ async function downloadTikTok(url, format = 'video') {
         console.error('⚠️ [TikTok TikWM Error]:', e.message);
     }
 
-    // المحاولة 2: TikMate API (مستقل عن TikWM ولا يتأثر بحد الطلب الواحد، يدعم الروابط القصيرة أيضاً)
+    // المحاولة 2: TikVideo.app (يعيد MP4 بدون علامة مائية + MP3 مباشر + يدعم vt.tiktok.com)
+    try {
+        const tv = await axios.post('https://tikvideo.app/api/ajaxSearch', new URLSearchParams({ q: cleanTtUrl, lang: 'en' }).toString(), {
+            headers: {
+                'User-Agent': BROWSER_UA,
+                'Content-Type': 'application/x-www-form-urlencoded',
+                'Referer': 'https://tikvideo.app/'
+            },
+            timeout: 9000
+        });
+        const rawHtml = String(tv.data?.data || '');
+        const rawLinks = [...rawHtml.matchAll(/href="(https?:\/\/[^"]+)"/g)].map(m => m[1].replace(/&amp;/g, '&'));
+        if (rawLinks.length > 0) {
+            const mp3Links = [];
+            const mp4Links = [];
+            for (const link of rawLinks) {
+                const payload = decodeRapidCdnPayload(link);
+                const fname = String(payload?.filename || '').toLowerCase();
+                if (fname.endsWith('.mp3') || link.includes('audio_mpeg')) {
+                    mp3Links.push(link);
+                } else {
+                    mp4Links.push(link);
+                }
+            }
+            if (wantAudio && mp3Links.length > 0) {
+                return { type: 'audio', candidateUrls: mp3Links, directUrl: mp3Links[0], mimetype: 'audio/mpeg', ext: 'mp3', title: 'تيك توك' };
+            }
+            if (mp4Links.length > 0) {
+                return { type: 'video', candidateUrls: mp4Links, directUrl: mp4Links[0], title: 'تيك توك' };
+            }
+        }
+    } catch (e) {
+        console.error('⚠️ [TikTok TikVideo Error]:', e.message);
+    }
+
+    // المحاولة 3: TikMate API (مستقل عن TikWM ولا يتأثر بحد الطلب الواحد)
     try {
         const form = new URLSearchParams({ url: cleanTtUrl });
         const tm = await axios.post('https://api.tikmate.app/api/lookup', form.toString(), {
@@ -514,7 +535,7 @@ async function downloadTikTok(url, format = 'video') {
                 'User-Agent': BROWSER_UA,
                 'Content-Type': 'application/x-www-form-urlencoded'
             },
-            timeout: 12000
+            timeout: 10000
         });
         if (tm.data?.token && tm.data?.id) {
             const sdUrl = `https://tikmate.app/download/${tm.data.token}/${tm.data.id}.mp4`;
@@ -526,7 +547,7 @@ async function downloadTikTok(url, format = 'video') {
         console.error('⚠️ [TikTok TikMate Error]:', e.message);
     }
 
-    // المحاولة 3: Clipto (يعيد No-Watermark و HD و MP3 مباشر)
+    // المحاولة 4: Clipto (يعيد No-Watermark و HD و MP3 مباشر)
     const clipto = await fetchViaClipto(cleanTtUrl);
     if (clipto) {
         const title = clipto.title || 'تيك توك';
@@ -866,9 +887,14 @@ async function downloadYouTube(url, preferAudio = false) {
             if (streamedMuxed?.filePath) return { type: 'video', ...streamedMuxed, title };
         }
         if (ffmpegBin && rssMb < 185) {
-            const vidItem = clipto.medias.find(m => m.type === 'video' && (m.ext || m.extension) === 'mp4' && (m.quality === '360p' || m.quality === '480p'))
+            // أولوية لصيغ H.264 القياسية (itag 134/135/136) لضمان التشغيل على كل الهواتف في واتساب
+            const vidItem = clipto.medias.find(m => m.itag === 134 && m.url)
+                         || clipto.medias.find(m => m.itag === 135 && m.url)
+                         || clipto.medias.find(m => m.itag === 136 && m.url && Number(m.contentLength || 0) < 35 * 1024 * 1024)
+                         || clipto.medias.find(m => m.type === 'video' && (m.ext || m.extension) === 'mp4' && (m.quality === '360p' || m.quality === '480p'))
                          || clipto.medias.find(m => m.type === 'video' && (m.ext || m.extension) === 'mp4');
-            const audItem = clipto.medias.find(m => m.type === 'audio' && (m.ext || m.extension) === 'm4a');
+            const audItem = clipto.medias.find(m => m.itag === 139 && m.url)
+                         || clipto.medias.find(m => m.type === 'audio' && (m.ext || m.extension) === 'm4a');
             if (vidItem?.url && audItem?.url) {
                 const vLen = Number(vidItem.contentLength || 0);
                 const aLen = Number(audItem.contentLength || 0);
@@ -1121,6 +1147,16 @@ export async function checkConvertSession(mek, currentConn, rawBody, cleanSender
         return true;
     }
 
+    // في حالة انتظار رابط بعد كتابة (تحويل) بدون رابط: نلتقط الرابط تلقائياً لو المستخدم بعته مباشرة
+    if (session.awaitingUrl) {
+        const pastedUrl = extractAndCleanUrl(rawBody || '');
+        if (!pastedUrl) {
+            return false;
+        }
+        clearConvertSession(cleanSender);
+        return await handleConvertCommand(mek, currentConn, rawBody, cleanSender);
+    }
+
     let chosenFormat = null;
     if (['1', '١', 'فيديو', 'فديو', 'mp4', 'video', 'vid'].includes(norm)) {
         chosenFormat = 'video';
@@ -1188,9 +1224,24 @@ export async function handleConvertCommand(mek, currentConn, rawBody, customSend
             } catch (_) {}
         }
 
+        clearConvertSession(cleanSender);
+        if (cleanSender) {
+            if (!global.__shadowConvertAwaitingUrl) global.__shadowConvertAwaitingUrl = new Set();
+            global.__shadowConvertAwaitingUrl.add(`${from}_${cleanSender}`);
+            convertSessions.set(cleanSender, {
+                awaitingUrl: true,
+                chat: from,
+                timestamp: Date.now()
+            });
+            const timer = setTimeout(() => {
+                clearConvertSession(cleanSender);
+            }, 120000);
+            convertTimers.set(cleanSender, timer);
+        }
+
         const guideMsg =
             `📥 *أمر التحويل والتحميل المباشر:* ✨\n\n` +
-            `ابعت رابط الفيديو أو الصورة أو الأغنية بعد الأمر، أو اعمل ريبلاي على الرابط واكتب: *تحويل*!\n\n` +
+            `ابعت رابط الفيديو أو الصورة أو الأغنية بعد الأمر (أو ابعته الآن في الرسالة القادمة)، أو اعمل ريبلاي على الرابط واكتب: *تحويل*!\n\n` +
             `💡 *المنصات المدعومة:* \n` +
             `• *تيك توك* ➔ تحميل فيديوهات بدون علامة مائية + صور وأغاني 🎬\n` +
             `• *يوتيوب* ➔ تحميل فيديوهات وأغاني يوتيوب المباشرة 🎵\n` +
