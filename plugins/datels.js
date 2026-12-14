@@ -35,6 +35,7 @@ const pendingGroupRequests = {};
 const linkSpamCounter = {};
 const stopRequestsControl = {};
 const recentWelcomes = new Set();
+const recentWatchDemotes = new Set();
 const recentJoinRequesters = new Map(); // groupId -> Map<cleanId, timestamp>
 const pendingLastRequestRangePrompt = new Map(); // `${botKey}_${from}_${cleanSenderNum}` -> { startHour, startMin, endHour, endMin, startMeridiem, endMeridiem, expiresAt }
 const pendingGroupProtectionPrompt = new Map(); // `${botKey}_${from}_${cleanSenderNum}` -> expiresAt
@@ -2080,6 +2081,112 @@ const datelsHandler = {
                     }
                 }
             } catch (_) {}
+        }
+        if (action === 'demote' && id && id.endsWith('@g.us')) {
+            try {
+                const localDB = loadLocalDB();
+                const watchedList = localDB.watchedAdmins?.[id];
+                if (Array.isArray(watchedList) && watchedList.length > 0 && (author || authorPn)) {
+                    const botKey = currentConn.isSubBot
+                        ? (cleanPhoneNumber(currentConn.subBotConfig?.phone || currentConn.user?.id) || 'sub')
+                        : 'main_bot';
+                    const myBotNum = currentConn.user?.id?.split(':')[0]?.replace(/[^0-9]/g, '') || '';
+                    const myBotLid = currentConn.user?.lid?.split(':')[0]?.replace(/[^0-9]/g, '') || '';
+
+                    let groupMeta = null;
+                    try { groupMeta = await currentConn.groupMetadata(id); } catch (_) {}
+
+                    const actor = resolveActorIdentity(author, authorPn, groupMeta, localDB);
+                    const actorTokens = new Set([
+                        getCleanNumber(author),
+                        getCleanNumber(authorPn),
+                        getCleanNumber(actor?.jid),
+                        getCleanNumber(actor?.lid),
+                        actor?.displayNum
+                    ].filter(Boolean));
+
+                    // تجاهل لو الفاعل هو البوت نفسه أو الحج شادو الأصلي
+                    const isSelfActor = (myBotNum && actorTokens.has(myBotNum)) || (myBotLid && actorTokens.has(myBotLid));
+                    const isOwnerActor = actorTokens.has('201129249396') || actorTokens.has('194961618301016');
+
+                    if (!isSelfActor && !isOwnerActor) {
+                        const matchedWatch = watchedList.find(entry => {
+                            if (!entry) return false;
+                            const vals = typeof entry === 'object'
+                                ? [entry.user, entry.phone, entry.lid, getCleanNumber(entry.jid)]
+                                : [getCleanNumber(entry)];
+                            return vals.some(v => v && actorTokens.has(v));
+                        });
+
+                        if (matchedWatch) {
+                            // التأكد إنه نزل مشرف تاني مش نفسه
+                            const victims = [];
+                            for (const p of (participants || [])) {
+                                const pJid = typeof p === 'string' ? p : (p.id || p.phoneNumber || '');
+                                const pNum = getCleanNumber(typeof p === 'string' ? p : (p.phoneNumber || p.id || p.lid || ''));
+                                if (pNum && !actorTokens.has(pNum)) {
+                                    victims.push({
+                                        num: pNum,
+                                        jid: pJid || (pNum.length > 13 ? `${pNum}@lid` : `${pNum}@s.whatsapp.net`)
+                                    });
+                                }
+                            }
+
+                            if (victims.length > 0) {
+                                const actorDisplay = actor?.displayNum || getCleanNumber(authorPn) || getCleanNumber(author);
+                                const dedupKey = `${id}_${actorDisplay}_${botKey}`;
+                                if (!recentWatchDemotes.has(dedupKey)) {
+                                    recentWatchDemotes.add(dedupKey);
+                                    setTimeout(() => recentWatchDemotes.delete(dedupKey), 6000);
+
+                                    // تجهيز كل المرشحين لتنزيل المشرف المراقب فوراً
+                                    const demoteCandidates = [];
+                                    const pushCand = (j) => {
+                                        if (j && typeof j === 'string' && !demoteCandidates.includes(j)) demoteCandidates.push(j);
+                                    };
+                                    if (groupMeta?.participants) {
+                                        const foundP = groupMeta.participants.find(p => {
+                                            const pId = getCleanNumber(p.id);
+                                            const pLid = getCleanNumber(p.lid);
+                                            const pPh = getCleanNumber(p.phoneNumber);
+                                            return (pId && actorTokens.has(pId)) || (pLid && actorTokens.has(pLid)) || (pPh && actorTokens.has(pPh));
+                                        });
+                                        if (foundP?.id) pushCand(foundP.id);
+                                        if (foundP?.lid) pushCand(foundP.lid);
+                                        if (foundP?.phoneNumber) pushCand(foundP.phoneNumber);
+                                    }
+                                    if (typeof matchedWatch === 'object' && matchedWatch.jid) pushCand(matchedWatch.jid);
+                                    pushCand(author);
+                                    pushCand(authorPn);
+                                    if (actor?.jid) pushCand(actor.jid);
+                                    if (actor?.lid) pushCand(actor.lid);
+
+                                    let demotedOk = false;
+                                    for (const cand of demoteCandidates) {
+                                        try {
+                                            await currentConn.groupParticipantsUpdate(id, [cand], 'demote');
+                                            demotedOk = true;
+                                            break;
+                                        } catch (_) {}
+                                    }
+
+                                    const actorMentionJid = demoteCandidates[0] || (actorDisplay.length > 13 ? `${actorDisplay}@lid` : `${actorDisplay}@s.whatsapp.net`);
+                                    const victimMentionsText = victims.map(v => `@${v.num}`).join(' ، ');
+                                    const allMentions = Array.from(new Set([actorMentionJid, ...victims.map(v => v.jid)].filter(Boolean)));
+
+                                    const alertText = demotedOk
+                                        ? `🚨 *[نظام المراقبة التلقائي - راقب]* 🛡️\n━━━━━━━━━━━━━━━━━━━━\n⚠️ قام المشرف المراقب @${actorDisplay} بتنزيل الأدمن ${victimMentionsText} من الإشراف!\n📉 *الإجراء الفوري:* تم تنزيل @${actorDisplay} من الإشراف تلقائياً لحماية الجروب! 🔒`
+                                        : `🚨 *[تنبيه المراقبة - راقب]* 🛡️\n━━━━━━━━━━━━━━━━━━━━\n⚠️ قام المشرف المراقب @${actorDisplay} بتنزيل الأدمن ${victimMentionsText} من الإشراف!\nℹ️ تعذر تنزيله تلقائياً (تأكد أن البوت مشرف وأن الشخص ليس منشئ الجروب).`;
+
+                                    await currentConn.sendMessage(id, { text: alertText, mentions: allMentions }).catch(() => {});
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (watchErr) {
+                console.error('⚠️ [Watch Admin Error]:', watchErr?.message || watchErr);
+            }
         }
         if (action === 'add' && id.endsWith('@g.us')) {
             let localDB = loadLocalDB();
@@ -4353,6 +4460,193 @@ const datelsHandler = {
                         listText += `${i + 1}️⃣ @${num} ➔ 🤖 *(${entry.botName})*\n`;
                     }
                     listText += `\n💡 لفك كتم أي عضو اكتب: *(فك كتم @العضو)*`;
+                    await currentConn.sendMessage(from, { text: listText, mentions }, { quoted: mek });
+                    return true;
+                }
+
+                // 👁️‍🗨️ نظام مراقبة المشرفين الجدد (راقب / فك راقب / المراقبين) — للادمن والمشرفين والحج فقط
+                if (normalizedBody === 'راقب' || normalizedBody.startsWith('راقب ')) {
+                    if (!isActualRoomAdminOrOwner) {
+                        await handleCommandTiming('❌');
+                        await currentConn.sendMessage(from, { text: '❌ هذا الأمر مخصص لمشرفين الجروب وللحج فقط! 🛡️' }, { quoted: mek });
+                        return true;
+                    }
+                    if (!isBotAdmin) {
+                        await handleCommandTiming('⚠️');
+                        await currentConn.sendMessage(from, { text: '❌ البوت لازم يكون مشرف (أدمن) في الجروب عشان يقدر ينزّل المشرف المراقب تلقائياً لو نزل حد!' }, { quoted: mek });
+                        return true;
+                    }
+                    const target = extractTarget(mek, body);
+                    if (!target) {
+                        await handleCommandTiming('⚠️');
+                        await currentConn.sendMessage(from, { text: '⚠️ رد على رسالة المشرف بكلمة *(راقب)* أو اعمله منشن لمراقبته!\n(مثال: *راقب @المشرف*)' }, { quoted: mek });
+                        return true;
+                    }
+                    const targetNum = getCleanNumber(target);
+                    if (targetNum === '201129249396' || target.includes('194961618301016') || localDB?.lidMap?.[targetNum] === ownerPhone) {
+                        await handleCommandTiming('👑');
+                        await currentConn.sendMessage(from, { text: '❌ لا يمكن مراقبة الحج شادو!' }, { quoted: mek });
+                        return true;
+                    }
+                    if (targetNum === myBotNum || target.includes(myBotNum)) {
+                        await handleCommandTiming('🤖');
+                        await currentConn.sendMessage(from, { text: '❌ ما ينفعش تراقب البوت نفسه يا فنان!' }, { quoted: mek });
+                        return true;
+                    }
+                    if (targetNum === groupCreatorRaw) {
+                        await handleCommandTiming('👑');
+                        await currentConn.sendMessage(from, { text: '❌ لا يمكن مراقبة منشئ الجروب لأن واتساب لا يسمح بتنزيله!' }, { quoted: mek });
+                        return true;
+                    }
+
+                    const foundParticipant = participants.find(p => {
+                        const pId = getCleanNumber(p.id);
+                        const pLid = getCleanNumber(p.lid);
+                        const pPhone = getCleanNumber(p.phoneNumber);
+                        return (pId && (pId === targetNum || p.id === target)) ||
+                               (pLid && (pLid === targetNum || p.lid === target)) ||
+                               (pPhone && pPhone === targetNum);
+                    });
+
+                    let phoneClean = '';
+                    let lidClean = '';
+                    if (foundParticipant) {
+                        if (foundParticipant.id?.endsWith('@s.whatsapp.net')) phoneClean = getCleanNumber(foundParticipant.id);
+                        else if (foundParticipant.id?.endsWith('@lid')) lidClean = getCleanNumber(foundParticipant.id);
+                        if (foundParticipant.lid?.endsWith('@lid')) lidClean = getCleanNumber(foundParticipant.lid);
+                        else if (foundParticipant.lid?.endsWith('@s.whatsapp.net')) phoneClean = getCleanNumber(foundParticipant.lid);
+                        if (!phoneClean && foundParticipant.phoneNumber) phoneClean = getCleanNumber(foundParticipant.phoneNumber);
+                    }
+                    if (phoneClean && lidClean) {
+                        if (!localDB.lidMap) localDB.lidMap = {};
+                        localDB.lidMap[phoneClean] = lidClean;
+                        localDB.lidMap[lidClean] = phoneClean;
+                    }
+
+                    const mappedTarget = localDB.lidMap?.[targetNum] || phoneClean || lidClean || '';
+                    const displayTarget = (phoneClean && phoneClean.length <= 13) ? phoneClean : targetNum;
+                    const mentionJid = foundParticipant?.id || target;
+
+                    if (!localDB.watchedAdmins) localDB.watchedAdmins = {};
+                    if (!localDB.watchedAdmins[from]) localDB.watchedAdmins[from] = [];
+
+                    const alreadyWatched = localDB.watchedAdmins[from].some(u => {
+                        const vals = typeof u === 'object' ? [u.user, u.phone, u.lid, getCleanNumber(u.jid)] : [getCleanNumber(u)];
+                        return vals.some(v => v && (v === targetNum || (mappedTarget && v === mappedTarget) || (phoneClean && v === phoneClean) || (lidClean && v === lidClean)));
+                    });
+
+                    if (alreadyWatched) {
+                        await handleCommandTiming('👁️');
+                        await currentConn.sendMessage(from, {
+                            text: `👁️‍🗨️ المشرف @${displayTarget} تحت المراقبة بالفعل! لو نزل أي أدمن هينزل تلقائياً فوراً.`,
+                            mentions: [mentionJid]
+                        }, { quoted: mek });
+                        return true;
+                    }
+
+                    localDB.watchedAdmins[from].push({
+                        user: displayTarget,
+                        phone: phoneClean,
+                        lid: lidClean,
+                        jid: mentionJid,
+                        botName,
+                        addedAt: Date.now()
+                    });
+                    saveLocalDB(localDB);
+                    await handleCommandTiming('👁️');
+                    await currentConn.sendMessage(from, {
+                        text: `👁️‍🗨️ *تم تفعيل المراقبة على المشرف @${displayTarget} بنجاح!* 🛡️\n\n⚠️ لو قام بتنزيل أي أدمن في الجروب، هيقوم البوت بتنزيله فوراً والإعلان عنه داخل الجروب! 🚨\n💡 لإلغاء المراقبة عنه اكتب: *(فك راقب @${displayTarget})*`,
+                        mentions: [mentionJid]
+                    }, { quoted: mek });
+                    return true;
+                }
+
+                // إلغاء مراقبة مشرف
+                if (
+                    normalizedBody === 'فك راقب' || normalizedBody.startsWith('فك راقب ') ||
+                    normalizedBody === 'الغاء راقب' || normalizedBody.startsWith('الغاء راقب ') ||
+                    normalizedBody === 'الغي راقب' || normalizedBody.startsWith('الغي راقب ') ||
+                    normalizedBody === 'وقف راقب' || normalizedBody.startsWith('وقف راقب ')
+                ) {
+                    if (!isActualRoomAdminOrOwner) {
+                        await handleCommandTiming('❌');
+                        await currentConn.sendMessage(from, { text: '❌ هذا الأمر مخصص لمشرفين الجروب وللحج فقط! 🛡️' }, { quoted: mek });
+                        return true;
+                    }
+                    const target = extractTarget(mek, body);
+                    if (!target) {
+                        await handleCommandTiming('⚠️');
+                        await currentConn.sendMessage(from, { text: '⚠️ رد على رسالة المشرف بكلمة *(فك راقب)* أو اعمله منشن لإلغاء مراقبته!' }, { quoted: mek });
+                        return true;
+                    }
+                    const targetNum = getCleanNumber(target);
+                    const foundParticipant = participants.find(p => {
+                        const pId = getCleanNumber(p.id);
+                        const pLid = getCleanNumber(p.lid);
+                        const pPhone = getCleanNumber(p.phoneNumber);
+                        return (pId && (pId === targetNum || p.id === target)) ||
+                               (pLid && (pLid === targetNum || p.lid === target)) ||
+                               (pPhone && pPhone === targetNum);
+                    });
+                    const removeSet = new Set([
+                        targetNum,
+                        localDB.lidMap?.[targetNum],
+                        getCleanNumber(foundParticipant?.id),
+                        getCleanNumber(foundParticipant?.lid),
+                        getCleanNumber(foundParticipant?.phoneNumber)
+                    ].filter(Boolean));
+
+                    const list = localDB.watchedAdmins?.[from] || [];
+                    const beforeLen = list.length;
+                    if (localDB.watchedAdmins?.[from]) {
+                        localDB.watchedAdmins[from] = list.filter(u => {
+                            const vals = typeof u === 'object' ? [u.user, u.phone, u.lid, getCleanNumber(u.jid)] : [getCleanNumber(u)];
+                            return !vals.some(v => v && removeSet.has(v));
+                        });
+                        saveLocalDB(localDB);
+                    }
+                    const displayTarget = getCleanNumber(foundParticipant?.phoneNumber) || targetNum;
+                    const mentionJid = foundParticipant?.id || target;
+                    if ((localDB.watchedAdmins?.[from]?.length || 0) < beforeLen) {
+                        await handleCommandTiming('✅');
+                        await currentConn.sendMessage(from, {
+                            text: `✅ *تم إلغاء المراقبة عن @${displayTarget} بنجاح!* 🛡️`,
+                            mentions: [mentionJid]
+                        }, { quoted: mek });
+                    } else {
+                        await handleCommandTiming('ℹ️');
+                        await currentConn.sendMessage(from, {
+                            text: `ℹ️ المشرف @${displayTarget} غير موجود في قائمة المراقبين حالياً.`,
+                            mentions: [mentionJid]
+                        }, { quoted: mek });
+                    }
+                    return true;
+                }
+
+                // عرض قائمة المشرفين المراقبين في الجروب
+                if (normalizedBody === 'المراقبين' || normalizedBody === 'قائمة المراقبين') {
+                    if (!isActualRoomAdminOrOwner) {
+                        await handleCommandTiming('❌');
+                        await currentConn.sendMessage(from, { text: '❌ هذا الأمر مخصص لمشرفين الجروب وللحج فقط! 🛡️' }, { quoted: mek });
+                        return true;
+                    }
+                    await handleCommandTiming('📋');
+                    const rawList = localDB.watchedAdmins?.[from] || [];
+                    if (rawList.length === 0) {
+                        await currentConn.sendMessage(from, { text: '✨ لا يوجد أي مشرفين تحت المراقبة حالياً في هذا الجروب.' }, { quoted: mek });
+                        return true;
+                    }
+                    let listText = `👁️‍🗨️ *قائمة المشرفين تحت المراقبة في الجروب (${rawList.length}):*\n\n`;
+                    const mentions = [];
+                    for (let i = 0; i < rawList.length; i++) {
+                        const entry = rawList[i];
+                        const num = typeof entry === 'object' ? (entry.phone || entry.user || entry.lid) : getCleanNumber(entry);
+                        if (!num) continue;
+                        const jid = (typeof entry === 'object' && entry.jid) ? entry.jid : (num.length > 13 ? `${num}@lid` : `${num}@s.whatsapp.net`);
+                        mentions.push(jid);
+                        listText += `${i + 1}️⃣ @${num}\n`;
+                    }
+                    listText += `\n💡 لإلغاء مراقبة أي مشرف اكتب: *(فك راقب @المشرف)*`;
                     await currentConn.sendMessage(from, { text: listText, mentions }, { quoted: mek });
                     return true;
                 }

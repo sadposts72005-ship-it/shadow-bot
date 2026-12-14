@@ -98,6 +98,12 @@ export function loadLocalDB() {
                     if (!db.mutedUsers[gid]) db.mutedUsers[gid] = list;
                 }
             }
+            if (backupDb.watchedAdmins && typeof backupDb.watchedAdmins === 'object') {
+                if (!db.watchedAdmins) db.watchedAdmins = {};
+                for (const [gid, list] of Object.entries(backupDb.watchedAdmins)) {
+                    if (!db.watchedAdmins[gid]) db.watchedAdmins[gid] = list;
+                }
+            }
             if (Array.isArray(backupDb.disabledMuslim)) {
                 if (!db.disabledMuslim) db.disabledMuslim = [];
                 for (const g of backupDb.disabledMuslim) {
@@ -130,6 +136,7 @@ export function loadLocalDB() {
             mainHajjUsers: [],
             timedGroupControls: {},
             mutedUsers: {},
+            watchedAdmins: {},
             antiBan: {},
             knownGroups: [],
             lidMap: {}
@@ -148,6 +155,7 @@ export function loadLocalDB() {
     if (!db.bannedUsers) db.bannedUsers = [];
     if (!db.timedGroupControls) db.timedGroupControls = {};
     if (!db.mutedUsers) db.mutedUsers = {};
+    if (!db.watchedAdmins) db.watchedAdmins = {};
     if (!db.antiBan) db.antiBan = {};
     if (!db.knownGroups) db.knownGroups = [];
     
