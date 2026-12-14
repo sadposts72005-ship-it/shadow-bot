@@ -2,7 +2,6 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import axios from 'axios';
-import ffmpegPath from 'ffmpeg-static';
 import btchDownloader from 'btch-downloader';
 import { ytmp3, ytmp4, search as ytdlSearch } from 'ytdl-lite';
 import { spawn, spawnSync } from 'child_process';
@@ -1352,11 +1351,6 @@ async function fetchAudioViaSoundCloud(query, targetDurationSec = 0) {
 let _resolvedFfmpegBinCache = undefined;
 export function resolveFfmpegBinary() {
     if (_resolvedFfmpegBinCache !== undefined) return _resolvedFfmpegBinCache;
-    if (ffmpegPath && fs.existsSync(ffmpegPath)) {
-        try { fs.chmodSync(ffmpegPath, 0o755); } catch (_) {}
-        _resolvedFfmpegBinCache = ffmpegPath;
-        return _resolvedFfmpegBinCache;
-    }
     try {
         const req = createRequire(import.meta.url);
         const installer = req('@ffmpeg-installer/ffmpeg');

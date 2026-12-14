@@ -1,6 +1,7 @@
 import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion, makeCacheableSignalKeyStore, Browsers } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import http from 'http';
 import net from 'net';
@@ -21,12 +22,10 @@ instanceLockServer.once('error', (err) => {
 });
 instanceLockServer.listen(INSTANCE_LOCK_PORT, '127.0.0.1');
 
-// ⚡ تفعيل واستدعاء Garbage Collector وضبط استهلاك الذاكرة وتخفيف استهلاك الرام
+// ⚡ تفعيل Garbage Collector وضبط استهلاك الذاكرة بدون تجميد V8
 try {
     v8.setFlagsFromString('--expose_gc');
     v8.setFlagsFromString('--optimize_for_size');
-    v8.setFlagsFromString('--max_old_space_size=120');
-    v8.setFlagsFromString('--max_semi_space_size=2');
     if (!global.gc) {
         global.gc = vm.runInNewContext('gc');
     }
@@ -39,45 +38,126 @@ console.info = function (...args) {
     _origInfo.apply(console, args);
 };
 
-// 🛡️ معالجة وكتم أخطاء فك التشفير التالفة (Bad MAC) تلقائياً لمنع سبام الترمنال وإصلاح الجلسة ذاتياً
-const _origError = console.error;
-console.error = function (...args) {
-    const text = args.map(a => (typeof a === 'string' ? a : (a?.stack || a?.message || ''))).join(' ');
-    if (text.includes('Bad MAC') || text.includes('Failed to decrypt message with any known session') || text.includes('No matching sessions found')) {
-        // استخراج معرف الرقم أو الـ LID صاحب الجلسة التالفة لحذف ملفه وتجديد المفاتيح تلقائياً
-        const match = text.match(/(\d{10,20})_\d+\.\d+/);
-        if (match && match[1]) {
-            const brokenId = match[1];
-            try {
-                const sessionsDir = path.join(process.cwd(), 'sessions');
-                if (fs.existsSync(sessionsDir)) {
-                    const files = fs.readdirSync(sessionsDir);
-                    for (const f of files) {
-                        if (f.startsWith(`session-${brokenId}`)) {
-                            try { fs.unlinkSync(path.join(sessionsDir, f)); } catch (_) {}
-                        }
-                    }
-                }
-            } catch (_) {}
+// ⚡ تحرير الذاكرة دورياً وحارس حماية سيرفرات 256 MB RAM من كراش OOM المفاجئ
+let _highRssStrikes = 0;
+function trimAllRuntimeCaches(aggressive = false) {
+    try {
+        if (global.mainMsgStore instanceof Map) {
+            if (aggressive) global.mainMsgStore.clear();
+            else while (global.mainMsgStore.size > 15) global.mainMsgStore.delete(global.mainMsgStore.keys().next().value);
         }
-        return; // كتم الخطأ تماماً من الظهور في الترمنال
-    }
-    _origError.apply(console, args);
-};
-
-// ⚡ تحرير الذاكرة دورياً وبشكل مكثف للحفاظ على استهلاك الرام خفيفاً جداً
-if (typeof global.gc === 'function') {
-    setTimeout(() => { try { global.gc(); } catch (_) {} }, 3000);
-    setTimeout(() => { try { global.gc(); } catch (_) {} }, 7000);
-    setTimeout(() => { try { global.gc(); } catch (_) {} }, 15000);
-    setInterval(() => {
-        try { global.gc(); } catch (_) {}
-    }, 25000);
+        if (global.userFloodMap instanceof Map && (aggressive || global.userFloodMap.size > 100)) {
+            const nowMs = Date.now();
+            for (const [k, v] of global.userFloodMap.entries()) {
+                if (!v?.blocked && (nowMs - (v?.lastBurstAt || 0)) > 60000) global.userFloodMap.delete(k);
+            }
+            if (aggressive && global.userFloodMap.size > 80) {
+                while (global.userFloodMap.size > 80) global.userFloodMap.delete(global.userFloodMap.keys().next().value);
+            }
+        }
+        if (global.conn?._signalKeyCache?.flushAll && aggressive) {
+            global.conn._signalKeyCache.flushAll();
+        }
+        if (global.conn?._msgRetryCounterCache?.flushAll && aggressive) {
+            global.conn._msgRetryCounterCache.flushAll();
+        }
+        if (activeSubBots instanceof Map) {
+            for (const item of activeSubBots.values()) {
+                const s = item?.sock;
+                if (!s) continue;
+                if (s._msgStore instanceof Map && aggressive) s._msgStore.clear();
+                if (aggressive) {
+                    s._signalKeyCache?.flushAll?.();
+                    s._msgRetryCounterCache?.flushAll?.();
+                }
+            }
+        }
+        trimPollCache(aggressive ? 60 : 120);
+    } catch (_) {}
 }
+
+setInterval(() => {
+    try {
+        const rssMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
+        if (rssMb >= 175) {
+            trimAllRuntimeCaches(rssMb >= 195);
+            if (typeof global.gc === 'function') {
+                try { global.gc(); } catch (_) {}
+            }
+            const afterMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
+            if (afterMb >= 225) {
+                _highRssStrikes++;
+                console.warn(`⚠️ [RAM Guard] استهلاك الرام مرتفع (${afterMb} MB / 256 MB) - تحذير ${_highRssStrikes}/3`);
+                if (_highRssStrikes >= 3) {
+                    console.error('🔄 [RAM Guard] تجاوز الحد الآمن للرام باستمرار؛ إعادة تشغيل نظيفة قبل تدخل OOM Killer لحماية الجلسات...');
+                    setTimeout(() => process.exit(1), 500);
+                }
+            } else {
+                _highRssStrikes = 0;
+            }
+        } else {
+            _highRssStrikes = 0;
+            if (typeof global.gc === 'function') {
+                try { global.gc(); } catch (_) {}
+            }
+        }
+    } catch (_) {}
+}, 20000);
+
+// 🧹 منظف القرص الآمن لسيرفرات 512 MB Storage (يعمل بشكل غير متزامن لمنع تجميد السيرفر وخطأ ENOSPC)
+async function runSafeDiskMaintenance() {
+    try {
+        const now = Date.now();
+        const TEMP_MAX_AGE_MS = 10 * 60 * 1000;
+        const tempDirs = [os.tmpdir(), path.join(process.cwd(), 'tmp'), path.join(process.cwd(), 'temp'), path.join(process.cwd(), 'scratch')];
+        for (const dir of tempDirs) {
+            if (!fs.existsSync(dir)) continue;
+            const entries = await fs.promises.readdir(dir).catch(() => []);
+            for (const name of entries) {
+                if (dir === os.tmpdir() && !/^(?:shadow_song_|shadow_dl_|shadow_vid_|shadow_audio_|temp_)/i.test(name)) continue;
+                const fp = path.join(dir, name);
+                const st = await fs.promises.stat(fp).catch(() => null);
+                if (st?.isFile() && (now - st.mtimeMs) > TEMP_MAX_AGE_MS) {
+                    await fs.promises.unlink(fp).catch(() => {});
+                }
+            }
+        }
+
+        // تقليم ملفات session/sender-key الأقدم من 7 أيام فقط إذا تجاوز المجلد 500 ملف (مع الحفاظ التام على creds و config و pre-key)
+        const STALE_KEY_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+        const sessionDirsToCheck = [path.join(process.cwd(), 'session_data')];
+        const subBotsRoot = path.join(process.cwd(), 'sessions', 'sub_bots');
+        if (fs.existsSync(subBotsRoot)) {
+            const subDirs = await fs.promises.readdir(subBotsRoot).catch(() => []);
+            for (const sd of subDirs) {
+                const p = path.join(subBotsRoot, sd);
+                const st = await fs.promises.stat(p).catch(() => null);
+                if (st?.isDirectory()) sessionDirsToCheck.push(p);
+            }
+        }
+        for (const sDir of sessionDirsToCheck) {
+            if (!fs.existsSync(sDir)) continue;
+            const files = await fs.promises.readdir(sDir).catch(() => []);
+            if (files.length <= 500) continue;
+            for (const f of files) {
+                if (!f.endsWith('.json')) continue;
+                if (!f.startsWith('sender-key-') && !f.startsWith('session-')) continue;
+                const fp = path.join(sDir, f);
+                const st = await fs.promises.stat(fp).catch(() => null);
+                if (st?.isFile() && (now - st.mtimeMs) > STALE_KEY_AGE_MS) {
+                    await fs.promises.unlink(fp).catch(() => {});
+                }
+            }
+        }
+    } catch (_) {}
+}
+setTimeout(() => { runSafeDiskMaintenance().catch(() => {}); }, 30000);
+setInterval(() => { runSafeDiskMaintenance().catch(() => {}); }, 30 * 60 * 1000);
 // ⏰ استيراد دالة الأذكار التلقائية والترحيب من ملف الـ plugins
 import { startAutoReminders } from './plugins/datels.js';
 // 🤖 استيراد محرك البوتات الفرعية (Sub-Bots)
-import { initAllSubBots, cleanUnlinkedSubBots, createTtlCacheStore, recoverFromCiphertextDesync, checkAndRecoverZombieSocket } from './core/subbot.js';
+import { initAllSubBots, cleanUnlinkedSubBots, createTtlCacheStore, recoverFromCiphertextDesync, checkAndRecoverZombieSocket, activeSubBots } from './core/subbot.js';
+import { trimPollCache } from './core/polls.js';
 try { cleanUnlinkedSubBots(); } catch (_) {}
 // 🌐 استيراد وتشغيل محرك الجسر السحابي للربط مع موقع الويب وتطبيق الفلاتر (Cloud Bridge Worker)
 import { startBridgeWorker } from './core/bridge_worker.js';
@@ -541,8 +621,8 @@ export async function startShadowBot() {
         }
     } catch (_) {}
 
-    const mainSignalKeyCache = createTtlCacheStore(300, 500);
-    const mainMsgRetryCache = createTtlCacheStore(900, 200);
+    const mainSignalKeyCache = createTtlCacheStore(180, 250);
+    const mainMsgRetryCache = createTtlCacheStore(300, 80);
 
     const conn = makeWASocket({
         version,
@@ -560,12 +640,12 @@ export async function startShadowBot() {
         syncFullHistory: false,
         fireInitQueries: true,
         shouldSyncHistoryMessage: () => false,
-        defaultQueryTimeoutMs: 60000,
-        connectTimeoutMs: 30000,
-        keepAliveIntervalMs: 25000,
+        defaultQueryTimeoutMs: 25000,
+        connectTimeoutMs: 25000,
+        keepAliveIntervalMs: 20000,
         qrTimeout: 60000,
         retryRequestDelayMs: 250,
-        maxMsgRetryCount: 5,
+        maxMsgRetryCount: 4,
         shouldIgnoreJid: () => false,
         // 🛑 إرجاع undefined عند عدم توفر الرسالة لمنع بايلز من إرسال رسائل فارغة أو نقط (. / conversation: '') عند طلب retry
         getMessage: async (key) => {
@@ -604,16 +684,22 @@ export async function startShadowBot() {
                     }
                 }
             }
-            // 🛡️ تشديد أمان واتساب: محاكاة الكتابة البشرية (Typing Presence) لمنع الحظر التلقائي من خوارزميات واتساب
+            // 🛡️ تشديد أمان واتساب: محاكاة الكتابة البشرية مع مهلة قصيرة لمنع تعليق الردود
             const targetJid = args[0];
             if (targetJid && typeof targetJid === 'string' && !targetJid.includes('status@broadcast')) {
                 try {
-                    await conn.sendPresenceUpdate('composing', targetJid);
-                    await new Promise(r => setTimeout(r, Math.floor(Math.random() * 350) + 250));
+                    await Promise.race([
+                        conn.sendPresenceUpdate('composing', targetJid).catch(() => {}),
+                        new Promise(r => setTimeout(r, 1200))
+                    ]);
+                    await new Promise(r => setTimeout(r, Math.floor(Math.random() * 250) + 200));
                 } catch (_) {}
             }
 
-            const res = await originalSendMessage(...args);
+            const res = await Promise.race([
+                originalSendMessage(...args),
+                new Promise((_, rej) => setTimeout(() => rej(new Error('sendMessage timeout (30s)')), 30000))
+            ]);
 
             try {
                 if (targetJid && typeof targetJid === 'string' && !targetJid.includes('status@broadcast')) {
@@ -650,9 +736,10 @@ export async function startShadowBot() {
     let isPairingRequested = false;
     let isMainNoiseReady = false;
 
-    // حفظ بيانات الجلسة عند التحديث تلقائياً (تجنباً لخروج البوت)
-    conn.ev.on('creds.update', async () => {
-        await saveCreds();
+    // حفظ بيانات الجلسة عند التحديث بشكل متسلسل لمنع تلف creds.json عند التزامن
+    let mainCredsSaveChain = Promise.resolve();
+    conn.ev.on('creds.update', () => {
+        mainCredsSaveChain = mainCredsSaveChain.then(() => saveCreds()).catch(() => {});
     });
 
     // مراقبة حالة الاتصال وإعادة الربط التلقائي عند الفصل
@@ -895,7 +982,7 @@ export async function startShadowBot() {
                 if (m.key?.id) {
                     if (conn._processedMsgIds.has(m.key.id)) continue;
                     conn._processedMsgIds.add(m.key.id);
-                    if (conn._processedMsgIds.size > 2000) {
+                    if (conn._processedMsgIds.size > 400) {
                         conn._processedMsgIds.delete(conn._processedMsgIds.values().next().value);
                     }
                 }
@@ -925,8 +1012,20 @@ export async function startShadowBot() {
                     } catch (_) {}
                 }
 
-                // 🚀 تمرير الرسالة فوراً للمفسر (Handler)
-                await handleAllMessages(m, conn);
+                // 🚀 تمرير الرسالة فوراً للمفسر (Handler) بدون حجب باقي الرسائل (بحد أقصى 10 متزامنة)
+                conn._inFlightMsgs = (conn._inFlightMsgs || 0);
+                if (conn._inFlightMsgs >= 10) {
+                    await handleAllMessages(m, conn);
+                } else {
+                    conn._inFlightMsgs++;
+                    handleAllMessages(m, conn)
+                        .catch((err) => {
+                            console.error('❌ خطأ في معالجة رسالة بالبوت الأساسي:', err?.message || err);
+                        })
+                        .finally(() => {
+                            conn._inFlightMsgs = Math.max(0, (conn._inFlightMsgs || 1) - 1);
+                        });
+                }
             }
         } catch (err) {
             console.error('❌ خطأ في استقبال الرسائل وتوجيهها:', err);

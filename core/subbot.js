@@ -58,9 +58,10 @@ export function createTtlCacheStore(ttlSeconds = 300, maxSize = 3000) {
     };
 }
 
-// 🛡️ كتم ومعالجة أخطاء تشفير الجلسات (Bad MAC) للبوتات الفرعية تلقائياً (في الذاكرة والقرص معاً)
+// 🛡️ كتم ومعالجة أخطاء تشفير الجلسات (Bad MAC) للبوتات الفرعية تلقائياً (في الذاكرة والقرص بشكل غير حاجز للـ Event Loop)
 if (!global._subbotBadMacHookInstalled) {
     global._subbotBadMacHookInstalled = true;
+    const badMacCooldown = new Map();
     const _origErr = console.error;
     console.error = function (...args) {
         const text = args.map(a => (typeof a === 'string' ? a : (a?.stack || a?.message || ''))).join(' ');
@@ -68,42 +69,56 @@ if (!global._subbotBadMacHookInstalled) {
             const match = text.match(/(\d{10,20})(?:_\d+)?\.\d+/);
             if (match && match[1]) {
                 const brokenId = match[1];
-                try {
-                    // 1. مسح الجلسة التالفة من كاش الرام فوراً في كل البوتات (مهم جداً لأن makeCacheableSignalKeyStore يخزنها بالرام)
-                    if (global.conn?._signalKeyCache?.deleteByPrefix) {
-                        global.conn._signalKeyCache.deleteByPrefix(`session.${brokenId}`);
-                        global.conn._signalKeyCache.deleteByPrefix(`sender-key.${brokenId}`);
+                const now = Date.now();
+                const lastClean = badMacCooldown.get(brokenId) || 0;
+                if ((now - lastClean) >= 30000) {
+                    badMacCooldown.set(brokenId, now);
+                    if (badMacCooldown.size > 200) {
+                        badMacCooldown.delete(badMacCooldown.keys().next().value);
                     }
-                    for (const item of activeSubBots.values()) {
-                        if (item?.sock?._signalKeyCache?.deleteByPrefix) {
-                            item.sock._signalKeyCache.deleteByPrefix(`session.${brokenId}`);
-                            item.sock._signalKeyCache.deleteByPrefix(`sender-key.${brokenId}`);
+                    try {
+                        // 1. مسح الجلسة التالفة من كاش الرام فوراً في كل البوتات
+                        if (global.conn?._signalKeyCache?.deleteByPrefix) {
+                            global.conn._signalKeyCache.deleteByPrefix(`session.${brokenId}`);
+                            global.conn._signalKeyCache.deleteByPrefix(`sender-key.${brokenId}`);
                         }
-                    }
-                    // 2. مسح ملفات الجلسة التالفة من القرص (البوت الأساسي والفرعية)
-                    const mainDir = path.join(BOT_ROOT, 'session_data');
-                    if (fs.existsSync(mainDir)) {
-                        for (const f of fs.readdirSync(mainDir)) {
-                            if (f.startsWith(`session-${brokenId}`)) {
-                                try { fs.unlinkSync(path.join(mainDir, f)); } catch (_) {}
+                        for (const item of activeSubBots.values()) {
+                            if (item?.sock?._signalKeyCache?.deleteByPrefix) {
+                                item.sock._signalKeyCache.deleteByPrefix(`session.${brokenId}`);
+                                item.sock._signalKeyCache.deleteByPrefix(`sender-key.${brokenId}`);
                             }
                         }
-                    }
-                    if (fs.existsSync(SUB_BOTS_DIR)) {
-                        const subDirs = fs.readdirSync(SUB_BOTS_DIR);
-                        for (const sd of subDirs) {
-                            const subDirPath = path.join(SUB_BOTS_DIR, sd);
-                            if (fs.statSync(subDirPath).isDirectory()) {
-                                const files = fs.readdirSync(subDirPath);
-                                for (const f of files) {
-                                    if (f.startsWith(`session-${brokenId}`)) {
-                                        try { fs.unlinkSync(path.join(subDirPath, f)); } catch (_) {}
+                        // 2. مسح ملفات الجلسة التالفة من القرص بشكل غير متزامن لمنع تجميد السيرفر وارتفاع الـ CPU
+                        (async () => {
+                            try {
+                                const mainDir = path.join(BOT_ROOT, 'session_data');
+                                if (fs.existsSync(mainDir)) {
+                                    const files = await fs.promises.readdir(mainDir).catch(() => []);
+                                    for (const f of files) {
+                                        if (f.startsWith(`session-${brokenId}`)) {
+                                            await fs.promises.unlink(path.join(mainDir, f)).catch(() => {});
+                                        }
                                     }
                                 }
-                            }
-                        }
-                    }
-                } catch (_) {}
+                                if (fs.existsSync(SUB_BOTS_DIR)) {
+                                    const subDirs = await fs.promises.readdir(SUB_BOTS_DIR).catch(() => []);
+                                    for (const sd of subDirs) {
+                                        const subDirPath = path.join(SUB_BOTS_DIR, sd);
+                                        const st = await fs.promises.stat(subDirPath).catch(() => null);
+                                        if (st?.isDirectory()) {
+                                            const files = await fs.promises.readdir(subDirPath).catch(() => []);
+                                            for (const f of files) {
+                                                if (f.startsWith(`session-${brokenId}`)) {
+                                                    await fs.promises.unlink(path.join(subDirPath, f)).catch(() => {});
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } catch (_) {}
+                        })();
+                    } catch (_) {}
+                }
             }
             return;
         }
@@ -131,6 +146,42 @@ function clearBootingPhone(cleanPhone) {
     if (!cleanPhone) return;
     bootingPhones.delete(cleanPhone);
     bootingStartedAt.delete(cleanPhone);
+}
+
+/**
+ * تنظيف وإغلاق سوكيت بوت فرعي بالكامل وتحرير ذاكرته فوراً لمنع تسريب الرام وتعارض 440
+ */
+export function safeDestroySocket(sock) {
+    if (!sock) return;
+    try { sock.ws?.removeAllListeners?.(); } catch (_) {}
+    try { sock.ws?.terminate?.(); } catch (_) {}
+    try { sock.ws?.close?.(); } catch (_) {}
+    try { sock.ev?.removeAllListeners?.(); } catch (_) {}
+    try { sock._signalKeyCache?.flushAll?.(); } catch (_) {}
+    try { sock._msgRetryCounterCache?.flushAll?.(); } catch (_) {}
+    try { sock._msgStore?.clear?.(); } catch (_) {}
+    try { sock._processedMsgIds?.clear?.(); } catch (_) {}
+}
+
+/**
+ * جدولة إعادة تشغيل بوت فرعي بتايمر واحد متتبع لمنع تداخل الـ Watchdog مع إعادة الاتصال
+ */
+function scheduleSubBotReconnect(cleanPhone, cfg, delayMs, mainConn = null) {
+    if (!cleanPhone) return;
+    if (scheduledBootTimers.has(cleanPhone)) {
+        clearTimeout(scheduledBootTimers.get(cleanPhone));
+        scheduledBootTimers.delete(cleanPhone);
+    }
+    const timer = setTimeout(() => {
+        scheduledBootTimers.delete(cleanPhone);
+        if (activeSubBots.has(cleanPhone) || bootingPhones.has(cleanPhone)) return;
+        const reg = loadSubBotsRegistry() || {};
+        const latestCfg = reg[cleanPhone] || cfg;
+        if (latestCfg && latestCfg.status !== 'stopped' && latestCfg.status !== 'banned' && latestCfg.status !== 'loggedOut') {
+            bootSubBot(cleanPhone, latestCfg, mainConn || global.conn).catch(e => console.error(e));
+        }
+    }, Math.max(500, Number(delayMs) || 3000));
+    scheduledBootTimers.set(cleanPhone, timer);
 }
 
 /**
@@ -727,8 +778,8 @@ async function createSubBotSocket(phone, sessionDir) {
     const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
     const version = await getCachedBaileysVersion();
 
-    const signalKeyCache = createTtlCacheStore(300, 350);
-    const msgRetryCounterCache = createTtlCacheStore(600, 120);
+    const signalKeyCache = createTtlCacheStore(180, 180);
+    const msgRetryCounterCache = createTtlCacheStore(300, 60);
 
     const sock = makeWASocket({
         version,
@@ -747,12 +798,12 @@ async function createSubBotSocket(phone, sessionDir) {
         fireInitQueries: true,
         shouldSyncHistoryMessage: () => false,
         shouldIgnoreJid: () => false,
-        defaultQueryTimeoutMs: 60000,
-        connectTimeoutMs: 30000,
-        keepAliveIntervalMs: 25000,
+        defaultQueryTimeoutMs: 25000,
+        connectTimeoutMs: 25000,
+        keepAliveIntervalMs: 20000,
         qrTimeout: 60000,
         retryRequestDelayMs: 250,
-        maxMsgRetryCount: 5,
+        maxMsgRetryCount: 4,
         // 🛑 إرجاع undefined عند عدم توفر الرسالة لمنع بايلز من إرسال رسائل فارغة أو نقط (. / conversation: '') عند طلب retry
         getMessage: async (key) => {
             // الرجوع لكاش الرسائل المشترك أولاً، ثم للكاش الخاص بالبوت الفرعي
@@ -801,16 +852,22 @@ async function createSubBotSocket(phone, sessionDir) {
                     }
                 }
             }
-            // 🛡️ تشديد أمان واتساب للبوت الفرعي: محاكاة الكتابة البشرية (Typing Presence) لمنع الحظر التلقائي من خوارزميات واتساب
+            // 🛡️ تشديد أمان واتساب للبوت الفرعي: محاكاة الكتابة البشرية مع مهلة قصيرة لمنع تعليق الردود
             const targetJid = args[0];
             if (targetJid && typeof targetJid === 'string' && !targetJid.includes('status@broadcast')) {
                 try {
-                    await sock.sendPresenceUpdate('composing', targetJid);
-                    await new Promise(r => setTimeout(r, Math.floor(Math.random() * 350) + 250));
+                    await Promise.race([
+                        sock.sendPresenceUpdate('composing', targetJid).catch(() => {}),
+                        new Promise(r => setTimeout(r, 1200))
+                    ]);
+                    await new Promise(r => setTimeout(r, Math.floor(Math.random() * 250) + 200));
                 } catch (_) {}
             }
 
-            const res = await originalSendMessage(...args);
+            const res = await Promise.race([
+                originalSendMessage(...args),
+                new Promise((_, rej) => setTimeout(() => rej(new Error('sendMessage timeout (30s)')), 30000))
+            ]);
 
             try {
                 if (targetJid && typeof targetJid === 'string' && !targetJid.includes('status@broadcast')) {
@@ -1028,13 +1085,13 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
             if (m && m.message && m.key?.id) {
                 if (!sock._msgStore) sock._msgStore = new Map();
                 sock._msgStore.set(m.key.id, m.message);
-                if (sock._msgStore.size > 20) {
+                if (sock._msgStore.size > 15) {
                     const fk = sock._msgStore.keys().next().value;
                     sock._msgStore.delete(fk);
                 }
                 if (global.mainMsgStore) {
                     global.mainMsgStore.set(m.key.id, m.message);
-                    if (global.mainMsgStore.size > 40) {
+                    if (global.mainMsgStore.size > 30) {
                         const firstK = global.mainMsgStore.keys().next().value;
                         global.mainMsgStore.delete(firstK);
                     }
@@ -1062,7 +1119,7 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
                 if (m.key?.id) {
                     if (sock._processedMsgIds.has(m.key.id)) continue;
                     sock._processedMsgIds.add(m.key.id);
-                    if (sock._processedMsgIds.size > 400) {
+                    if (sock._processedMsgIds.size > 200) {
                         sock._processedMsgIds.delete(sock._processedMsgIds.values().next().value);
                     }
                 }
@@ -1085,7 +1142,20 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
                     }
                 }
 
-                await handleAllMessages(m, sock);
+                // تشغيل معالجة الرسالة بدون حجب باقي الرسائل الواردة (بحد أقصى 8 رسائل متزامنة لكل بوت)
+                sock._inFlightMsgs = (sock._inFlightMsgs || 0);
+                if (sock._inFlightMsgs >= 8) {
+                    await handleAllMessages(m, sock);
+                } else {
+                    sock._inFlightMsgs++;
+                    handleAllMessages(m, sock)
+                        .catch((msgErr) => {
+                            console.error(`❌ خطأ في معالجة رسالة بالبوت الفرعي (+${cleanPhone}):`, msgErr?.message || msgErr);
+                        })
+                        .finally(() => {
+                            sock._inFlightMsgs = Math.max(0, (sock._inFlightMsgs || 1) - 1);
+                        });
+                }
             } catch (msgErr) {
                 console.error(`❌ خطأ في معالجة رسالة بالبوت الفرعي (+${cleanPhone}):`, msgErr?.message || msgErr);
             }
@@ -1218,17 +1288,8 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
             const statusCode = lastDisconnect?.error?.output?.statusCode;
             clearBootingPhone(cleanPhone);
             activeSubBots.delete(cleanPhone);
-            try {
-                sock.ws?.removeAllListeners();
-                sock.ws?.terminate?.();
-                sock.ws?.close();
-                sock.ev?.removeAllListeners();
-            } catch (_) {}
-            if (typeof global.gc === 'function') {
-                try { global.gc(); } catch (_) {}
-            }
-
             console.log(`⚠️ [Sub-Bot] انقطع اتصال البوت الفرعي (+${cleanPhone}). الرمز: ${statusCode}`);
+            safeDestroySocket(sock);
 
             // 1. فحص هل الجلسة مسجلة فعلياً بالواتساب أم تنصيب فاشل غير مكتمل
             let isRegisteredOnDisk = false;
@@ -1291,13 +1352,7 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
                         ? 12000
                         : Math.min(60000, Math.round(3000 * Math.pow(1.5, Math.min(failInfo.count - 1, 6)))));
                 console.log(`🔄 [Sub-Bot] إعادة تشغيل البوت الفرعي تلقائياً (+${cleanPhone}) (محاولة ${failInfo.count}, كود: ${statusCode}) بعد ${delayMs / 1000} ثوانٍ...`);
-                setTimeout(() => {
-                    const reg = loadSubBotsRegistry() || {};
-                    const latestCfg = reg[cleanPhone] || cfg;
-                    if (latestCfg && latestCfg.status !== 'stopped' && latestCfg.status !== 'banned') {
-                        bootSubBot(cleanPhone, latestCfg, mainConn || global.conn).catch(e => console.error(e));
-                    }
-                }, delayMs);
+                scheduleSubBotReconnect(cleanPhone, cfg, delayMs, mainConn);
             }
         }
     });
@@ -1357,11 +1412,16 @@ export async function bootSubBot(cleanPhone, cfg, mainConn = null, fromPairing =
 
     try {
         const { sock, saveCreds } = await createSubBotSocket(cleanPhone, sessionDir);
-        sock.ev.on('creds.update', async () => {
-            try { await saveCreds(); } catch (_) {}
-            if (typeof global.onSubBotCredsUpdatedForBridge === 'function') {
-                try { global.onSubBotCredsUpdatedForBridge(cleanPhone, cfg, sessionDir); } catch (_) {}
-            }
+        let credsSaveChain = Promise.resolve();
+        sock.ev.on('creds.update', () => {
+            credsSaveChain = credsSaveChain
+                .then(() => saveCreds())
+                .catch(() => {})
+                .then(() => {
+                    if (typeof global.onSubBotCredsUpdatedForBridge === 'function') {
+                        try { global.onSubBotCredsUpdatedForBridge(cleanPhone, cfg, sessionDir); } catch (_) {}
+                    }
+                });
         });
         attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, mainConn);
         return true;
@@ -2024,14 +2084,15 @@ export function startSubBotWatchdog(mainConn) {
     setInterval(async () => {
         const entries = Array.from(activeSubBots.entries());
         await Promise.allSettled(entries.map(async ([phone, item]) => {
-            if (!item?.sock) return;
+            if (!item?.sock || item.sock.ws?.isConnecting === true) return;
             await checkAndRecoverZombieSocket(item.sock, `Sub-Bot +${phone}`, async () => {
+                safeDestroySocket(item.sock);
                 activeSubBots.delete(phone);
                 clearBootingPhone(phone);
                 const reg = loadSubBotsRegistry() || {};
                 const latestCfg = reg[phone] || item.cfg;
                 if (latestCfg && latestCfg.status !== 'stopped' && latestCfg.status !== 'banned' && latestCfg.status !== 'loggedOut') {
-                    bootSubBot(phone, latestCfg, mainConn || global.conn).catch(() => {});
+                    scheduleSubBotReconnect(phone, latestCfg, 2000, mainConn);
                 }
             });
         }));
@@ -2046,14 +2107,14 @@ export function startSubBotWatchdog(mainConn) {
                     clearBootingPhone(bPhone);
                     const stuckItem = activeSubBots.get(bPhone);
                     if (stuckItem?.sock && !stuckItem.sock?.user?.id) {
-                        try { stuckItem.sock.ws?.terminate?.(); } catch (_) {}
-                        try { stuckItem.sock.end?.(new Error('Boot timeout')); } catch (_) {}
+                        safeDestroySocket(stuckItem.sock);
                         activeSubBots.delete(bPhone);
                     }
                 }
             }
 
             const registry = loadSubBotsRegistry() || {};
+            let staggerMs = 0;
             for (const [phone, cfg] of Object.entries(registry)) {
                 const clean = cleanPhoneNumber(phone);
                 if (!clean || cfg?.status === 'stopped' || cfg?.status === 'banned' || cfg?.status === 'loggedOut') continue;
@@ -2065,12 +2126,17 @@ export function startSubBotWatchdog(mainConn) {
                 if (!fs.existsSync(sessionCreds)) continue;
 
                 const activeItem = activeSubBots.get(clean);
-                const isSocketAlive = Boolean(activeItem?.sock?.user?.id && activeItem?.sock?.ws?.isOpen === true);
+                const isConnecting = activeItem?.sock?.ws?.isConnecting === true;
+                const isSocketAlive = Boolean(isConnecting || (activeItem?.sock?.user?.id && activeItem?.sock?.ws?.isOpen === true));
 
                 if (!isSocketAlive) {
                     console.log(`🛡️ [Sub-Bot Watchdog] رصد انقطاع البوت الفرعي (+${clean})، جاري إعادة تشغيله تلقائياً...`);
+                    if (activeItem?.sock) {
+                        safeDestroySocket(activeItem.sock);
+                    }
                     activeSubBots.delete(clean);
-                    bootSubBot(clean, cfg, mainConn || global.conn).catch(() => {});
+                    scheduleSubBotReconnect(clean, cfg, 1000 + staggerMs, mainConn);
+                    staggerMs += 3000;
                 }
             }
         } catch (_) {}

@@ -4,6 +4,7 @@ import path from 'path';
 import { execFile } from 'child_process';
 import { downloadContentFromMessage } from '@whiskeysockets/baileys';
 import { sendCommandPoll, closePollsByScope, getConnBotIdKey } from '../core/polls.js';
+import { resolveFfmpegBinary } from './datels.js';
 
 // ⏱️ دالة تأخير لمنع الحظر ومحاكاة الكتابة الطبيعية للإنسان
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -323,9 +324,7 @@ handler.before = async (m, conn) => {
             const newId = `movie_${String(nextNum).padStart(3, '0')}`;
             const targetOpus = path.join(process.cwd(), 'assets', 'audio', 'movies', `${newId}.opus`);
 
-            const ffmpegBin = (process.platform === 'win32')
-                ? path.join(process.cwd(), 'node_modules', 'ffmpeg-static', 'ffmpeg.exe')
-                : 'ffmpeg';
+            const ffmpegBin = resolveFfmpegBinary() || 'ffmpeg';
 
             await new Promise((resolve, reject) => {
                 execFile(ffmpegBin, ['-y', '-i', tempInput, '-c:a', 'libopus', '-b:a', '48k', targetOpus], (err) => {

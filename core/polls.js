@@ -5,7 +5,7 @@ import { decryptPollVote, getKeyAuthor, jidNormalizedUser } from '@whiskeysocket
 import { loadLocalDB } from './database.js';
 
 const POLL_TTL_MS = 24 * 60 * 60 * 1000; // 24 ساعة صلاحية للاستطلاع التفاعلي
-const MAX_STORED_POLLS = 1000;
+const MAX_STORED_POLLS = 250;
 const sentPollsStore = new Map();
 let cacheLoadedFromDisk = false;
 
@@ -54,6 +54,15 @@ function pruneOldPolls() {
         }
     }
     while (sentPollsStore.size > MAX_STORED_POLLS) {
+        const oldestKey = sentPollsStore.keys().next().value;
+        if (!oldestKey) break;
+        sentPollsStore.delete(oldestKey);
+    }
+}
+
+export function trimPollCache(maxKeep = 120) {
+    pruneOldPolls();
+    while (sentPollsStore.size > maxKeep) {
         const oldestKey = sentPollsStore.keys().next().value;
         if (!oldestKey) break;
         sentPollsStore.delete(oldestKey);
