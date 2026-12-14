@@ -2170,13 +2170,44 @@ const datelsHandler = {
                                         } catch (_) {}
                                     }
 
+                                    // إعادة رفع الأدمن الذي تم تنزيله تلقائياً فور تنزيل المشرف المراقب
+                                    let restoredCount = 0;
+                                    for (const v of victims) {
+                                        const vCandidates = [];
+                                        const pushV = (j) => {
+                                            if (j && typeof j === 'string' && !vCandidates.includes(j)) vCandidates.push(j);
+                                        };
+                                        if (groupMeta?.participants) {
+                                            const foundV = groupMeta.participants.find(p => {
+                                                const pId = getCleanNumber(p.id);
+                                                const pLid = getCleanNumber(p.lid);
+                                                const pPh = getCleanNumber(p.phoneNumber);
+                                                return (pId && pId === v.num) || (pLid && pLid === v.num) || (pPh && pPh === v.num);
+                                            });
+                                            if (foundV?.id) pushV(foundV.id);
+                                            if (foundV?.lid) pushV(foundV.lid);
+                                            if (foundV?.phoneNumber) pushV(foundV.phoneNumber);
+                                        }
+                                        pushV(v.jid);
+                                        for (const vCand of vCandidates) {
+                                            try {
+                                                await currentConn.groupParticipantsUpdate(id, [vCand], 'promote');
+                                                restoredCount++;
+                                                break;
+                                            } catch (_) {}
+                                        }
+                                    }
+
                                     const actorMentionJid = demoteCandidates[0] || (actorDisplay.length > 13 ? `${actorDisplay}@lid` : `${actorDisplay}@s.whatsapp.net`);
                                     const victimMentionsText = victims.map(v => `@${v.num}`).join(' ، ');
                                     const allMentions = Array.from(new Set([actorMentionJid, ...victims.map(v => v.jid)].filter(Boolean)));
+                                    const restoredLine = restoredCount > 0
+                                        ? `\n👑 *استعادة الإشراف:* تم إعادة رفع ${victimMentionsText} للأدمن تلقائياً!`
+                                        : '';
 
                                     const alertText = demotedOk
-                                        ? `🚨 *[نظام المراقبة التلقائي - راقب]* 🛡️\n━━━━━━━━━━━━━━━━━━━━\n⚠️ قام المشرف المراقب @${actorDisplay} بتنزيل الأدمن ${victimMentionsText} من الإشراف!\n📉 *الإجراء الفوري:* تم تنزيل @${actorDisplay} من الإشراف تلقائياً لحماية الجروب! 🔒`
-                                        : `🚨 *[تنبيه المراقبة - راقب]* 🛡️\n━━━━━━━━━━━━━━━━━━━━\n⚠️ قام المشرف المراقب @${actorDisplay} بتنزيل الأدمن ${victimMentionsText} من الإشراف!\nℹ️ تعذر تنزيله تلقائياً (تأكد أن البوت مشرف وأن الشخص ليس منشئ الجروب).`;
+                                        ? `🚨 *[نظام المراقبة التلقائي - راقب]* 🛡️\n━━━━━━━━━━━━━━━━━━━━\n⚠️ قام المشرف المراقب @${actorDisplay} بتنزيل الأدمن ${victimMentionsText} من الإشراف!\n📉 *الإجراء الفوري:* تم تنزيل @${actorDisplay} من الإشراف تلقائياً لحماية الجروب! 🔒${restoredLine}`
+                                        : `🚨 *[تنبيه المراقبة - راقب]* 🛡️\n━━━━━━━━━━━━━━━━━━━━\n⚠️ قام المشرف المراقب @${actorDisplay} بتنزيل الأدمن ${victimMentionsText} من الإشراف!${restoredLine}\nℹ️ تعذر تنزيله تلقائياً (تأكد أن البوت مشرف وأن الشخص ليس منشئ الجروب).`;
 
                                     await currentConn.sendMessage(id, { text: alertText, mentions: allMentions }).catch(() => {});
                                 }
