@@ -3,7 +3,24 @@ import path from 'path';
 import os from 'os';
 import crypto from 'crypto';
 import { spawn } from 'child_process';
+import { createRequire } from 'module';
 import webp from 'node-webpmux';
+
+let _stickerFfmpegBinCache = null;
+function getStickerFfmpegBin() {
+    if (_stickerFfmpegBinCache) return _stickerFfmpegBinCache;
+    try {
+        const req = createRequire(import.meta.url);
+        const installer = req('@ffmpeg-installer/ffmpeg');
+        if (installer?.path && fs.existsSync(installer.path)) {
+            try { fs.chmodSync(installer.path, 0o755); } catch (_) {}
+            _stickerFfmpegBinCache = installer.path;
+            return _stickerFfmpegBinCache;
+        }
+    } catch (_) {}
+    _stickerFfmpegBinCache = 'ffmpeg';
+    return _stickerFfmpegBinCache;
+}
 import { 
     downloadContentFromMessage, 
     downloadMediaMessage, 
@@ -93,7 +110,7 @@ export function convertImageToWebp(imgBuffer) {
 
         try {
             fs.writeFileSync(tmpInput, imgBuffer);
-            const ff = spawn('ffmpeg', [
+            const ff = spawn(getStickerFfmpegBin(), [
                 '-y',
                 '-threads', '1',
                 '-i', tmpInput,
@@ -141,7 +158,7 @@ export function convertImageToWebp(imgBuffer) {
 function probeVideoFileDuration(filePath) {
     return new Promise((resolve) => {
         try {
-            const ff = spawn('ffmpeg', ['-i', filePath]);
+            const ff = spawn(getStickerFfmpegBin(), ['-i', filePath]);
             let stderr = '';
             const timer = setTimeout(() => {
                 try { ff.kill('SIGKILL'); } catch (_) {}
@@ -187,7 +204,7 @@ function runFfmpegVideoToWebp(tmpInput, tmpOutput, { size, fps, quality, maxSeco
                 tmpOutput
             );
 
-            const ff = spawn('ffmpeg', args);
+            const ff = spawn(getStickerFfmpegBin(), args);
             ff.on('close', (code) => {
                 if (code === 0 && fs.existsSync(tmpOutput)) {
                     try {
@@ -322,7 +339,7 @@ export function convertVideoToAudio(vidBuffer, options = {}) {
                 tmpOutput
             );
 
-            const ff = spawn('ffmpeg', args);
+            const ff = spawn(getStickerFfmpegBin(), args);
 
             ff.on('close', (code) => {
                 try { if (fs.existsSync(tmpInput)) fs.unlinkSync(tmpInput); } catch (_) {}

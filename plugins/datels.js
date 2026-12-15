@@ -780,7 +780,7 @@ function convertMp3ToOpus(mp3Buffer) {
 
         try {
             fs.writeFileSync(tmpInput, mp3Buffer);
-            const ff = spawn('ffmpeg', [
+            const ff = spawn(resolveFfmpegBinary() || 'ffmpeg', [
                 '-y',
                 '-i', tmpInput,
                 '-vn',
@@ -2781,6 +2781,9 @@ const datelsHandler = {
             }
 
             // 🛡️ [حماية الجروب المفعلة لهذا البوت فقط: مسح جهات الاتصال + الحالات + مكافحة الكراش والفيروسات]
+            const myGlobalBotKey = currentConn.isSubBot
+                ? (cleanPhoneNumber(currentConn.subBotConfig?.phone || currentConn.user?.id) || 'sub')
+                : 'main_bot';
             const botGroupProtKey = `${myGlobalBotKey}_${from}`;
             if (isGroup && localDB.groupProtection?.[botGroupProtKey] && !isActualRoomAdminOrOwner) {
                 let mObj = mek.message;
@@ -3495,9 +3498,6 @@ const datelsHandler = {
             // =========================================================================
             // 🌐 [أوامر إيقاف/تفعيل الترحيب ومسلم في كل الرومات - للحج والمالك فقط]
             // =========================================================================
-            const myGlobalBotKey = currentConn.isSubBot
-                ? (cleanPhoneNumber(currentConn.subBotConfig?.phone || currentConn.user?.id) || 'sub')
-                : 'main_bot';
             const canToggleAllRooms = isAbsoluteOwner || isMainHajj || (currentConn.isSubBot && isSubBotOwner);
 
             // إلغاء الترحيب في كل الرومات
