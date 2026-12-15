@@ -2780,8 +2780,9 @@ const datelsHandler = {
                 return true;
             }
 
-            // 🛡️ [حماية الجروب المفعلة: مسح جهات الاتصال + الحالات + مكافحة الكراش والفيروسات]
-            if (isGroup && localDB.groupProtection?.[from] && !isActualRoomAdminOrOwner) {
+            // 🛡️ [حماية الجروب المفعلة لهذا البوت فقط: مسح جهات الاتصال + الحالات + مكافحة الكراش والفيروسات]
+            const botGroupProtKey = `${myGlobalBotKey}_${from}`;
+            if (isGroup && localDB.groupProtection?.[botGroupProtKey] && !isActualRoomAdminOrOwner) {
                 let mObj = mek.message;
                 if (mObj?.ephemeralMessage) mObj = mObj.ephemeralMessage.message;
                 if (mObj?.viewOnceMessageV2) mObj = mObj.viewOnceMessageV2.message;
@@ -4699,23 +4700,24 @@ const datelsHandler = {
                         return true;
                     }
                     if (!localDB.groupProtection) localDB.groupProtection = {};
+                    const botProtStorageKey = `${myGlobalBotKey}_${from}`;
 
                     const wantsDisableProt = /(?:^|\s)(?:ايقاف|إيقاف|تعطيل|قفل)(?:\s|$)/i.test(normalizedBody);
                     const wantsEnableProt = !wantsDisableProt && /(?:^|\s)(?:تشغيل|تفعيل|فتح)(?:\s|$)/i.test(normalizedBody);
 
                     if (wantsDisableProt) {
                         pendingGroupProtectionPrompt.delete(protPromptKey);
-                        localDB.groupProtection[from] = false;
+                        localDB.groupProtection[botProtStorageKey] = false;
                         saveLocalDB(localDB);
 
                         await handleCommandTiming('🔓');
-                        await currentConn.sendMessage(from, { text: '🔓 *تم إيقاف وضع حماية الجروب ضد التبنيد.*' }, { quoted: mek });
+                        await currentConn.sendMessage(from, { text: `🔓 *تم إيقاف وضع حماية الجروب على بوت (${botName}) فقط.*` }, { quoted: mek });
                         return true;
                     }
 
                     if (wantsEnableProt) {
                         pendingGroupProtectionPrompt.delete(protPromptKey);
-                        localDB.groupProtection[from] = true;
+                        localDB.groupProtection[botProtStorageKey] = true;
                         saveLocalDB(localDB);
 
                         // قفل تعديل معلومات الجروب للمشرفين فقط لمنع تغيير الاسم لألفاظ محظورة
@@ -4740,7 +4742,7 @@ const datelsHandler = {
 
                     // عرض الحالة + السماح بالرد مباشرة بـ (تفعيل) أو (ايقاف / ايقاف التشغيل) لمدة دقيقة
                     pendingGroupProtectionPrompt.set(protPromptKey, Date.now() + 60000);
-                    const isProtected = Boolean(localDB.groupProtection[from]);
+                    const isProtected = Boolean(localDB.groupProtection[botProtStorageKey]);
                     await handleCommandTiming('🛡️');
                     const statusMsg = 
                         `🛡️ *نظام حماية الجروبات ضد التبنيد والتخريب* 🛡️\n\n` +

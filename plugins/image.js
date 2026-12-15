@@ -4,6 +4,52 @@ import axios from 'axios';
 // ⏱️ دالة تأخير بسيطة
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+// 🔀 سجل خفيف لمنع تكرار نفس الصورة عند طلب نفس الشخصية أو الكلمة أكثر من مرة
+const recentSentImagesByQuery = new Map();
+const MAX_TRACKED_IMAGE_QUERIES = 120;
+const MAX_SENT_URLS_PER_QUERY = 35;
+
+function shuffleArray(arr) {
+    const copy = [...arr];
+    for (let i = copy.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [copy[i], copy[j]] = [copy[j], copy[i]];
+    }
+    return copy;
+}
+
+function getUnseenShuffledUrls(queryKey, rawUrls) {
+    const unique = Array.from(new Set((rawUrls || []).filter(u => typeof u === 'string' && u.startsWith('http'))));
+    if (unique.length === 0) return [];
+    let sentSet = recentSentImagesByQuery.get(queryKey);
+    if (!sentSet) {
+        sentSet = new Set();
+        recentSentImagesByQuery.set(queryKey, sentSet);
+        while (recentSentImagesByQuery.size > MAX_TRACKED_IMAGE_QUERIES) {
+            recentSentImagesByQuery.delete(recentSentImagesByQuery.keys().next().value);
+        }
+    }
+    let fresh = unique.filter(u => !sentSet.has(u));
+    if (fresh.length === 0) {
+        sentSet.clear();
+        fresh = unique;
+    }
+    return shuffleArray(fresh);
+}
+
+function markImageUrlSent(queryKey, url) {
+    if (!queryKey || !url) return;
+    let sentSet = recentSentImagesByQuery.get(queryKey);
+    if (!sentSet) {
+        sentSet = new Set();
+        recentSentImagesByQuery.set(queryKey, sentSet);
+    }
+    sentSet.add(url);
+    while (sentSet.size > MAX_SENT_URLS_PER_QUERY) {
+        sentSet.delete(sentSet.values().next().value);
+    }
+}
+
 /**
  * فحص وتأكيد صحة بافر الصورة من الهيدر الثنائي (JPEG / PNG / WebP)
  * يمنع نهائياً إرسال أي ملفات تالفة أو نصوص أخطاء HTML إلى واتساب
@@ -356,43 +402,117 @@ async function downloadImageBuffer(url) {
 }
 
 /**
- * جلب روابط الصور بأعلى دقة عالمية وتطابق تام عبر كافة المحركات العالمية بالتتابع
+ * محرك بنترست (Pinterest): جلب صور عالية الجودة ومتنوعة من Pinterest (i.pinimg.com)
+ */
+async function searchPinterestImages(query) {
+    const urls = [];
+    const seen = new Set();
+    const pushPinUrl = (rawUrl) => {
+        if (!rawUrl || typeof rawUrl !== 'string') return;
+        let u = rawUrl.replace(/\\u002F/gi, '/').replace(/\\\//g, '/').trim();
+        if (!u.startsWith('http') || u.includes('.svg') || u.includes('.ico')) return;
+        // ترقية المصغرات في بنترست لجودة أعلى 736x
+        u = u.replace(/\/(?:236x|474x|170x)\//i, '/736x/');
+        if (!seen.has(u)) {
+            seen.add(u);
+            urls.push(u);
+        }
+    };
+
+    // 1. البحث المباشر في صفحة بنترست
+    try {
+        const pinUrl = `https://www.pinterest.com/search/pins/?q=${encodeURIComponent(query)}&rs=typed`;
+        const res = await axios.get(pinUrl, {
+            headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                'Accept-Language': 'en-US,en;q=0.9,ar;q=0.8'
+            },
+            timeout: 5500
+        });
+        const html = typeof res.data === 'string' ? res.data : JSON.stringify(res.data || '');
+        const pinRegex = /https?:\/\/i\.pinimg\.com\/(?:originals|736x|564x|474x|236x)\/[a-zA-Z0-9/_-]+\.(?:jpg|jpeg|png|webp)/gi;
+        let m;
+        while ((m = pinRegex.exec(html)) !== null) {
+            pushPinUrl(m[0]);
+        }
+    } catch (_) {}
+
+    // 2. جلب صور بنترست عبر Google/Bing (site:pinterest.com) لضمان تنوع هائل حتى لو IP السيرفر محظور من Pinterest
+    if (urls.length < 10) {
+        try {
+            const [gPin, bPin] = await Promise.all([
+                searchGoogleImages(`site:pinterest.com ${query}`),
+                searchBingImages(`site:pinterest.com ${query}`)
+            ]);
+            for (const u of [...gPin, ...bPin]) {
+                pushPinUrl(u);
+            }
+        } catch (_) {}
+    }
+
+    return urls;
+}
+
+/**
+ * جلب روابط الصور من جوجل وبنترست أولاً (مع بدائل عالمية عند الحاجة) لتوفير تنوع عشوائي كبير
  */
 async function fetchWorldwideImageUrls(cleanQuery) {
     const englishQuery = await translateToEnglish(cleanQuery);
     const hasEnglish = englishQuery && englishQuery.toLowerCase() !== cleanQuery.toLowerCase();
 
-    // قائمة الكلمات للبحث: العربية الأصلية، ثم الإنجليزية العالمية إن اختلفت
     const queryList = [cleanQuery];
     if (hasEnglish) queryList.push(englishQuery);
 
+    const combined = [];
+    const seen = new Set();
+    const addUrls = (list) => {
+        for (const u of (list || [])) {
+            if (u && typeof u === 'string' && u.startsWith('http') && !seen.has(u)) {
+                seen.add(u);
+                combined.push(u);
+            }
+        }
+    };
+
     for (const q of queryList) {
-        // الخطوة 1: البحث عبر Bing و Yahoo بالتوازي (الأعلى دقة وسرعة وجودة)
-        const [bingUrls, yahooUrls] = await Promise.all([
-            searchBingImages(q),
-            searchYahooImages(q)
+        // الأولوية القصوى: جوجل + بنترست بالتوازي
+        const [googleUrls, pinterestUrls] = await Promise.all([
+            searchGoogleImages(q),
+            searchPinterestImages(q)
         ]);
-        const firstPool = [...bingUrls, ...yahooUrls];
-        if (firstPool.length > 0) return firstPool;
+        addUrls(pinterestUrls);
+        addUrls(googleUrls);
 
-        // الخطوة 2: البحث عبر DuckDuckGo و Google بالتوازي
-        const [ddgUrls, googleUrls] = await Promise.all([
-            searchDuckDuckGoImages(q),
-            searchGoogleImages(q)
-        ]);
-        const secondPool = [...ddgUrls, ...googleUrls];
-        if (secondPool.length > 0) return secondPool;
+        // لو النتائج قليلة (< 12)، نكمل التنوع من Bing و Yahoo بالتوازي
+        if (combined.length < 12) {
+            const [bingUrls, yahooUrls] = await Promise.all([
+                searchBingImages(q),
+                searchYahooImages(q)
+            ]);
+            addUrls(bingUrls);
+            addUrls(yahooUrls);
+        }
 
-        // الخطوة 3: المحاولة الأخيرة العالمية عبر Yandex و Wikimedia
-        const [yandexUrls, wikiUrls] = await Promise.all([
-            searchYandexImages(q),
-            searchWikimediaImages(q)
-        ]);
-        const thirdPool = [...yandexUrls, ...wikiUrls];
-        if (thirdPool.length > 0) return thirdPool;
+        if (combined.length >= 16) break;
     }
 
-    return [];
+    // بديل طوارئ لو لم نجد نتائج كافية
+    if (combined.length === 0) {
+        for (const q of queryList) {
+            const [ddgUrls, yandexUrls, wikiUrls] = await Promise.all([
+                searchDuckDuckGoImages(q),
+                searchYandexImages(q),
+                searchWikimediaImages(q)
+            ]);
+            addUrls(ddgUrls);
+            addUrls(yandexUrls);
+            addUrls(wikiUrls);
+            if (combined.length > 0) break;
+        }
+    }
+
+    return combined;
 }
 
 /**
@@ -559,14 +679,18 @@ export async function handleImageCommand(mek, currentConn, rawBody) {
         try { await currentConn.sendMessage(from, { react: { text: '🔍', key: mek.key } }); } catch (_) {}
 
         const urls = await fetchWorldwideImageUrls(query);
+        const queryKey = normalizeArabic(query) || query.toLowerCase().trim();
+        const candidateUrls = getUnseenShuffledUrls(queryKey, urls);
 
         let downloadedBuffer = null;
 
-        if (urls && urls.length > 0) {
-            // فحص وتحميل الصور بالترتيب الأصلي لأعلى نتائج تطابقاً
-            for (let i = 0; i < Math.min(8, urls.length); i++) {
-                downloadedBuffer = await downloadImageBuffer(urls[i]);
+        if (candidateUrls.length > 0) {
+            // اختيار عشوائي من نتائج جوجل وبنترست بدون تكرار نفس الصورة لنفس الكلمة
+            for (let i = 0; i < Math.min(10, candidateUrls.length); i++) {
+                const chosenUrl = candidateUrls[i];
+                downloadedBuffer = await downloadImageBuffer(chosenUrl);
                 if (downloadedBuffer && isValidImage(downloadedBuffer)) {
+                    markImageUrlSent(queryKey, chosenUrl);
                     break;
                 }
             }

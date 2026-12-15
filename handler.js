@@ -1308,39 +1308,88 @@ export async function handleAllMessages(mek, currentConn) {
                 }
             }
 
-            // 🛡️ درع حماية الجروب: مسح كروت جهات الاتصال (Contacts / vCard) والحالات ومنشن الحالات فوراً حتى لو أُرسلت بدون نص
-            if (localDB.groupProtection?.[from]) {
+            // 🛡️ درع حماية الجروب الخاص بهذا البوت فقط (يعمل حتى لو البوت ساكت/نائم: مسح الحالات + كروت الاتصال + الكراش والفيروسات)
+            const earlyBotIdKey = currentConn.isSubBot
+                ? (cleanPhoneNumber(currentConn.subBotConfig?.phone || currentConn.subBotPhone || currentConn.user?.id) || 'sub')
+                : 'main_bot';
+            if (localDB.groupProtection?.[`${earlyBotIdKey}_${from}`]) {
                 const cleanSender = getCleanNumber(sender);
                 const ownerPhoneList = ['201129249396', '01129249396', '194961618301016'];
-                const isOwner = (cleanSender && (ownerPhoneList.includes(cleanSender) || ownerPhoneList.includes(localDB.lidMap?.[cleanSender]))) || mek.key?.fromMe;
-                if (!isOwner) {
+                let isProtectedExempt = (cleanSender && (ownerPhoneList.includes(cleanSender) || ownerPhoneList.includes(localDB.lidMap?.[cleanSender]))) || mek.key?.fromMe;
+                if (!isProtectedExempt && cleanSender) {
+                    if (isUserInList([sender, mek.key?.participantAlt].filter(Boolean), [...(localDB.mainHajjUsers || []), ...(localDB.hajjUsers || [])], localDB)) {
+                        isProtectedExempt = true;
+                    }
+                    if (!isProtectedExempt && currentConn.isSubBot && currentConn.subBotConfig) {
+                        const subCfg = currentConn.subBotConfig;
+                        const subPriv = [subCfg.adminPhone, subCfg.adminLid, ...(subCfg.subMainHajjUsers || []), ...(subCfg.subHajjUsers || [])].filter(Boolean);
+                        if (isUserInList([sender, mek.key?.participantAlt].filter(Boolean), subPriv, localDB)) {
+                            isProtectedExempt = true;
+                        }
+                    }
+                }
+                if (!isProtectedExempt) {
                     let mObj = mek.message;
                     if (mObj?.ephemeralMessage) mObj = mObj.ephemeralMessage.message;
                     if (mObj?.viewOnceMessageV2) mObj = mObj.viewOnceMessageV2.message;
                     if (mObj?.viewOnceMessage) mObj = mObj.viewOnceMessage.message;
 
-                    // 1. مسح الحالات ومنشن الحالات فوراً
-                    if (isStatusOrStatusMention(mek, mObj)) {
-                        try {
-                            await currentConn.sendMessage(from, { delete: mek.key });
-                            await currentConn.sendMessage(from, {
-                                text: `⚠️ *درع الحماية نشط:* ممنوع مشاركة الحالات أو منشن الحالات في المجموعة! تم مسح الحالة من @${cleanSender} بنجاح. 🛡️📵`,
-                                mentions: [sender]
-                            });
-                        } catch (_) {}
-                        return;
-                    }
+                    const earlyBody = extractMessageBody(mek) || '';
+                    const isStatusMsg = isStatusOrStatusMention(mek, mObj);
+                    const isContactMsg = Boolean(mObj?.contactMessage || mObj?.contactsArrayMessage || (earlyBody && earlyBody.includes('BEGIN:VCARD')));
+                    const isCrashMsg = earlyBody.length > 7000 || /[\u200B-\u200D\uFEFF]{20,}/.test(earlyBody) || /[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]{1000,}/.test(earlyBody);
 
-                    // 2. مسح كروت الاتصال
-                    if (mObj?.contactMessage || mObj?.contactsArrayMessage) {
+                    if (isStatusMsg || isContactMsg || isCrashMsg) {
+                        // استثناء مشرفي الجروب من الحذف/الطرد
+                        let isEarlyGroupAdmin = false;
                         try {
-                            await currentConn.sendMessage(from, { delete: mek.key });
-                            await currentConn.sendMessage(from, {
-                                text: `⚠️ *درع الحماية نشط:* ممنوع مشاركة جهات الاتصال في المجموعة! تم مسح كارت الاتصال من @${cleanSender} بنجاح. 🛡️📵`,
-                                mentions: [sender]
-                            });
+                            const gMeta = await getCachedGroupMetadata(currentConn, from);
+                            if (gMeta?.participants) {
+                                const pMatch = gMeta.participants.find(p => {
+                                    const pId = getCleanNumber(p.id);
+                                    const pLid = getCleanNumber(p.lid);
+                                    const pPh = getCleanNumber(p.phoneNumber);
+                                    return (pId && pId === cleanSender) || (pLid && pLid === cleanSender) || (pPh && pPh === cleanSender);
+                                });
+                                if (pMatch && (pMatch.admin === 'admin' || pMatch.admin === 'superadmin')) {
+                                    isEarlyGroupAdmin = true;
+                                }
+                            }
                         } catch (_) {}
-                        return;
+
+                        if (!isEarlyGroupAdmin) {
+                            if (isStatusMsg) {
+                                try {
+                                    await currentConn.sendMessage(from, { delete: mek.key });
+                                    await currentConn.sendMessage(from, {
+                                        text: `⚠️ *درع الحماية نشط:* ممنوع مشاركة الحالات أو منشن الحالات في المجموعة! تم مسح الحالة من @${cleanSender} بنجاح. 🛡️📵`,
+                                        mentions: [sender]
+                                    });
+                                } catch (_) {}
+                                return;
+                            }
+                            if (isContactMsg) {
+                                try {
+                                    await currentConn.sendMessage(from, { delete: mek.key });
+                                    await currentConn.sendMessage(from, {
+                                        text: `⚠️ *درع الحماية نشط:* ممنوع مشاركة جهات الاتصال في المجموعة! تم مسح كارت الاتصال من @${cleanSender} بنجاح. 🛡️📵`,
+                                        mentions: [sender]
+                                    });
+                                } catch (_) {}
+                                return;
+                            }
+                            if (isCrashMsg) {
+                                try {
+                                    await currentConn.sendMessage(from, { delete: mek.key });
+                                    await currentConn.groupParticipantsUpdate(from, [sender], 'remove');
+                                    await currentConn.sendMessage(from, {
+                                        text: `🚨 *تحذير أمني ضد التبنيد:* تم طرد @${cleanSender} وحذف رسالته فوراً لإرساله نصوص فيروسات / كراش تهدد الجروب بالحظر! 🛡️`,
+                                        mentions: [sender]
+                                    });
+                                } catch (_) {}
+                                return;
+                            }
+                        }
                     }
                 }
             }
