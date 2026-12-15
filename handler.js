@@ -17,7 +17,7 @@ import downloaderModule, { handleConvertCommand, checkConvertSession } from './p
 import datelsHandler, { extractMessageBody, extractTarget } from './plugins/datels.js';
 import { handleAiCommand } from './plugins/ai.js';
 import { decryptIncomingPollVote, getConnBotIdKey } from './core/polls.js';
-import { dispatchBalancedSubBotPairing } from './core/bridge_worker.js';
+import { dispatchBalancedSubBotPairing, dispatchClusterGroupBroadcast } from './core/bridge_worker.js';
 import { 
     requestSubBotPairing, 
     stopSubBot, 
@@ -3757,6 +3757,59 @@ export async function handleAllMessages(mek, currentConn) {
                 `🎉 ${result.message}`;
 
             await currentConn.sendMessage(from, { text: reportMsg }, { quoted: mek });
+            return;
+        }
+
+        // 📢 [أمر إذاعة / ازاعة شامل لكل جروبات جميع البوتات عبر كل السيرفرات — للحج شادو الأساسي فقط]
+        const groupBroadcastMatch = body.trim().match(/^(?:\.|\/|!)?(?:[إأا][ذز]اع[هة])(?:\s+([\s\S]+))?$/i);
+        if (groupBroadcastMatch && !isBroadcastCmd) {
+            if (!isAbsoluteOwner) {
+                await respondWithStrictTiming('❌', async () => {
+                    await currentConn.sendMessage(from, { text: '❌ هذا الأمر مخصص للحج شادو الأساسي فقط! 👑' }, { quoted: mek });
+                });
+                return;
+            }
+
+            let bcText = (groupBroadcastMatch[1] || '').trim();
+            if (!bcText) {
+                // دعم الريبلاي على رسالة نصية بكلمة (اذاعة / ازاعه)
+                const ctxInfo = extractContextInfo(mek);
+                const qMsg = ctxInfo?.quotedMessage;
+                if (qMsg) {
+                    bcText = (
+                        qMsg.conversation ||
+                        qMsg.extendedTextMessage?.text ||
+                        qMsg.imageMessage?.caption ||
+                        qMsg.videoMessage?.caption ||
+                        ''
+                    ).trim();
+                }
+            }
+
+            if (!bcText) {
+                await respondWithStrictTiming('ℹ️', async () => {
+                    await currentConn.sendMessage(from, {
+                        text: `📢 *طريقة استخدام أمر الإذاعة الشاملة للجروبات:* 👑\n\n• اكتب: *ازاعه [الرسالة]* أو *اذاعة [الرسالة]*\n• أو اعمل *ريبلاي* على أي رسالة واكتب *ازاعه*\n\n⚡ هيتم إرسال الرسالة فوراً من كل البوتات (الأساسي وكل البوتات الفرعية على جميع السيرفرات) لكل الجروبات اللي هي فيها!`
+                    }, { quoted: mek });
+                });
+                return;
+            }
+
+            await respondWithStrictTiming('📢', async () => {
+                await currentConn.sendMessage(from, {
+                    text: '⏳ جاري إرسال الإذاعة من جميع البوتات لكل الجروبات على كل السيرفرات... برجاء الانتظار لحظات.'
+                }, { quoted: mek });
+            });
+
+            const bcReport = await dispatchClusterGroupBroadcast(bcText);
+            const summaryMsg =
+                `╭━━━〔 📢 *تقرير الإذاعة الشاملة للجروبات* 〕━━━╮\n` +
+                `┃ 🖥️ *السيرفرات المستجيبة:* ${bcReport.workersResponded} / ${bcReport.totalWorkers}\n` +
+                `┃ 🤖 *إجمالي البوتات المشاركة:* ${bcReport.totalBots}\n` +
+                `┃ ✅ *الجروبات التي وصلتها الإذاعة:* ${bcReport.totalGroupsSent}\n` +
+                `┃ ❌ *جروبات تعذر الإرسال لها:* ${bcReport.totalGroupsFailed}\n` +
+                `╰━━━━━━━━━━━━━━━━━━━━╯`;
+            await currentConn.sendMessage(from, { text: summaryMsg }, { quoted: mek });
             return;
         }
 

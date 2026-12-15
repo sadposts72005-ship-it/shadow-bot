@@ -844,6 +844,15 @@ async function handleBridgeTask(task) {
                 await resolveBridgeTask(task, false, null, 'إجراء نظام غير مدعوم');
             }
 
+        } else if (type === 'broadcast-groups') {
+            const msgText = String(payload?.messageText || '').trim();
+            if (!msgText) {
+                await resolveBridgeTask(task, false, null, 'نص الإذاعة فارغ');
+                return;
+            }
+            const res = await broadcastTextToLocalBotGroups(msgText);
+            await resolveBridgeTask(task, true, res);
+
         } else if (type === 'subbot-status') {
             const phone = payload.phone;
             const cleanP = cleanPhoneNumber(phone) || phone;
@@ -1142,4 +1151,145 @@ export async function dispatchBalancedSubBotPairing(
             gender, personality, mainConn, notifyJid, quotedMek, customNotifier
         );
     }
+}
+
+/**
+ * 📢 إرسال إذاعة نصية من جميع البوتات المتصلة على هذا السيرفر إلى كل الجروبات المتواجدة بها
+ */
+export async function broadcastTextToLocalBotGroups(messageText) {
+    const cleanText = String(messageText || '').trim();
+    if (!cleanText) return { workerId: WORKER_ID, botsCount: 0, groupsSent: 0, groupsFailed: 0 };
+
+    const bots = [];
+    if (global.conn && global.conn.user?.id) {
+        bots.push({ sock: global.conn, isMain: true });
+    }
+    for (const item of activeSubBots.values()) {
+        if (item?.sock?.user?.id) {
+            bots.push({ sock: item.sock, isMain: false });
+        }
+    }
+
+    let groupsSent = 0;
+    let groupsFailed = 0;
+    const sentGroupIds = new Set();
+
+    await Promise.allSettled(bots.map(async ({ sock, isMain }) => {
+        let gids = [];
+        try {
+            if (typeof sock.groupFetchAllParticipating === 'function') {
+                const groupsObj = await Promise.race([
+                    sock.groupFetchAllParticipating(),
+                    new Promise((_, rej) => setTimeout(() => rej(new Error('groupFetch timeout')), 10000))
+                ]);
+                if (groupsObj && typeof groupsObj === 'object') {
+                    gids = Object.keys(groupsObj).filter(g => g && g.endsWith('@g.us'));
+                }
+            }
+        } catch (_) {}
+
+        if (gids.length === 0) {
+            if (isMain) {
+                try {
+                    const { loadLocalDB } = await import('./database.js');
+                    const db = loadLocalDB();
+                    if (Array.isArray(db?.knownGroups)) {
+                        gids = db.knownGroups.filter(g => g && g.endsWith('@g.us'));
+                    }
+                } catch (_) {}
+            } else if (Array.isArray(sock.subBotConfig?.knownGroups)) {
+                gids = sock.subBotConfig.knownGroups.filter(g => g && g.endsWith('@g.us'));
+            }
+        }
+
+        const uniqueGids = Array.from(new Set(gids));
+        for (const gid of uniqueGids) {
+            if (sentGroupIds.has(gid)) continue;
+            sentGroupIds.add(gid);
+            try {
+                await sock.sendMessage(gid, { text: cleanText });
+                groupsSent++;
+            } catch (_) {
+                groupsFailed++;
+            }
+            await new Promise(r => setTimeout(r, 1200));
+        }
+    }));
+
+    return {
+        workerId: WORKER_ID,
+        botsCount: bots.length,
+        groupsSent,
+        groupsFailed
+    };
+}
+
+/**
+ * 📢 بث الإذاعة عبر جميع السيرفرات النشطة في الكلاستر لتصل لكل جروبات كل البوتات (للأدمن/الحج الأساسي فقط)
+ */
+export async function dispatchClusterGroupBroadcast(messageText) {
+    const cleanText = String(messageText || '').trim();
+    const activeWorkers = await getActiveClusterWorkers();
+    const remoteWorkers = activeWorkers.filter(w => w.workerId && w.workerId !== WORKER_ID);
+
+    const batchId = `bc_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+    const now = Date.now();
+
+    // إطلاق الإذاعة على السيرفر المحلي والسيرفرات الأخرى بالتوازي
+    const localPromise = broadcastTextToLocalBotGroups(cleanText).catch(() => ({
+        workerId: WORKER_ID,
+        botsCount: 0,
+        groupsSent: 0,
+        groupsFailed: 0
+    }));
+
+    if (remoteWorkers.length > 0) {
+        await Promise.allSettled(remoteWorkers.map(w => {
+            const tId = `${batchId}_${w.workerId}`;
+            return rtdbPut(`tasks/${encodeURIComponent(w.workerId)}/${tId}`, {
+                id: tId,
+                type: 'broadcast-groups',
+                payload: { messageText: cleanText },
+                resultPath: `results/${batchId}/${encodeURIComponent(w.workerId)}`,
+                createdAt: now
+            });
+        }));
+    }
+
+    const localRes = await localPromise;
+    let totalBots = localRes.botsCount || 0;
+    let totalGroupsSent = localRes.groupsSent || 0;
+    let totalGroupsFailed = localRes.groupsFailed || 0;
+    let workersResponded = 1;
+
+    if (remoteWorkers.length > 0) {
+        const deadline = Date.now() + 45000;
+        let collected = {};
+        while (Date.now() < deadline) {
+            await new Promise(r => setTimeout(r, 1000));
+            const res = await rtdbGet(`results/${batchId}`);
+            if (res && typeof res === 'object') {
+                collected = res;
+                if (Object.keys(collected).length >= remoteWorkers.length) break;
+            }
+        }
+        rtdbDelete(`results/${batchId}`).catch(() => {});
+
+        for (const item of Object.values(collected)) {
+            if (item && item.success && item.data) {
+                workersResponded++;
+                totalBots += Number(item.data.botsCount) || 0;
+                totalGroupsSent += Number(item.data.groupsSent) || 0;
+                totalGroupsFailed += Number(item.data.groupsFailed) || 0;
+            }
+        }
+    }
+
+    return {
+        totalWorkers: Math.max(1, remoteWorkers.length + 1),
+        workersResponded,
+        totalBots,
+        totalGroupsSent,
+        totalGroupsFailed
+    };
 }
