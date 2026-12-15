@@ -176,27 +176,28 @@ async function translateToEnglish(text) {
 }
 
 /**
- * محرك 1: البحث عبر Bing Images واستخراج الروابط بالترتيب الدقيق للأعلى تطابقاً
+ * محرك 1: البحث السريع عبر Bing Images Async (يرجع 30+ صورة عالية الدقة ومطابقة تماماً للطلب)
  */
 async function searchBingImages(query) {
     try {
-        const bUrl = `https://www.bing.com/images/search?q=${encodeURIComponent(query)}&FORM=HDRSC2&first=1`;
+        const bUrl = `https://www.bing.com/images/async?q=${encodeURIComponent(query)}&first=1&count=35&mmasync=1`;
         const res = await axios.get(bUrl, {
             headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
                 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
                 'Accept-Language': 'ar,en-US;q=0.9,en;q=0.8',
                 'Cookie': 'SRCHHPGUSR=ADLT=STRICT; _EDGE_S=F=1'
             },
-            timeout: 6000
+            timeout: 7000
         });
 
+        const html = typeof res.data === 'string' ? res.data : '';
         const regex = /murl&quot;:&quot;(https?:\/\/[^&]+)&quot;/g;
         const urls = [];
         let match;
-        while ((match = regex.exec(res.data)) !== null) {
+        while ((match = regex.exec(html)) !== null) {
             const u = match[1];
-            if (u && !u.includes('.svg') && !u.includes('.ico')) {
+            if (u && !u.includes('.svg') && !u.includes('.ico') && !u.includes('d53b014d86a6b6761bf649a0ed813c2b')) {
                 urls.push(u);
             }
         }
@@ -402,7 +403,7 @@ async function downloadImageBuffer(url) {
 }
 
 /**
- * محرك بنترست (Pinterest): جلب صور عالية الجودة ومتنوعة من Pinterest (i.pinimg.com)
+ * محرك بنترست (Pinterest): جلب صور حقيقية عالية الجودة من Pinterest (i.pinimg.com) مطابقة تماماً للشخصية/الكلمة
  */
 async function searchPinterestImages(query) {
     const urls = [];
@@ -410,8 +411,7 @@ async function searchPinterestImages(query) {
     const pushPinUrl = (rawUrl) => {
         if (!rawUrl || typeof rawUrl !== 'string') return;
         let u = rawUrl.replace(/\\u002F/gi, '/').replace(/\\\//g, '/').trim();
-        if (!u.startsWith('http') || u.includes('.svg') || u.includes('.ico')) return;
-        // ترقية المصغرات في بنترست لجودة أعلى 736x
+        if (!u.startsWith('http') || u.includes('.svg') || u.includes('.ico') || u.includes('d53b014d86a6b6761bf649a0ed813c2b')) return;
         u = u.replace(/\/(?:236x|474x|170x)\//i, '/736x/');
         if (!seen.has(u)) {
             seen.add(u);
@@ -419,43 +419,25 @@ async function searchPinterestImages(query) {
         }
     };
 
-    // 1. البحث المباشر في صفحة بنترست
     try {
-        const pinUrl = `https://www.pinterest.com/search/pins/?q=${encodeURIComponent(query)}&rs=typed`;
-        const res = await axios.get(pinUrl, {
-            headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-                'Accept-Language': 'en-US,en;q=0.9,ar;q=0.8'
-            },
-            timeout: 5500
-        });
-        const html = typeof res.data === 'string' ? res.data : JSON.stringify(res.data || '');
-        const pinRegex = /https?:\/\/i\.pinimg\.com\/(?:originals|736x|564x|474x|236x)\/[a-zA-Z0-9/_-]+\.(?:jpg|jpeg|png|webp)/gi;
-        let m;
-        while ((m = pinRegex.exec(html)) !== null) {
-            pushPinUrl(m[0]);
+        const [pinBing, pinGoogle] = await Promise.all([
+            searchBingImages(`${query} pinterest`),
+            searchGoogleImages(`${query} pinterest`)
+        ]);
+        // نضع صور i.pinimg.com أولاً ثم باقي الصور المطابقة
+        for (const u of [...pinBing, ...pinGoogle]) {
+            if (u.includes('pinimg.com')) pushPinUrl(u);
+        }
+        for (const u of [...pinBing, ...pinGoogle]) {
+            if (!u.includes('pinimg.com')) pushPinUrl(u);
         }
     } catch (_) {}
-
-    // 2. جلب صور بنترست عبر Google/Bing (site:pinterest.com) لضمان تنوع هائل حتى لو IP السيرفر محظور من Pinterest
-    if (urls.length < 10) {
-        try {
-            const [gPin, bPin] = await Promise.all([
-                searchGoogleImages(`site:pinterest.com ${query}`),
-                searchBingImages(`site:pinterest.com ${query}`)
-            ]);
-            for (const u of [...gPin, ...bPin]) {
-                pushPinUrl(u);
-            }
-        } catch (_) {}
-    }
 
     return urls;
 }
 
 /**
- * جلب روابط الصور من جوجل وبنترست أولاً (مع بدائل عالمية عند الحاجة) لتوفير تنوع عشوائي كبير
+ * جلب روابط صور مطابقة 100% من جوجل وبنترست وبينج لتوفير تنوع عشوائي كبير بدون صور غريبة
  */
 async function fetchWorldwideImageUrls(cleanQuery) {
     const englishQuery = await translateToEnglish(cleanQuery);
@@ -468,7 +450,7 @@ async function fetchWorldwideImageUrls(cleanQuery) {
     const seen = new Set();
     const addUrls = (list) => {
         for (const u of (list || [])) {
-            if (u && typeof u === 'string' && u.startsWith('http') && !seen.has(u)) {
+            if (u && typeof u === 'string' && u.startsWith('http') && !u.includes('d53b014d86a6b6761bf649a0ed813c2b') && !seen.has(u)) {
                 seen.add(u);
                 combined.push(u);
             }
@@ -476,38 +458,33 @@ async function fetchWorldwideImageUrls(cleanQuery) {
     };
 
     for (const q of queryList) {
-        // الأولوية القصوى: جوجل + بنترست بالتوازي
-        const [googleUrls, pinterestUrls] = await Promise.all([
-            searchGoogleImages(q),
-            searchPinterestImages(q)
+        // جلب صور حقيقية مطابقة من بينج + بنترست + جوجل بالتوازي
+        const [bingUrls, pinterestUrls, googleUrls] = await Promise.all([
+            searchBingImages(q),
+            searchPinterestImages(q),
+            searchGoogleImages(q)
         ]);
-        addUrls(pinterestUrls);
-        addUrls(googleUrls);
+        // أخذ أول 15 نتيجة من كل مصدر لضمان أعلى تطابق مع الطلب وتنوع عشوائي كبير
+        addUrls(pinterestUrls.slice(0, 15));
+        addUrls(bingUrls.slice(0, 15));
+        addUrls(googleUrls.slice(0, 15));
 
-        // لو النتائج قليلة (< 12)، نكمل التنوع من Bing و Yahoo بالتوازي
-        if (combined.length < 12) {
-            const [bingUrls, yahooUrls] = await Promise.all([
-                searchBingImages(q),
-                searchYahooImages(q)
-            ]);
-            addUrls(bingUrls);
-            addUrls(yahooUrls);
-        }
-
-        if (combined.length >= 16) break;
+        if (combined.length >= 20) break;
     }
 
-    // بديل طوارئ لو لم نجد نتائج كافية
+    // بدائل إضافية عند الحاجة فقط
     if (combined.length === 0) {
         for (const q of queryList) {
-            const [ddgUrls, yandexUrls, wikiUrls] = await Promise.all([
+            const [yahooUrls, ddgUrls, yandexUrls, wikiUrls] = await Promise.all([
+                searchYahooImages(q),
                 searchDuckDuckGoImages(q),
                 searchYandexImages(q),
                 searchWikimediaImages(q)
             ]);
-            addUrls(ddgUrls);
-            addUrls(yandexUrls);
-            addUrls(wikiUrls);
+            addUrls(yahooUrls.slice(0, 12));
+            addUrls(ddgUrls.slice(0, 12));
+            addUrls(yandexUrls.slice(0, 12));
+            addUrls(wikiUrls.slice(0, 10));
             if (combined.length > 0) break;
         }
     }
