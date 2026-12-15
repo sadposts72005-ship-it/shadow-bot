@@ -367,18 +367,23 @@ async function syncSubBotLiveAndBackup(cleanP, cfgOverride = null, sessionDirOve
 
 async function markSubBotConnectedInRTDB(cleanP, cfgOverride = null, sessionDirOverride = null) {
     if (!cleanP) return;
-    await rtdbPut(`status/${cleanP}`, {
-        connected: true,
-        status: 'active',
-        workerId: WORKER_ID,
-        updatedAt: Date.now()
-    }).catch(() => {});
+    const isFirstBackupOnWorker = !lastCloudBackupAt.has(cleanP);
+    if (isFirstBackupOnWorker) {
+        await rtdbPut(`status/${cleanP}`, {
+            connected: true,
+            status: 'active',
+            workerId: WORKER_ID,
+            updatedAt: Date.now()
+        }).catch(() => {});
+    }
     await syncSubBotLiveAndBackup(cleanP, cfgOverride, sessionDirOverride, {
         backup: true,
-        forceBackup: true,
+        forceBackup: isFirstBackupOnWorker,
         isConnected: true
     });
-    await syncWorkerMetaNow();
+    if (isFirstBackupOnWorker) {
+        await syncWorkerMetaNow();
+    }
 }
 
 async function removeSubBotFromCloud(cleanP) {
@@ -569,7 +574,9 @@ function watchPairingStatus(cleanP) {
 
 async function handleBridgeTask(task) {
     const { id, type, payload = {} } = task;
-    console.log(`📥 [Bridge Worker: ${WORKER_ID}] مهمة واردة من الموقع: [${type}] (ID: ${id})`);
+    if (type !== 'get-subbots' && type !== 'subbot-status') {
+        console.log(`📥 [Bridge Worker: ${WORKER_ID}] مهمة واردة من الموقع: [${type}] (ID: ${id})`);
+    }
 
     try {
         if (type === 'relay-notify') {

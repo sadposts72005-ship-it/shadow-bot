@@ -66,7 +66,7 @@ export function loadLocalDB() {
         const dbTime = Number(db?.lastSavedAt) || 0;
         const backupTime = Number(backupDb?.lastSavedAt) || 0;
 
-        if (!db || backupTime > dbTime) {
+        if (!db || backupTime > (dbTime + 1000)) {
             db = backupDb;
             try {
                 fs.writeFileSync(activeDbPath, JSON.stringify(db, null, 2), 'utf-8');

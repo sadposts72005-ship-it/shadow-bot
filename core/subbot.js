@@ -134,6 +134,7 @@ export const activePairingSockets = new Map();
 const bootingPhones = new Set();
 const bootingStartedAt = new Map();
 const scheduledBootTimers = new Map();
+const lastGroupSyncAt = new Map();
 let lastInitSubBotsTime = 0;
 
 function markBootingPhone(cleanPhone) {
@@ -1229,11 +1230,14 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
             sock._ciphertextFailCount = 0;
             console.log(`🤖 [Sub-Bot] البوت الفرعي (${cfg.botName || cleanPhone}) متصل وشغال الآن! (+${cleanPhone})`);
             subBot401Attempts.delete(cleanPhone);
-            subBotFailures.delete(cleanPhone);
-
-            if (typeof global.gc === 'function') {
-                try { global.gc(); } catch (_) {}
-            }
+            // لا نصفر عداد الفشل إلا بعد استقرار الاتصال 30 ثانية لمنع دوامة إعادة الاتصال السريع عند كود 500
+            const openedAt = sock.connectedAt;
+            setTimeout(() => {
+                const live = activeSubBots.get(cleanPhone);
+                if (live?.sock === sock && sock.connectedAt === openedAt && sock.ws?.isOpen === true) {
+                    subBotFailures.delete(cleanPhone);
+                }
+            }, 30000);
 
             activeSubBots.set(cleanPhone, { sock, cfg, startTime: sock.connectedAt });
 
@@ -1254,27 +1258,34 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
                 try { global.onSubBotConnectedForBridge(cleanPhone, cfg, sessionDir); } catch (_) {}
             }
 
-            // 📡 مزامنة مجموعات البوت الفرعي فور اتصاله لضمان إرسال الأذان والأذكار بها
-            if (typeof sock.groupFetchAllParticipating === 'function') {
-                sock.groupFetchAllParticipating().then(participatingGroups => {
-                    if (participatingGroups && typeof participatingGroups === 'object') {
-                        const gids = Object.keys(participatingGroups).filter(g => g.endsWith('@g.us'));
-                        if (!sock.subBotConfig) sock.subBotConfig = cfg || {};
-                        sock.subBotConfig.knownGroups = gids;
-                        if (cfg) cfg.knownGroups = gids;
-                        try {
-                            const registry = loadSubBotsRegistry();
-                            if (registry[cleanPhone]) {
-                                registry[cleanPhone].knownGroups = gids;
-                                saveSubBotsRegistry(registry);
-                            }
-                            const cfgPath = path.join(sessionDir, 'config.json');
-                            if (fs.existsSync(cfgPath)) {
-                                fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), 'utf8');
-                            }
-                        } catch (_) {}
-                    }
-                }).catch(() => {});
+            // 📡 مزامنة مجموعات البوت الفرعي مرة واحدة كل 30 دقيقة كحد أقصى وبفاصل عشوائي لمنع ضغط الرام و CPU وكود 500
+            const prevSyncAt = lastGroupSyncAt.get(cleanPhone) || 0;
+            const hasKnownGroups = Array.isArray(cfg?.knownGroups) && cfg.knownGroups.length > 0;
+            if (typeof sock.groupFetchAllParticipating === 'function' && (!hasKnownGroups || (Date.now() - prevSyncAt) >= 30 * 60 * 1000)) {
+                lastGroupSyncAt.set(cleanPhone, Date.now());
+                const syncJitterMs = 8000 + Math.floor(Math.random() * 8000);
+                setTimeout(() => {
+                    if (activeSubBots.get(cleanPhone)?.sock !== sock || sock.ws?.isOpen !== true) return;
+                    sock.groupFetchAllParticipating().then(participatingGroups => {
+                        if (participatingGroups && typeof participatingGroups === 'object') {
+                            const gids = Object.keys(participatingGroups).filter(g => g.endsWith('@g.us'));
+                            if (!sock.subBotConfig) sock.subBotConfig = cfg || {};
+                            sock.subBotConfig.knownGroups = gids;
+                            if (cfg) cfg.knownGroups = gids;
+                            try {
+                                const registry = loadSubBotsRegistry();
+                                if (registry[cleanPhone]) {
+                                    registry[cleanPhone].knownGroups = gids;
+                                    saveSubBotsRegistry(registry);
+                                }
+                                const cfgPath = path.join(sessionDir, 'config.json');
+                                if (fs.existsSync(cfgPath)) {
+                                    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), 'utf8');
+                                }
+                            } catch (_) {}
+                        }
+                    }).catch(() => {});
+                }, syncJitterMs);
             }
 
             // تشغيل الأذكار والأذان تلقائياً على هذا البوت الفرعي فور اتصاله
@@ -1343,15 +1354,19 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
                 }
             }
 
-            // 4. إعادة تشغيل البوت للجلسات السليمة المسجلة بتأخير متدرج آمن
+            // 4. إعادة تشغيل البوت للجلسات السليمة المسجلة بتأخير متدرج آمن مع عشوائية لمنع تكدس اتصالات 500
             const isManuallyStopped = cfg.status === 'stopped' || cfg.status === 'banned';
             if (!isManuallyStopped) {
+                const jitterMs = Math.floor(Math.random() * 2500);
                 const delayMs = statusCode === 515
-                    ? 500
+                    ? 800
                     : (statusCode === 440
-                        ? 12000
-                        : Math.min(60000, Math.round(3000 * Math.pow(1.5, Math.min(failInfo.count - 1, 6)))));
-                console.log(`🔄 [Sub-Bot] إعادة تشغيل البوت الفرعي تلقائياً (+${cleanPhone}) (محاولة ${failInfo.count}, كود: ${statusCode}) بعد ${delayMs / 1000} ثوانٍ...`);
+                        ? 15000 + jitterMs
+                        : (statusCode === 500
+                            ? Math.min(60000, Math.round(5500 * Math.pow(1.6, Math.min(failInfo.count - 1, 5))) + jitterMs)
+                            : Math.min(60000, Math.round(3500 * Math.pow(1.5, Math.min(failInfo.count - 1, 6))) + jitterMs)));
+                const errHint = lastDisconnect?.error?.message ? ` (${String(lastDisconnect.error.message).slice(0, 60)})` : '';
+                console.log(`🔄 [Sub-Bot] إعادة تشغيل البوت الفرعي تلقائياً (+${cleanPhone}) (محاولة ${failInfo.count}, كود: ${statusCode}${errHint}) بعد ${(delayMs / 1000).toFixed(1)} ثوانٍ...`);
                 scheduleSubBotReconnect(cleanPhone, cfg, delayMs, mainConn);
             }
         }
