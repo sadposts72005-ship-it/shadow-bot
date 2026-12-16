@@ -37,6 +37,8 @@ const stopRequestsControl = {};
 const recentWelcomes = new Set();
 const recentWatchDemotes = new Set();
 const recentJoinRequesters = new Map(); // groupId -> Map<cleanId, timestamp>
+const recentGroupBadMsgs = global.__shadowGroupBadMsgs || new Map(); // groupId -> Array<{ key, kind, ts }>
+global.__shadowGroupBadMsgs = recentGroupBadMsgs;
 const pendingLastRequestRangePrompt = new Map(); // `${botKey}_${from}_${cleanSenderNum}` -> { startHour, startMin, endHour, endMin, startMeridiem, endMeridiem, expiresAt }
 const pendingGroupProtectionPrompt = new Map(); // `${botKey}_${from}_${cleanSenderNum}` -> expiresAt
 
@@ -2780,6 +2782,37 @@ const datelsHandler = {
                 return true;
             }
 
+            // 🧹 تسجيل رسائل الكراش وجهات الاتصال والحالات في الجروب (خفيف جداً) لتمكين أمر (تنضيف الروم) من مسحها لاحقاً
+            if (isGroup && mek?.key?.id && !mek.key.fromMe) {
+                try {
+                    let rawM = mek.message;
+                    if (rawM?.ephemeralMessage) rawM = rawM.ephemeralMessage.message;
+                    if (rawM?.viewOnceMessageV2) rawM = rawM.viewOnceMessageV2.message;
+                    if (rawM?.viewOnceMessage) rawM = rawM.viewOnceMessage.message;
+                    const isContactTrack = Boolean(rawM?.contactMessage || rawM?.contactsArrayMessage || (body && body.includes('BEGIN:VCARD')));
+                    const isCrashTrack = Boolean((body && body.length > 4500) || /[\u200B-\u200D\uFEFF]{15,}/.test(body || '') || /[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]{800,}/.test(body || ''));
+                    const isStatusTrack = isStatusOrStatusMention(mek, rawM);
+                    if (isContactTrack || isCrashTrack || isStatusTrack) {
+                        let arr = recentGroupBadMsgs.get(from);
+                        if (!arr) {
+                            arr = [];
+                            recentGroupBadMsgs.set(from, arr);
+                            while (recentGroupBadMsgs.size > 40) {
+                                recentGroupBadMsgs.delete(recentGroupBadMsgs.keys().next().value);
+                            }
+                        }
+                        if (!arr.some(item => item.key?.id === mek.key.id)) {
+                            arr.push({
+                                key: mek.key,
+                                kind: isCrashTrack ? 'crash' : (isContactTrack ? 'contact' : 'status'),
+                                ts: Date.now()
+                            });
+                            if (arr.length > 40) arr.shift();
+                        }
+                    }
+                } catch (_) {}
+            }
+
             // 🛡️ [حماية الجروب المفعلة لهذا البوت فقط: مسح جهات الاتصال + الحالات + مكافحة الكراش والفيروسات]
             const myGlobalBotKey = currentConn.isSubBot
                 ? (cleanPhoneNumber(currentConn.subBotConfig?.phone || currentConn.user?.id) || 'sub')
@@ -4752,6 +4785,74 @@ const datelsHandler = {
                         `• لإيقاف الحماية: *(حماية الجروب ايقاف)* أو *(حماية الجروب ايقاف التشغيل)* أو رد بـ *(ايقاف)* 🔓\n\n` +
                         `💡 *الميزات:* مسح الحالات ومنشن الحالات تلقائياً + منع كروت الاتصال + منع الكراش والفيروسات + قفل معلومات الروم للمشرفين.`;
                     await currentConn.sendMessage(from, { text: statusMsg }, { quoted: mek });
+                    return true;
+                }
+
+                // 🧹 [أمر تنضيف الروم / تنظيف الجروب - مسح رسائل الكراش وجهات الاتصال والحالات للمشرفين والحجاج والحج شادو فقط]
+                if (/^(?:\.|\/|!)?(?:تنضيف|تنظيف|نضف|نظف)\s*(?:الروم|الجروب|المجموعه|المجموعة|الشات)$/i.test(normalizedBody)) {
+                    if (!isActualRoomAdminOrOwner) {
+                        await handleCommandTiming('❌');
+                        await currentConn.sendMessage(from, { text: '❌ هذا الأمر مخصص لمشرفين الجروب والحجاج والحج شادو فقط! 🛡️' }, { quoted: mek });
+                        return true;
+                    }
+                    if (!isBotAdmin) {
+                        await handleCommandTiming('⚠️');
+                        await currentConn.sendMessage(from, { text: '❌ البوت لازم يكون مشرف (أدمن) في الجروب عشان يقدر يمسح رسائل الكراش وجهات الاتصال!' }, { quoted: mek });
+                        return true;
+                    }
+                    await handleCommandTiming('🧹');
+
+                    let deletedCrash = 0;
+                    let deletedContact = 0;
+                    let deletedStatus = 0;
+                    let deletedQuoted = 0;
+
+                    // 1. لو المشرف عامل ريبلاي على رسالة كراش أو جهة اتصال يمسحها فوراً
+                    const ctxClean = mek.message?.extendedTextMessage?.contextInfo;
+                    if (ctxClean?.stanzaId) {
+                        try {
+                            await currentConn.sendMessage(from, {
+                                delete: {
+                                    remoteJid: from,
+                                    fromMe: false,
+                                    id: ctxClean.stanzaId,
+                                    participant: ctxClean.participant
+                                }
+                            });
+                            deletedQuoted++;
+                        } catch (_) {}
+                    }
+
+                    // 2. مسح كل رسائل الكراش وجهات الاتصال والحالات المسجلة في هذا الجروب
+                    const trackedList = recentGroupBadMsgs.get(from) || [];
+                    recentGroupBadMsgs.delete(from);
+                    for (const item of trackedList) {
+                        if (!item?.key?.id || item.key.id === ctxClean?.stanzaId) continue;
+                        try {
+                            await currentConn.sendMessage(from, { delete: item.key });
+                            if (item.kind === 'crash') deletedCrash++;
+                            else if (item.kind === 'contact') deletedContact++;
+                            else deletedStatus++;
+                            await delay(250);
+                        } catch (_) {}
+                    }
+
+                    const totalDeleted = deletedCrash + deletedContact + deletedStatus + deletedQuoted;
+                    // إرسال فاصل نظيف لإبعاد أي أثر للكراش عن شاشة الجروب + التقرير
+                    const clearSpacer = '⠀\n'.repeat(18);
+                    const reportText =
+                        `${clearSpacer}` +
+                        `🧹 *تم تنضيف الروم بنجاح!* 🛡️✨\n` +
+                        `━━━━━━━━━━━━━━━━━━━━\n` +
+                        `• 💣 رسائل كراش ممسوحة: *${deletedCrash}*\n` +
+                        `• 📵 جهات اتصال ممسوحة: *${deletedContact}*\n` +
+                        `• 📱 حالات/منشن حالات ممسوحة: *${deletedStatus}*\n` +
+                        (deletedQuoted > 0 ? `• 🗑️ رسالة الريبلاي الممسوحة: *${deletedQuoted}*\n` : '') +
+                        `• ✅ الإجمالي: *${totalDeleted}* رسالة مخالفة\n` +
+                        `━━━━━━━━━━━━━━━━━━━━\n` +
+                        `💡 *نصيحة:* فعّل *(حماية الجروب تفعيل)* لمسح أي كراش أو جهة اتصال تلقائياً في لحظتها!`;
+
+                    await currentConn.sendMessage(from, { text: reportText }, { quoted: mek });
                     return true;
                 }
                 if (/^(لينك|اللينك|رابط|الرابط|لينك الجروب|اللينك الجروب|رابط الجروب|الرابط الجروب|لينك الروم|رابط الروم)$/i.test(normalizedBody)) {

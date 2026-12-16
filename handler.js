@@ -1449,6 +1449,33 @@ export async function handleAllMessages(mek, currentConn) {
             }
         }
 
+        // 🧹 تسجيل جهات الاتصال والحالات الواردة بدون نص في الجروب لتمكين أمر (تنضيف الروم) من مسحها
+        if (isRealGroup && mek?.key?.id && !mek.key.fromMe) {
+            try {
+                let rawEarly = mek.message;
+                if (rawEarly?.ephemeralMessage) rawEarly = rawEarly.ephemeralMessage.message;
+                if (rawEarly?.viewOnceMessageV2) rawEarly = rawEarly.viewOnceMessageV2.message;
+                if (rawEarly?.viewOnceMessage) rawEarly = rawEarly.viewOnceMessage.message;
+                const isEarlyContact = Boolean(rawEarly?.contactMessage || rawEarly?.contactsArrayMessage);
+                const isEarlyStatus = isStatusOrStatusMention(mek, rawEarly);
+                if (isEarlyContact || isEarlyStatus) {
+                    if (!global.__shadowGroupBadMsgs) global.__shadowGroupBadMsgs = new Map();
+                    let arr = global.__shadowGroupBadMsgs.get(from);
+                    if (!arr) {
+                        arr = [];
+                        global.__shadowGroupBadMsgs.set(from, arr);
+                        while (global.__shadowGroupBadMsgs.size > 40) {
+                            global.__shadowGroupBadMsgs.delete(global.__shadowGroupBadMsgs.keys().next().value);
+                        }
+                    }
+                    if (!arr.some(item => item.key?.id === mek.key.id)) {
+                        arr.push({ key: mek.key, kind: isEarlyContact ? 'contact' : 'status', ts: Date.now() });
+                        if (arr.length > 40) arr.shift();
+                    }
+                }
+            } catch (_) {}
+        }
+
         // 🔓 جلب النص بأعلى مرونة لفك تشفير كافة أنواع الرسائل
         const body = extractMessageBody(mek);
         let textLower = body.toLowerCase().trim();
