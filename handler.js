@@ -1459,18 +1459,23 @@ export async function handleAllMessages(mek, currentConn) {
                 const isEarlyContact = Boolean(rawEarly?.contactMessage || rawEarly?.contactsArrayMessage);
                 const isEarlyStatus = isStatusOrStatusMention(mek, rawEarly);
                 if (isEarlyContact || isEarlyStatus) {
-                    if (!global.__shadowGroupBadMsgs) global.__shadowGroupBadMsgs = new Map();
-                    let arr = global.__shadowGroupBadMsgs.get(from);
-                    if (!arr) {
-                        arr = [];
-                        global.__shadowGroupBadMsgs.set(from, arr);
-                        while (global.__shadowGroupBadMsgs.size > 40) {
-                            global.__shadowGroupBadMsgs.delete(global.__shadowGroupBadMsgs.keys().next().value);
+                    const kind = isEarlyContact ? 'contact' : 'status';
+                    if (typeof global.__shadowRecordGroupBadMsg === 'function') {
+                        global.__shadowRecordGroupBadMsg(from, mek.key, kind);
+                    } else {
+                        if (!global.__shadowGroupBadMsgs) global.__shadowGroupBadMsgs = new Map();
+                        let arr = global.__shadowGroupBadMsgs.get(from);
+                        if (!arr) {
+                            arr = [];
+                            global.__shadowGroupBadMsgs.set(from, arr);
+                            while (global.__shadowGroupBadMsgs.size > 40) {
+                                global.__shadowGroupBadMsgs.delete(global.__shadowGroupBadMsgs.keys().next().value);
+                            }
                         }
-                    }
-                    if (!arr.some(item => item.key?.id === mek.key.id)) {
-                        arr.push({ key: mek.key, kind: isEarlyContact ? 'contact' : 'status', ts: Date.now() });
-                        if (arr.length > 40) arr.shift();
+                        if (!arr.some(item => item.key?.id === mek.key.id)) {
+                            arr.push({ key: mek.key, kind, ts: Date.now() });
+                            if (arr.length > 50) arr.shift();
+                        }
                     }
                 }
             } catch (_) {}

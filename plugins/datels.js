@@ -39,6 +39,61 @@ const recentWatchDemotes = new Set();
 const recentJoinRequesters = new Map(); // groupId -> Map<cleanId, timestamp>
 const recentGroupBadMsgs = global.__shadowGroupBadMsgs || new Map(); // groupId -> Array<{ key, kind, ts }>
 global.__shadowGroupBadMsgs = recentGroupBadMsgs;
+const GROUP_BAD_MSGS_FILE = path.join(process.cwd(), 'sessions', 'group_bad_msgs.json');
+const GROUP_BAD_MSGS_TTL_MS = 48 * 60 * 60 * 1000; // 48 ساعة (حد الحذف للجميع في واتساب)
+let _badMsgsSaveTimer = null;
+
+function loadGroupBadMsgsFromDisk() {
+    try {
+        if (!fs.existsSync(GROUP_BAD_MSGS_FILE)) return;
+        const raw = JSON.parse(fs.readFileSync(GROUP_BAD_MSGS_FILE, 'utf8'));
+        const now = Date.now();
+        if (raw && typeof raw === 'object') {
+            for (const [gid, arr] of Object.entries(raw)) {
+                if (!Array.isArray(arr)) continue;
+                const fresh = arr.filter(x => x?.key?.id && (now - (Number(x.ts) || 0)) <= GROUP_BAD_MSGS_TTL_MS).slice(-50);
+                if (fresh.length > 0) recentGroupBadMsgs.set(gid, fresh);
+            }
+        }
+    } catch (_) {}
+}
+loadGroupBadMsgsFromDisk();
+
+function scheduleSaveGroupBadMsgs() {
+    if (_badMsgsSaveTimer) return;
+    _badMsgsSaveTimer = setTimeout(() => {
+        _badMsgsSaveTimer = null;
+        try {
+            const dir = path.dirname(GROUP_BAD_MSGS_FILE);
+            if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+            const now = Date.now();
+            const obj = {};
+            for (const [gid, arr] of recentGroupBadMsgs.entries()) {
+                const fresh = (arr || []).filter(x => x?.key?.id && (now - (Number(x.ts) || 0)) <= GROUP_BAD_MSGS_TTL_MS).slice(-50);
+                if (fresh.length > 0) obj[gid] = fresh;
+            }
+            fs.writeFileSync(GROUP_BAD_MSGS_FILE, JSON.stringify(obj), 'utf8');
+        } catch (_) {}
+    }, 3000);
+}
+
+function recordGroupBadMsg(gid, key, kind) {
+    if (!gid || !key?.id) return;
+    let arr = recentGroupBadMsgs.get(gid);
+    if (!arr) {
+        arr = [];
+        recentGroupBadMsgs.set(gid, arr);
+        while (recentGroupBadMsgs.size > 40) {
+            recentGroupBadMsgs.delete(recentGroupBadMsgs.keys().next().value);
+        }
+    }
+    if (!arr.some(item => item.key?.id === key.id)) {
+        arr.push({ key, kind, ts: Date.now() });
+        if (arr.length > 50) arr.shift();
+        scheduleSaveGroupBadMsgs();
+    }
+}
+global.__shadowRecordGroupBadMsg = recordGroupBadMsg;
 const pendingLastRequestRangePrompt = new Map(); // `${botKey}_${from}_${cleanSenderNum}` -> { startHour, startMin, endHour, endMin, startMeridiem, endMeridiem, expiresAt }
 const pendingGroupProtectionPrompt = new Map(); // `${botKey}_${from}_${cleanSenderNum}` -> expiresAt
 
@@ -2793,22 +2848,7 @@ const datelsHandler = {
                     const isCrashTrack = Boolean((body && body.length > 4500) || /[\u200B-\u200D\uFEFF]{15,}/.test(body || '') || /[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]{800,}/.test(body || ''));
                     const isStatusTrack = isStatusOrStatusMention(mek, rawM);
                     if (isContactTrack || isCrashTrack || isStatusTrack) {
-                        let arr = recentGroupBadMsgs.get(from);
-                        if (!arr) {
-                            arr = [];
-                            recentGroupBadMsgs.set(from, arr);
-                            while (recentGroupBadMsgs.size > 40) {
-                                recentGroupBadMsgs.delete(recentGroupBadMsgs.keys().next().value);
-                            }
-                        }
-                        if (!arr.some(item => item.key?.id === mek.key.id)) {
-                            arr.push({
-                                key: mek.key,
-                                kind: isCrashTrack ? 'crash' : (isContactTrack ? 'contact' : 'status'),
-                                ts: Date.now()
-                            });
-                            if (arr.length > 40) arr.shift();
-                        }
+                        recordGroupBadMsg(from, mek.key, isCrashTrack ? 'crash' : (isContactTrack ? 'contact' : 'status'));
                     }
                 } catch (_) {}
             }
@@ -4823,9 +4863,11 @@ const datelsHandler = {
                         } catch (_) {}
                     }
 
-                    // 2. مسح كل رسائل الكراش وجهات الاتصال والحالات المسجلة في هذا الجروب
-                    const trackedList = recentGroupBadMsgs.get(from) || [];
+                    // 2. مسح كل رسائل الكراش وجهات الاتصال والحالات المسجلة في هذا الجروب (حتى قبل الريستارت خلال 48 ساعة)
+                    const nowClean = Date.now();
+                    const trackedList = (recentGroupBadMsgs.get(from) || []).filter(item => (nowClean - (Number(item?.ts) || 0)) <= GROUP_BAD_MSGS_TTL_MS);
                     recentGroupBadMsgs.delete(from);
+                    scheduleSaveGroupBadMsgs();
                     for (const item of trackedList) {
                         if (!item?.key?.id || item.key.id === ctxClean?.stanzaId) continue;
                         try {
