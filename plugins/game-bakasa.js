@@ -1,5 +1,6 @@
 import { modifyUserPoints, getUserPoints, getCleanNumber, cleanUserJid } from '../core/points.js';
 import { sendCommandPoll, closePollsByScope, getConnBotIdKey } from '../core/polls.js';
+import { loadLocalDB } from '../core/database.js';
 
 // 📦 قاعدة بيانات الكلمات (500 كلمة مقسمة على 10 أقسام)
 const categories = {
@@ -42,13 +43,31 @@ const generateCategoryOptions = (correctWord, categoryKey) => {
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+const normalizeJidDomain = (jid) => {
+    if (!jid || typeof jid !== 'string') return '';
+    if (jid.includes(':')) {
+        const domain = jid.split('@')[1] || 's.whatsapp.net';
+        return `${jid.split(':')[0]}@${domain}`;
+    }
+    return jid;
+};
+
 const before = async function (mek, currentConn) {
     let from = mek.key.remoteJid;
     if (!currentConn.pmUsers) currentConn.pmUsers = new Set();
-    if (!from.endsWith('@g.us')) {
-        let sender = from;
-        if (sender.includes(':')) sender = sender.split(':')[0] + '@s.whatsapp.net';
-        currentConn.pmUsers.add(sender);
+    if (!currentConn.pmUserJidMap) currentConn.pmUserJidMap = new Map();
+    if (from && !from.endsWith('@g.us') && from !== 'status@broadcast') {
+        const candidates = [from, mek.key?.remoteJidAlt, mek.key?.participant, mek.key?.participantAlt].filter(Boolean);
+        for (const c of candidates) {
+            const norm = normalizeJidDomain(c);
+            const clean = getCleanNumber(norm);
+            currentConn.pmUsers.add(norm);
+            currentConn.pmUserJidMap.set(norm, from);
+            if (clean) {
+                currentConn.pmUsers.add(clean);
+                currentConn.pmUserJidMap.set(clean, from);
+            }
+        }
     }
     return false;
 };
@@ -82,7 +101,7 @@ function matchCategory(input) {
 const handler = async (mek, currentConn) => {
     let from = mek.key.remoteJid;
     let sender = from.endsWith('@g.us') ? (mek.key.participant || '') : from;
-    if (sender.includes(':')) sender = sender.split(':')[0] + '@s.whatsapp.net';
+    sender = normalizeJidDomain(sender);
     
     let bodyText = (mek.text || '').trim();
     let normalized = bodyText.toLowerCase()
@@ -259,6 +278,10 @@ const handler = async (mek, currentConn) => {
             game.players.push(sender);
             game.playerNames = game.playerNames || {};
             game.playerNames[sender] = mek.pushName || getCleanNumber(sender);
+            game.playerAlts = game.playerAlts || {};
+            if (mek.key?.participantAlt) {
+                game.playerAlts[sender] = normalizeJidDomain(mek.key.participantAlt);
+            }
             return currentConn.sendMessage(from, { text: `✅ انضميت للعبة بنجاح! عدد اللاعبين الحالي: *${game.players.length}* 👥\n\n📩 *تنبيه:* ابعت للبوت نقطة (.) في الخاص دلوقتي لو ممراسلتوش قبل كده عشان يعرف يبعتلك دورك!` }, { quoted: mek });
         }
     }
@@ -302,8 +325,67 @@ const handler = async (mek, currentConn) => {
             return currentConn.sendMessage(from, { text: `❌ لا يمكن بدء اللعبة بأقل من 3 أفراد! عدد اللاعبين الحالي *${game.players.length}* والحد الأدنى هو 3 لاعبين.` }, { quoted: mek });
         }
 
-        // 🔍 التحقق من أن كل اللاعبين راسلوا البوت بالخاص (شرط النقطة)
-        let missingPM = game.players.filter(p => !currentConn.pmUsers.has(p));
+        // 🔍 التحقق من أن كل اللاعبين راسلوا البوت بالخاص (يدعم LID و Phone Number معاً في Baileys 7)
+        if (!currentConn.pmUserJidMap) currentConn.pmUserJidMap = new Map();
+        const localDB = loadLocalDB();
+        let groupParticipants = [];
+        const getPlayerTokens = (pJid) => {
+            const tokens = new Set();
+            const addTok = (val) => {
+                if (!val) return;
+                const norm = normalizeJidDomain(val);
+                const clean = getCleanNumber(norm);
+                if (norm) tokens.add(norm);
+                if (clean) {
+                    tokens.add(clean);
+                    const mapped = localDB?.lidMap?.[clean];
+                    if (mapped) tokens.add(mapped);
+                }
+            };
+            addTok(pJid);
+            if (game.playerAlts?.[pJid]) addTok(game.playerAlts[pJid]);
+            if (groupParticipants.length > 0) {
+                const pClean = getCleanNumber(pJid);
+                const matched = groupParticipants.find(gp =>
+                    (gp.id && (normalizeJidDomain(gp.id) === pJid || getCleanNumber(gp.id) === pClean)) ||
+                    (gp.lid && (normalizeJidDomain(gp.lid) === pJid || getCleanNumber(gp.lid) === pClean)) ||
+                    (gp.phoneNumber && getCleanNumber(gp.phoneNumber) === pClean)
+                );
+                if (matched) {
+                    addTok(matched.id);
+                    addTok(matched.lid);
+                    addTok(matched.phoneNumber);
+                }
+            }
+            return tokens;
+        };
+        const hasPlayerSentPm = (pJid) => {
+            for (const tok of getPlayerTokens(pJid)) {
+                if (currentConn.pmUsers.has(tok)) return true;
+            }
+            return false;
+        };
+        const resolvePlayerDmJid = (pJid) => {
+            for (const tok of getPlayerTokens(pJid)) {
+                const dm = currentConn.pmUserJidMap.get(tok);
+                if (dm) return dm;
+            }
+            return pJid;
+        };
+
+        let missingPM = game.players.filter(p => !hasPlayerSentPm(p));
+        if (missingPM.length > 0 && from.endsWith('@g.us') && typeof currentConn.groupMetadata === 'function') {
+            try {
+                const gMeta = await Promise.race([
+                    currentConn.groupMetadata(from),
+                    new Promise(resolve => setTimeout(() => resolve(null), 5000))
+                ]);
+                if (Array.isArray(gMeta?.participants)) {
+                    groupParticipants = gMeta.participants;
+                    missingPM = game.players.filter(p => !hasPlayerSentPm(p));
+                }
+            } catch (_) {}
+        }
         if (missingPM.length > 0) {
             let mentions = missingPM.map(p => `@${p.split('@')[0]}`).join(' ');
             let missingText = `⚠️ *مش هنقدر نبدأ اللعبة دلوقتي!* \n\nاللاعبين دول مبعتوش نقطة للبوت على الخاص:\n${mentions}\n\n👉 ادخلوا ابعتوا للبوت أي رسالة أو نقطة ( . ) على الخاص الأول، وبعدها اكتبوا *ابدأ* تاني!`;
@@ -358,18 +440,19 @@ const handler = async (mek, currentConn) => {
 
         // إرسال الكلمات السرية في الخاص
         for (let playerJID of game.players) {
+            const targetDmJid = resolvePlayerDmJid(playerJID);
             try {
                 if (playerJID === game.thief) {
-                    await currentConn.sendMessage(playerJID, {
+                    await currentConn.sendMessage(targetDmJid, {
                         text: `🤫 *إنت الحرامي في الجيم ده!* \n📂 القسم المختار هو: (*${currentCatName}*).\n\nأنت لا تعرف الكلمة السرية! اسمع أسئلة وإجابات اللاعبين وحاول متتفقسش في دورك، واعرف الكلمة منهم!`
                     });
                 } else {
-                    await currentConn.sendMessage(playerJID, {
+                    await currentConn.sendMessage(targetDmJid, {
                         text: `📦 *الكلمة السرية للجيم ده هي:* ➔ *${game.word}*\n📂 القسم: (*${currentCatName}*).\n\nالحرامي ميعرفش الكلمة! اسألوا بعض بذكاء عشان تكشفوه وتكسبوا 100 نقطة!`
                     });
                 }
             } catch (e) {
-                console.log(`❌ فشل الإرسال على الخاص للاعب ${playerJID}`);
+                console.log(`❌ فشل الإرسال على الخاص للاعب ${targetDmJid}`);
             }
             await delay(1500);
         }

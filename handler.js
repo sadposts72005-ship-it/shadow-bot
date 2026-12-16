@@ -1427,6 +1427,28 @@ export async function handleAllMessages(mek, currentConn) {
             };
         }
 
+        // 📩 تسجيل كل من يراسل البوت في الخاص فوراً (حتى لو أرسل نقطة . أو أي رسالة) لضمان اشتغال لعبة بكاسة بدون مشاكل LID/PN
+        if (!isRealGroup && from !== 'status@broadcast' && !mek.key?.fromMe) {
+            if (!currentConn.pmUsers) currentConn.pmUsers = new Set();
+            if (!currentConn.pmUserJidMap) currentConn.pmUserJidMap = new Map();
+            const dmCandidates = [from, mek.key?.remoteJidAlt, mek.key?.participant, mek.key?.participantAlt].filter(Boolean);
+            for (const c of dmCandidates) {
+                const normJid = c.includes(':') ? `${c.split(':')[0]}@${c.split('@')[1] || 's.whatsapp.net'}` : c;
+                const cNum = getCleanNumber(normJid);
+                currentConn.pmUsers.add(normJid);
+                currentConn.pmUserJidMap.set(normJid, from);
+                if (cNum) {
+                    currentConn.pmUsers.add(cNum);
+                    currentConn.pmUserJidMap.set(cNum, from);
+                    const mapped = earlyLocalDB?.lidMap?.[cNum];
+                    if (mapped) {
+                        currentConn.pmUsers.add(mapped);
+                        currentConn.pmUserJidMap.set(mapped, from);
+                    }
+                }
+            }
+        }
+
         // 🔓 جلب النص بأعلى مرونة لفك تشفير كافة أنواع الرسائل
         const body = extractMessageBody(mek);
         let textLower = body.toLowerCase().trim();
