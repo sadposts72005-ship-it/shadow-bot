@@ -801,9 +801,50 @@ export function extractTarget(mek, bodyText = '') {
     return null;
 }
 
-async function generateTTSBuffer(text) {
+async function generateTTSBuffer(text, preferredVoice = 'ar-EG-ShakirNeural') {
     if (!text) return null;
-    const cleanText = text.replace(/[*_~`]/g, '').slice(0, 500);
+    const cleanText = String(text).replace(/[*_~`]/g, '').replace(/\s+/g, ' ').trim().slice(0, 500);
+    if (!cleanText) return null;
+
+    // 1. الصوت الأساسي: صوت عصبي مصري طبيعي (شاكر للذكر / سلمى للأنثى) عبر nutq.online (مع إعادة محاولة واحدة سريعة)
+    for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+            const res = await axios.post(
+                'https://nutq.online/api/generate',
+                {
+                    text: cleanText,
+                    voice: preferredVoice || 'ar-EG-ShakirNeural',
+                    speed: 0,
+                    pitch: 0
+                },
+                {
+                    responseType: 'arraybuffer',
+                    timeout: attempt === 1 ? 15000 : 18000,
+                    maxContentLength: 5 * 1024 * 1024,
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Accept': 'audio/mpeg, audio/*, */*',
+                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+                    }
+                }
+            );
+            const ct = String(res.headers?.['content-type'] || '').toLowerCase();
+            if (res.status >= 200 && res.status < 300 && res.data && (ct.includes('audio') || ct.includes('mpeg') || ct.includes('octet-stream'))) {
+                const buf = Buffer.from(res.data);
+                if (buf.length > 1000) {
+                    return buf;
+                }
+            }
+        } catch (e) {
+            if (attempt === 2) {
+                console.warn('⚠️ [TTS Egyptian Neural Error]:', e?.response?.status || e?.code || e?.message || e);
+            } else {
+                await delay(600);
+            }
+        }
+    }
+
+    // 2. بديل احتياطي فقط في حال تعذر الوصول لمحرك الصوت المصري
     const sentences = cleanText.match(/[^.!?،\n]+[.!?،\n]?/g) || [cleanText];
     const chunks = [];
     let current = '';
@@ -820,11 +861,16 @@ async function generateTTSBuffer(text) {
     const buffers = [];
     for (const chunk of chunks) {
         if (!chunk.trim()) continue;
-        const url = `https://translate.google.com/translate_tts?ie=UTF-8&q=${encodeURIComponent(chunk.trim())}&tl=ar&client=tw-ob`;
-        const res = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' } });
-        if (res.ok) {
-            buffers.push(Buffer.from(await res.arrayBuffer()));
-        }
+        try {
+            const url = `https://translate.google.com/translate_tts?ie=UTF-8&q=${encodeURIComponent(chunk.trim())}&tl=ar&client=tw-ob`;
+            const res = await fetch(url, {
+                headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
+                signal: AbortSignal.timeout(8000)
+            });
+            if (res.ok) {
+                buffers.push(Buffer.from(await res.arrayBuffer()));
+            }
+        } catch (_) {}
     }
     return buffers.length > 0 ? Buffer.concat(buffers) : null;
 }
@@ -834,47 +880,53 @@ function convertMp3ToOpus(mp3Buffer) {
         const randId = Math.random().toString(36).substring(2, 8);
         const tmpInput = path.join(os.tmpdir(), `tts_in_${Date.now()}_${randId}.mp3`);
         const tmpOutput = path.join(os.tmpdir(), `tts_out_${Date.now()}_${randId}.opus`);
+        let settled = false;
+        let killTimer = null;
+        const finish = (res) => {
+            if (settled) return;
+            settled = true;
+            if (killTimer) clearTimeout(killTimer);
+            try { if (fs.existsSync(tmpInput)) fs.unlinkSync(tmpInput); } catch (_) {}
+            try { if (fs.existsSync(tmpOutput)) fs.unlinkSync(tmpOutput); } catch (_) {}
+            resolve(res);
+        };
 
         try {
             fs.writeFileSync(tmpInput, mp3Buffer);
             const ff = spawn(resolveFfmpegBinary() || 'ffmpeg', [
                 '-y',
+                '-threads', '1',
                 '-i', tmpInput,
                 '-vn',
                 '-c:a', 'libopus',
                 '-b:a', '32k',
                 '-vbr', 'on',
-                '-compression_level', '10',
+                '-compression_level', '5',
                 '-ar', '48000',
                 '-ac', '1',
                 '-f', 'ogg',
                 tmpOutput
             ]);
+            killTimer = setTimeout(() => {
+                try { ff.kill('SIGKILL'); } catch (_) {}
+                finish(null);
+            }, 20000);
 
             ff.on('close', (code) => {
-                try { if (fs.existsSync(tmpInput)) fs.unlinkSync(tmpInput); } catch (_) {}
                 if (code === 0 && fs.existsSync(tmpOutput)) {
                     try {
                         const outBuf = fs.readFileSync(tmpOutput);
-                        try { fs.unlinkSync(tmpOutput); } catch (_) {}
                         if (outBuf && outBuf.length > 0) {
-                            return resolve(outBuf);
+                            return finish(outBuf);
                         }
                     } catch (_) {}
                 }
-                try { if (fs.existsSync(tmpOutput)) fs.unlinkSync(tmpOutput); } catch (_) {}
-                resolve(null);
+                finish(null);
             });
 
-            ff.on('error', () => {
-                try { if (fs.existsSync(tmpInput)) fs.unlinkSync(tmpInput); } catch (_) {}
-                try { if (fs.existsSync(tmpOutput)) fs.unlinkSync(tmpOutput); } catch (_) {}
-                resolve(null);
-            });
+            ff.on('error', () => finish(null));
         } catch (e) {
-            try { if (fs.existsSync(tmpInput)) fs.unlinkSync(tmpInput); } catch (_) {}
-            try { if (fs.existsSync(tmpOutput)) fs.unlinkSync(tmpOutput); } catch (_) {}
-            resolve(null);
+            finish(null);
         }
     });
 }
@@ -3184,10 +3236,22 @@ const datelsHandler = {
             }
 
             // =========================================================================
-            // 🎙️ [أمر انطق - تحويل النص إلى فويس ذكاء اصطناعي PTT]
+            // 🎙️ [أمر انطق - تحويل النص إلى فويس عصبي مصري طبيعي PTT (شاكر / سلمى)]
             // =========================================================================
             if (normalizedBody.startsWith('انطق ') || normalizedBody === 'انطق' || normalizedBody.startsWith('فويس ') || normalizedBody === 'فويس') {
-                let textToSpeak = body.replace(/^(انطق|فويس)\s*/i, '').trim();
+                const isFemaleBot = (currentConn.gender === 'female' || currentConn.subBotConfig?.gender === 'female');
+                let selectedVoice = isFemaleBot ? 'ar-EG-SalmaNeural' : 'ar-EG-ShakirNeural';
+                let textToSpeak = body.replace(/^(?:\.|\/|!)?(انطق|فويس)\s*/i, '').trim();
+
+                // دعم اختيار الصوت يدوياً: (انطق بنت ...) أو (انطق ولد ...)
+                if (/^(بنت|سلمي|سلمى|انثى|أنثى)\s+/i.test(textToSpeak)) {
+                    selectedVoice = 'ar-EG-SalmaNeural';
+                    textToSpeak = textToSpeak.replace(/^(بنت|سلمي|سلمى|انثى|أنثى)\s+/i, '').trim();
+                } else if (/^(ولد|شاب|راجل|شاكر|ذكر)\s+/i.test(textToSpeak)) {
+                    selectedVoice = 'ar-EG-ShakirNeural';
+                    textToSpeak = textToSpeak.replace(/^(ولد|شاب|راجل|شاكر|ذكر)\s+/i, '').trim();
+                }
+
                 if (!textToSpeak) {
                     const ctx = mek.message?.extendedTextMessage?.contextInfo;
                     textToSpeak = ctx?.quotedMessage?.conversation ||
@@ -3198,7 +3262,9 @@ const datelsHandler = {
 
                 if (!textToSpeak) {
                     await handleCommandTiming('⚠️');
-                    await currentConn.sendMessage(from, { text: '⚠️ اكتب الكلام اللي عايزني أنطقه، مثال:\n(انطق مرحباً بكم في شادو بوت)\nأو اعمل ريبلاي على أي رسالة واكتب (انطق)!' }, { quoted: mek });
+                    await currentConn.sendMessage(from, {
+                        text: '⚠️ اكتب الكلام اللي عايزني أنطقه بالصوت المصري الطبيعي:\n• *انطق ازيك يا صاحبي عامل ايه*\n• *انطق بنت ازيك يا قمر*\n• *انطق ولد منورين الدنيا*\nأو اعمل ريبلاي على أي رسالة واكتب *انطق*!'
+                    }, { quoted: mek });
                     return true;
                 }
 
@@ -3211,7 +3277,7 @@ const datelsHandler = {
 
                 await handleCommandTiming('🎙️');
                 try {
-                    const audioBuffer = await generateTTSBuffer(textToSpeak);
+                    const audioBuffer = await generateTTSBuffer(textToSpeak, selectedVoice);
                     if (audioBuffer && audioBuffer.length > 0) {
                         const opusBuffer = await convertMp3ToOpus(audioBuffer);
                         if (opusBuffer && opusBuffer.length > 0) {

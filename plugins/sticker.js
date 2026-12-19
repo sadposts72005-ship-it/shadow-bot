@@ -184,54 +184,67 @@ function probeVideoFileDuration(filePath) {
     });
 }
 
-function runFfmpegVideoToWebp(tmpInput, tmpOutput, { size, fps, quality, maxSeconds = null }) {
+function runFfmpegVideoToWebp(tmpInput, tmpOutput, { size, fps, quality, maxSeconds = 40 }) {
     return new Promise((resolve) => {
+        let settled = false;
+        let killTimer = null;
+        const done = (res) => {
+            if (settled) return;
+            settled = true;
+            if (killTimer) clearTimeout(killTimer);
+            resolve(res);
+        };
         try {
-            const args = ['-y', '-threads', '1', '-i', tmpInput];
+            const args = ['-y', '-threads', '1'];
             if (maxSeconds && maxSeconds > 0) {
                 args.push('-t', String(maxSeconds));
             }
             args.push(
+                '-i', tmpInput,
                 '-vf', `scale=${size}:${size}:force_original_aspect_ratio=decrease,fps=${fps},pad=${size}:${size}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`,
                 '-c:v', 'libwebp',
                 '-lossless', '0',
-                '-compression_level', '6',
+                '-compression_level', '2',
                 '-q:v', String(quality),
                 '-loop', '0',
                 '-an',
                 '-vsync', '0',
-                '-s', `${size}:${size}`,
                 tmpOutput
             );
 
             const ff = spawn(getStickerFfmpegBin(), args);
+            killTimer = setTimeout(() => {
+                try { ff.kill('SIGKILL'); } catch (_) {}
+                done(null);
+            }, 45000);
             ff.on('close', (code) => {
                 if (code === 0 && fs.existsSync(tmpOutput)) {
                     try {
                         const outBuf = fs.readFileSync(tmpOutput);
-                        if (outBuf && outBuf.length > 0) return resolve(outBuf);
+                        if (outBuf && outBuf.length > 0) return done(outBuf);
                     } catch (_) {}
                 }
-                resolve(null);
+                done(null);
             });
             ff.on('error', (err) => {
                 console.error('⚠️ FFmpeg error during video-to-webp:', err.message);
-                resolve(null);
+                done(null);
             });
         } catch (e) {
             console.error('⚠️ Exception during video-to-webp conversion:', e.message);
-            resolve(null);
+            done(null);
         }
     });
 }
 
 /**
- * تحويل فيديو أو GIF إلى ستيكر متحرك WebP (يدعم المدة الكاملة لملصق الصوت دون قص)
+ * تحويل فيديو أو GIF إلى ستيكر متحرك WebP سلس وسريع حتى 40 ثانية دون تعليق
  */
 export async function convertVideoToWebp(vidBuffer, options = {}) {
     const randId = Math.random().toString(36).substring(2, 8);
     const tmpInput = path.join(os.tmpdir(), `stk_vid_in_${Date.now()}_${randId}.mp4`);
     const tmpOutput = path.join(os.tmpdir(), `stk_vid_out_${Date.now()}_${randId}.webp`);
+    const MAX_STICKER_SECONDS = Math.min(40, Number(options.maxSecondsCap) || 40);
 
     const cleanup = () => {
         try { if (fs.existsSync(tmpInput)) fs.unlinkSync(tmpInput); } catch (_) {}
@@ -241,73 +254,47 @@ export async function convertVideoToWebp(vidBuffer, options = {}) {
     try {
         fs.writeFileSync(tmpInput, vidBuffer);
 
-        if (options.fullDuration) {
-            let dur = Number(options.durationSec || 0);
-            if (!dur || dur <= 0) {
-                dur = await probeVideoFileDuration(tmpInput);
-            }
+        let dur = Number(options.durationSec || 0);
+        if (!dur || dur <= 0) {
+            dur = await probeVideoFileDuration(tmpInput);
+        }
+        const effectiveDur = dur > 0 ? Math.min(dur, MAX_STICKER_SECONDS) : MAX_STICKER_SECONDS;
 
-            // تدرّج جودة ودقة يضمن بقاء كامل مدة الفيديو (مثل 40 ثانية أو أكثر) دون قص مع الحفاظ على الحجم ضمن حدود واتساب
-            const tiers = [
-                { size: 512, fps: 12, quality: 40 },
-                { size: 384, fps: 10, quality: 32 },
-                { size: 288, fps: 8, quality: 25 },
-                { size: 256, fps: 6, quality: 20 },
-                { size: 192, fps: 4, quality: 15 },
-                { size: 160, fps: 3, quality: 12 }
-            ];
+        // تدرّج جودة وسلاسة يضمن عمل الاستيكر بسلاسة تامة حتى 40 ثانية بدون تعليق وبحجم مناسب لواتساب
+        const tiers = [
+            { size: 384, fps: 12, quality: 38 },
+            { size: 320, fps: 10, quality: 30 },
+            { size: 256, fps: 8, quality: 24 },
+            { size: 224, fps: 6, quality: 20 },
+            { size: 192, fps: 5, quality: 16 }
+        ];
 
-            let startIdx = 1;
-            if (dur > 0 && dur <= 8) startIdx = 0;
-            else if (dur > 8 && dur <= 16) startIdx = 1;
-            else if (dur > 16 && dur <= 28) startIdx = 2;
-            else if (dur > 28 && dur <= 50) startIdx = 3;
-            else if (dur > 50 && dur <= 90) startIdx = 4;
-            else if (dur > 90) startIdx = 5;
+        let startIdx = 2;
+        if (effectiveDur <= 8) startIdx = 0;
+        else if (effectiveDur <= 15) startIdx = 1;
+        else if (effectiveDur <= 28) startIdx = 2;
+        else startIdx = 2;
 
-            const maxAllowedBytes = 900 * 1024;
-            let bestBuf = null;
-            for (let i = startIdx; i < tiers.length; i++) {
-                try { if (fs.existsSync(tmpOutput)) fs.unlinkSync(tmpOutput); } catch (_) {}
-                const outBuf = await runFfmpegVideoToWebp(tmpInput, tmpOutput, {
-                    ...tiers[i],
-                    maxSeconds: null
-                });
-                if (outBuf && outBuf.length > 0) {
-                    if (!bestBuf || outBuf.length < bestBuf.length) {
-                        bestBuf = outBuf;
-                    }
-                    if (outBuf.length <= maxAllowedBytes) {
-                        cleanup();
-                        return outBuf;
-                    }
+        const maxAllowedBytes = 920 * 1024;
+        let bestBuf = null;
+        for (let i = startIdx; i < tiers.length; i++) {
+            try { if (fs.existsSync(tmpOutput)) fs.unlinkSync(tmpOutput); } catch (_) {}
+            const outBuf = await runFfmpegVideoToWebp(tmpInput, tmpOutput, {
+                ...tiers[i],
+                maxSeconds: MAX_STICKER_SECONDS
+            });
+            if (outBuf && outBuf.length > 0) {
+                if (!bestBuf || outBuf.length < bestBuf.length) {
+                    bestBuf = outBuf;
+                }
+                if (outBuf.length <= maxAllowedBytes) {
+                    cleanup();
+                    return outBuf;
                 }
             }
-            cleanup();
-            return bestBuf;
         }
-
-        // الضبط القياسي للاستيكر العادي: 7 ثوان، وإن تجاوز 850 كيلوبايت يتم ضغطه إلى 5 ثوان
-        const outBuf = await runFfmpegVideoToWebp(tmpInput, tmpOutput, {
-            size: 512,
-            fps: 12,
-            quality: 40,
-            maxSeconds: 7
-        });
-        if (outBuf && outBuf.length <= 850 * 1024) {
-            cleanup();
-            return outBuf;
-        }
-
-        try { if (fs.existsSync(tmpOutput)) fs.unlinkSync(tmpOutput); } catch (_) {}
-        const compBuf = await runFfmpegVideoToWebp(tmpInput, tmpOutput, {
-            size: 384,
-            fps: 10,
-            quality: 25,
-            maxSeconds: 5
-        });
         cleanup();
-        return compBuf || outBuf;
+        return bestBuf;
     } catch (e) {
         cleanup();
         console.error('⚠️ Exception during video-to-webp conversion:', e.message);
@@ -320,17 +307,27 @@ export function convertVideoToAudio(vidBuffer, options = {}) {
         const randId = Math.random().toString(36).substring(2, 8);
         const tmpInput = path.join(os.tmpdir(), `stk_aud_in_${Date.now()}_${randId}.mp4`);
         const tmpOutput = path.join(os.tmpdir(), `stk_aud_out_${Date.now()}_${randId}.ogg`);
-        const fullDuration = Boolean(options.fullDuration);
-        const maxSeconds = fullDuration ? null : (options.maxSeconds || 7);
-        const bitrate = options.bitrate || (fullDuration ? '32k' : '48k');
+        const maxSeconds = Math.min(40, Number(options.maxSeconds) || 40);
+        const bitrate = options.bitrate || '32k';
+        let settled = false;
+        let killTimer = null;
+        const done = (res) => {
+            if (settled) return;
+            settled = true;
+            if (killTimer) clearTimeout(killTimer);
+            try { if (fs.existsSync(tmpInput)) fs.unlinkSync(tmpInput); } catch (_) {}
+            try { if (fs.existsSync(tmpOutput)) fs.unlinkSync(tmpOutput); } catch (_) {}
+            resolve(res);
+        };
 
         try {
             fs.writeFileSync(tmpInput, vidBuffer);
-            const args = ['-y', '-threads', '1', '-i', tmpInput];
+            const args = ['-y', '-threads', '1'];
             if (maxSeconds && maxSeconds > 0) {
                 args.push('-t', String(maxSeconds));
             }
             args.push(
+                '-i', tmpInput,
                 '-vn',
                 '-c:a', 'libopus',
                 '-b:a', String(bitrate),
@@ -340,31 +337,28 @@ export function convertVideoToAudio(vidBuffer, options = {}) {
             );
 
             const ff = spawn(getStickerFfmpegBin(), args);
+            killTimer = setTimeout(() => {
+                try { ff.kill('SIGKILL'); } catch (_) {}
+                done(null);
+            }, 30000);
 
             ff.on('close', (code) => {
-                try { if (fs.existsSync(tmpInput)) fs.unlinkSync(tmpInput); } catch (_) {}
                 if (code === 0 && fs.existsSync(tmpOutput)) {
                     try {
                         const outBuf = fs.readFileSync(tmpOutput);
-                        try { fs.unlinkSync(tmpOutput); } catch (_) {}
-                        if (outBuf && outBuf.length > 0) return resolve(outBuf);
+                        if (outBuf && outBuf.length > 0) return done(outBuf);
                     } catch (_) {}
                 }
-                try { if (fs.existsSync(tmpOutput)) fs.unlinkSync(tmpOutput); } catch (_) {}
-                resolve(null);
+                done(null);
             });
 
             ff.on('error', (err) => {
-                try { if (fs.existsSync(tmpInput)) fs.unlinkSync(tmpInput); } catch (_) {}
-                try { if (fs.existsSync(tmpOutput)) fs.unlinkSync(tmpOutput); } catch (_) {}
                 console.error('⚠️ FFmpeg error during video-to-audio:', err.message);
-                resolve(null);
+                done(null);
             });
         } catch (e) {
-            try { if (fs.existsSync(tmpInput)) fs.unlinkSync(tmpInput); } catch (_) {}
-            try { if (fs.existsSync(tmpOutput)) fs.unlinkSync(tmpOutput); } catch (_) {}
             console.error('⚠️ Exception during video-to-audio conversion:', e.message);
-            resolve(null);
+            done(null);
         }
     });
 }
@@ -543,11 +537,11 @@ export async function handleStickerCommand(mek, currentConn, rawBody) {
             await delay(1500);
             await currentConn.sendMessage(from, { react: { text: '⏳', key: mek.key } }).catch(() => {});
 
-            // تحويل الفيديو إلى استيكر متحرك بالمدة الكاملة للفيديو دون قص (مع الصوت لأمر استيكر صوت فقط)
-            const videoDurSec = Number(mediaObj.seconds || 0);
+            // تحويل الفيديو إلى استيكر متحرك سلس حتى 40 ثانية (مع الصوت لأمر استيكر صوت فقط)
+            const videoDurSec = Math.min(40, Number(mediaObj.seconds || 0) || 0);
             const [webpBuf, audioBuf] = await Promise.all([
-                convertVideoToWebp(mediaObj.buffer, { fullDuration: true, durationSec: videoDurSec }),
-                isSoundStickerCmd ? convertVideoToAudio(mediaObj.buffer, { fullDuration: true }) : Promise.resolve(null)
+                convertVideoToWebp(mediaObj.buffer, { fullDuration: true, durationSec: Number(mediaObj.seconds || 0), maxSecondsCap: 40 }),
+                isSoundStickerCmd ? convertVideoToAudio(mediaObj.buffer, { maxSeconds: 40 }) : Promise.resolve(null)
             ]);
 
             if (!webpBuf) {
@@ -670,7 +664,10 @@ export async function handleStickerCommand(mek, currentConn, rawBody) {
         } else if (mediaObj.type === 'image') {
             webpBuf = await convertImageToWebp(mediaObj.buffer);
         } else if (mediaObj.type === 'video') {
-            webpBuf = await convertVideoToWebp(mediaObj.buffer);
+            webpBuf = await convertVideoToWebp(mediaObj.buffer, {
+                durationSec: Number(mediaObj.seconds || 0),
+                maxSecondsCap: 40
+            });
         }
 
         if (!webpBuf) {
