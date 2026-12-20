@@ -1950,8 +1950,53 @@ export async function handleAllMessages(mek, currentConn) {
         }
 
         // 💤 فحص الحالة الحالية (صمت / نوم) قبل تنفيذ أي أمر جديد
+        const allGroupsMuteKey = `${botIdKey}__ALL_GROUPS__`;
+        const isAllGroupsMuted = botMuteMap.get(allGroupsMuteKey) || false;
         const isCurrentRoomSleeping = botSleepMap.get(roomKey) || false;
-        const isCurrentRoomMuted = botMuteMap.get(roomKey) || false;
+        const isCurrentRoomMuted = (botMuteMap.get(roomKey) || false) || (isRealGroup && isAllGroupsMuted);
+
+        // 🤫 [أمر اسكت / اتكلم في كل الجروبات (يعمل في الخاص أو أي جروب ويسكت/يشغل البوت في كل الجروبات)]
+        const isAllGroupsMuteCmd = /^(?:اسكت|اسكتي|اخرس|اخرسي|صمت)\s+(?:في\s+)?(?:كل|جميع)\s+(?:ال)?(?:جروبات|قروبات|رومات|مجموعات)$/i.test(normalizedBody);
+        const isAllGroupsUnmuteCmd = /^(?:اتكلم|اتكلمي|اصحي|اصحى|اصحا|صحي|شغل|شغلي|تشغيل|فك\s*صمت|فك\s*كتم|الغاء\s*صمت)\s+(?:في\s+)?(?:كل|جميع)\s+(?:ال)?(?:جروبات|قروبات|رومات|مجموعات)$/i.test(normalizedBody);
+
+        if (isAllGroupsMuteCmd || isAllGroupsUnmuteCmd) {
+            if (!isSleepOwner && !mek.key?.fromMe) {
+                if (isRealGroup) return;
+                await respondWithStrictTiming('❌', async () => {
+                    await currentConn.sendMessage(from, { text: '❌ هذا الأمر مخصص للحج وأصحاب البوت فقط! 👑' }, { quoted: mek });
+                });
+                return;
+            }
+
+            const masterTitle = isAbsoluteOwner ? 'يا حاج شادو يا غالي يا كبير' : 'يا صاحب البوت';
+            if (isAllGroupsMuteCmd) {
+                setRoomMute(allGroupsMuteKey);
+                await respondWithStrictTiming('🤫', async () => {
+                    await currentConn.sendMessage(from, {
+                        text: `🤫 *أمرك ${masterTitle}! تم كتم صوت بوت (${botName}) بالكامل في كل الجروبات بنجاح.* 🤐\nلن يرد البوت في أي جروب نهائياً (ويظل شغالاً معك في الخاص).\n💡 لإعادة تشغيله في كل الجروبات أرسل هنا أو في أي جروب: *(اتكلم في كل الجروبات)* أو *(اصحي في كل الجروبات)*.`
+                    }, { quoted: mek });
+                });
+                return;
+            }
+
+            // فك الصمت عن كل الجروبات (بما فيها أي جروب تم كتمه فردياً لهذا البوت)
+            botMuteMap.delete(allGroupsMuteKey);
+            const prefix = `${botIdKey}_`;
+            for (const key of Array.from(botMuteMap.keys())) {
+                if (key.startsWith(prefix) && key.endsWith('@g.us')) {
+                    botMuteMap.delete(key);
+                }
+            }
+            clearRoomState(allGroupsMuteKey);
+            if (isRealGroup) clearRoomState(roomKey);
+
+            await respondWithStrictTiming('⚡', async () => {
+                await currentConn.sendMessage(from, {
+                    text: `⚡ *صباح الفل ${masterTitle}! تم فك الصمت وتشغيل بوت (${botName}) في كل الجروبات وعاد للعمل بكامل طاقته!* 🚀🔥`
+                }, { quoted: mek });
+            });
+            return;
+        }
 
         // 🎮 [أوامر التحكم الشاملة: وقف / شغل / نام / اصحي / اسكت / اتكلم مع التخصيص بالاسم وعزل البوتات]
         const ctrlAction = parseControlAction(normalizedBody, myNames, [...otherBotNames, ...otherCallNames]);
@@ -2047,8 +2092,11 @@ export async function handleAllMessages(mek, currentConn) {
                     return;
                 } else {
                     const wasSleeping = botSleepMap.get(roomKey) || false;
-                    const wasMuted = botMuteMap.get(roomKey) || false;
+                    const wasMuted = (botMuteMap.get(roomKey) || false) || (isRealGroup && isAllGroupsMuted);
                     clearRoomState(roomKey);
+                    if (isRealGroup && isAllGroupsMuted) {
+                        clearRoomState(allGroupsMuteKey);
+                    }
 
                     await respondWithStrictTiming('⚡', async () => {
                         if (wasSleeping || wasMuted) {
