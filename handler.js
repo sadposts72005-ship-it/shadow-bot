@@ -15,6 +15,7 @@ import fontsModule, { handleFontsCommand } from './plugins/fonts.js';
 import translateModule, { handleTranslateCommand, checkTranslateSession } from './plugins/translate.js';
 import downloaderModule, { handleConvertCommand, checkConvertSession } from './plugins/downloader.js';
 import datelsHandler, { extractMessageBody, extractTarget } from './plugins/datels.js';
+import { checkPendingSoundStickerAudio } from './plugins/sticker.js';
 import { handleAiCommand } from './plugins/ai.js';
 import { decryptIncomingPollVote, getConnBotIdKey } from './core/polls.js';
 import { dispatchBalancedSubBotPairing, dispatchClusterGroupBroadcast } from './core/bridge_worker.js';
@@ -1484,6 +1485,12 @@ export async function handleAllMessages(mek, currentConn) {
         // 🔓 جلب النص بأعلى مرونة لفك تشفير كافة أنواع الرسائل
         const body = extractMessageBody(mek);
         let textLower = body.toLowerCase().trim();
+
+        // 🎛️ استكمال الخطوة الثانية لأمر (تركيب صوت) عند إرسال فويس/ملف صوت (بدون نص) أو الإلغاء
+        if (await checkPendingSoundStickerAudio(mek, currentConn, textLower)) {
+            return;
+        }
+
         if (!textLower) {
             await handleEarlyDmAutoReplyIfNeeded(mek, currentConn, from, sender, cleanSender);
             return;

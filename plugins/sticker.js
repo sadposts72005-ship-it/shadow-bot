@@ -376,6 +376,299 @@ export function convertVideoToAudio(vidBuffer, options = {}) {
 }
 
 /**
+ * تحويل أي ملف صوتي / فويس إلى Opus OGG متوافق مع استيكر الصوت (حتى 40 ثانية)
+ */
+async function convertAudioBufferToOpus(audioBuffer, { maxSeconds = 40, bitrate = '32k' } = {}) {
+    return new Promise((resolve) => {
+        const tmpDir = os.tmpdir();
+        const uid = `${Date.now()}_${Math.floor(Math.random() * 100000)}`;
+        const tmpInput = path.join(tmpDir, `in_aud_${uid}.bin`);
+        const tmpOutput = path.join(tmpDir, `out_aud_${uid}.ogg`);
+
+        let settled = false;
+        let killTimer = null;
+        const done = (res) => {
+            if (settled) return;
+            settled = true;
+            if (killTimer) clearTimeout(killTimer);
+            try { if (fs.existsSync(tmpInput)) fs.unlinkSync(tmpInput); } catch (_) {}
+            try { if (fs.existsSync(tmpOutput)) fs.unlinkSync(tmpOutput); } catch (_) {}
+            resolve(res);
+        };
+
+        try {
+            fs.writeFileSync(tmpInput, audioBuffer);
+            const args = ['-y', '-threads', '1', '-i', tmpInput, '-vn'];
+            if (maxSeconds && maxSeconds > 0) {
+                args.push('-t', String(maxSeconds));
+            }
+            args.push(
+                '-c:a', 'libopus',
+                '-b:a', String(bitrate),
+                '-ac', '1',
+                '-avoid_negative_ts', 'make_zero',
+                tmpOutput
+            );
+
+            const ff = spawn(getStickerFfmpegBin(), args);
+            killTimer = setTimeout(() => {
+                try { ff.kill('SIGKILL'); } catch (_) {}
+                done(null);
+            }, 25000);
+
+            ff.on('close', (code) => {
+                if (code === 0 && fs.existsSync(tmpOutput)) {
+                    try {
+                        const outBuf = fs.readFileSync(tmpOutput);
+                        if (outBuf && outBuf.length > 0) return done(outBuf);
+                    } catch (_) {}
+                }
+                done(null);
+            });
+
+            ff.on('error', (err) => {
+                console.error('⚠️ FFmpeg error during audio-to-opus:', err.message);
+                done(null);
+            });
+        } catch (e) {
+            console.error('⚠️ Exception during audio-to-opus conversion:', e.message);
+            done(null);
+        }
+    });
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 🎛️ جلسات تركيب الصوت على استيكر/فيديو (خطوتين) — محدودة لحماية رام 256 MB
+// ═════════════════════════════════════════════════════════════════════════════
+const pendingSoundStickerMerge = new Map();
+const MAX_PENDING_SOUND_MERGES = 15;
+const PENDING_SOUND_MERGE_TTL_MS = 2 * 60 * 1000;
+const MAX_CUSTOM_AUDIO_BYTES = 10 * 1024 * 1024;
+
+function getPendingMergeSessionKey(mek, currentConn) {
+    const botKey = (currentConn?.user?.id || 'main').split(':')[0].replace(/[^0-9]/g, '') || 'main';
+    const from = mek.key?.remoteJid || mek.chat || '';
+    const rawSender = mek.key?.participant || mek.key?.remoteJid || '';
+    const cleanSender = rawSender.split('@')[0].split(':')[0].replace(/[^0-9]/g, '') || rawSender;
+    return `${botKey}_${from}_${cleanSender}`;
+}
+
+function clearPendingMergeSession(sessionKey) {
+    const existing = pendingSoundStickerMerge.get(sessionKey);
+    if (!existing) return;
+    if (existing.timer) clearTimeout(existing.timer);
+    existing.stampedSticker = null;
+    pendingSoundStickerMerge.delete(sessionKey);
+}
+
+function setPendingMergeSession(sessionKey, data) {
+    clearPendingMergeSession(sessionKey);
+    while (pendingSoundStickerMerge.size >= MAX_PENDING_SOUND_MERGES) {
+        const oldestKey = pendingSoundStickerMerge.keys().next().value;
+        if (!oldestKey) break;
+        clearPendingMergeSession(oldestKey);
+    }
+    const timer = setTimeout(() => {
+        clearPendingMergeSession(sessionKey);
+    }, PENDING_SOUND_MERGE_TTL_MS);
+    if (typeof timer.unref === 'function') timer.unref();
+    pendingSoundStickerMerge.set(sessionKey, {
+        ...data,
+        createdAt: Date.now(),
+        timer
+    });
+}
+
+/**
+ * استخراج رسالة صوتية (فويس أو ملف صوت) من الرسالة الحالية أو الريبلاي
+ */
+async function extractAudioFromMessageOrQuoted(mek, currentConn = null) {
+    let msg = mek.message;
+    while (msg?.ephemeralMessage || msg?.viewOnceMessage || msg?.viewOnceMessageV2 || msg?.documentWithCaptionMessage) {
+        msg = msg.ephemeralMessage?.message ||
+              msg.viewOnceMessage?.message ||
+              msg.viewOnceMessageV2?.message ||
+              msg.documentWithCaptionMessage?.message || msg;
+    }
+
+    if (msg?.audioMessage) {
+        const len = Number(msg.audioMessage.fileLength || 0);
+        if (len > MAX_CUSTOM_AUDIO_BYTES) return { tooLarge: true };
+        const buf = await downloadMedia(msg.audioMessage, 'audio', mek, currentConn);
+        if (buf && buf.length > 0) {
+            return { buffer: buf, seconds: Number(msg.audioMessage.seconds || 0), mimetype: msg.audioMessage.mimetype || '' };
+        }
+    }
+
+    if (msg?.documentMessage && /^audio\//i.test(msg.documentMessage.mimetype || '')) {
+        const len = Number(msg.documentMessage.fileLength || 0);
+        if (len > MAX_CUSTOM_AUDIO_BYTES) return { tooLarge: true };
+        const buf = await downloadMedia(msg.documentMessage, 'document', mek, currentConn);
+        if (buf && buf.length > 0) {
+            return { buffer: buf, seconds: 0, mimetype: msg.documentMessage.mimetype || '' };
+        }
+    }
+
+    const ctxInfo = msg?.extendedTextMessage?.contextInfo ||
+                    mek.message?.extendedTextMessage?.contextInfo ||
+                    msg?.audioMessage?.contextInfo;
+    let quoted = ctxInfo?.quotedMessage;
+    if (quoted) {
+        while (quoted.ephemeralMessage || quoted.viewOnceMessage || quoted.viewOnceMessageV2 || quoted.documentWithCaptionMessage) {
+            quoted = quoted.ephemeralMessage?.message ||
+                     quoted.viewOnceMessage?.message ||
+                     quoted.viewOnceMessageV2?.message ||
+                     quoted.documentWithCaptionMessage?.message || quoted;
+        }
+        const quotedMek = {
+            key: {
+                remoteJid: mek.key?.remoteJid || mek.chat,
+                id: ctxInfo?.stanzaId,
+                participant: ctxInfo?.participant
+            },
+            message: quoted
+        };
+        if (quoted.audioMessage) {
+            const len = Number(quoted.audioMessage.fileLength || 0);
+            if (len > MAX_CUSTOM_AUDIO_BYTES) return { tooLarge: true };
+            const buf = await downloadMedia(quoted.audioMessage, 'audio', quotedMek, currentConn);
+            if (buf && buf.length > 0) {
+                return { buffer: buf, seconds: Number(quoted.audioMessage.seconds || 0), mimetype: quoted.audioMessage.mimetype || '' };
+            }
+        }
+        if (quoted.documentMessage && /^audio\//i.test(quoted.documentMessage.mimetype || '')) {
+            const len = Number(quoted.documentMessage.fileLength || 0);
+            if (len > MAX_CUSTOM_AUDIO_BYTES) return { tooLarge: true };
+            const buf = await downloadMedia(quoted.documentMessage, 'document', quotedMek, currentConn);
+            if (buf && buf.length > 0) {
+                return { buffer: buf, seconds: 0, mimetype: quoted.documentMessage.mimetype || '' };
+            }
+        }
+    }
+
+    return null;
+}
+
+/**
+ * إرسال استيكر صوتي مدمج أصلي (stickerMessage + audioStickerMessage)
+ */
+async function sendSoundStickerMessage(currentConn, from, stampedSticker, audioBuf, durationSec, quotedMek, isAnimated = true) {
+    if (!audioBuf || audioBuf.length === 0 || typeof currentConn.waUploadToServer !== 'function' || typeof currentConn.relayMessage !== 'function') {
+        return false;
+    }
+    try {
+        const audioMediaPayload = {
+            audio: audioBuf,
+            mimetype: 'audio/ogg; codecs=opus',
+            ptt: true,
+            ...(durationSec > 0 ? { seconds: Math.max(1, Math.min(40, Math.round(durationSec))) } : {})
+        };
+        const [resStk, resAud] = await Promise.all([
+            prepareWAMessageMedia({ sticker: stampedSticker }, { upload: currentConn.waUploadToServer }),
+            prepareWAMessageMedia(audioMediaPayload, { upload: currentConn.waUploadToServer })
+        ]);
+
+        if (resStk?.stickerMessage && resAud?.audioMessage) {
+            const stickerMsg = {
+                ...resStk.stickerMessage,
+                isAnimated: Boolean(isAnimated),
+                audioMessage: resAud.audioMessage
+            };
+
+            const soundStickerContent = {
+                stickerMessage: stickerMsg,
+                audioStickerMessage: {
+                    message: {
+                        stickerMessage: stickerMsg
+                    }
+                }
+            };
+
+            const waMsg = generateWAMessageFromContent(from, soundStickerContent, {
+                quoted: quotedMek,
+                userJid: currentConn.user?.id
+            });
+
+            await currentConn.relayMessage(from, waMsg.message, { messageId: waMsg.key.id });
+            return true;
+        }
+    } catch (relayErr) {
+        console.error('⚠️ [Sound Sticker native packaging error]:', relayErr.message);
+    }
+    return false;
+}
+
+/**
+ * فحص واستكمال الخطوة الثانية لأمر (تركيب صوت) عند إرسال المستخدم للفويس/الصوت أو الإلغاء
+ */
+export async function checkPendingSoundStickerAudio(mek, currentConn, rawText = '') {
+    if (pendingSoundStickerMerge.size === 0) return false;
+    const from = mek.key?.remoteJid || mek.chat;
+    if (!from) return false;
+
+    const sessionKey = getPendingMergeSessionKey(mek, currentConn);
+    const session = pendingSoundStickerMerge.get(sessionKey);
+    if (!session) return false;
+
+    // فحص أمر الإلغاء النصي
+    const normText = normalizeArabic((rawText || '').trim().toLowerCase());
+    if (/^(?:الغاء|الغي|كنسل|وقف|cancel)$/i.test(normText)) {
+        clearPendingMergeSession(sessionKey);
+        await currentConn.sendMessage(from, { react: { text: '✅', key: mek.key } }).catch(() => {});
+        await currentConn.sendMessage(from, { text: '✅ تم إلغاء عملية تركيب الصوت على الاستيكر.' }, { quoted: mek }).catch(() => {});
+        return true;
+    }
+
+    // فحص وجود رسالة صوتية مباشرة أو مقتبسة
+    const audioObj = await extractAudioFromMessageOrQuoted(mek, currentConn);
+    if (!audioObj) return false;
+
+    if (audioObj.tooLarge) {
+        await currentConn.sendMessage(from, { react: { text: '⚠️', key: mek.key } }).catch(() => {});
+        await currentConn.sendMessage(from, { text: '⚠️ حجم ملف الصوت كبير جداً (الحد الأقصى 10 ميجا). ابعت صوت أصغر أو اكتب *الغاء*.' }, { quoted: mek }).catch(() => {});
+        return true;
+    }
+
+    // سحب الجلسة ومسحها من القائمة فوراً لمنع التكرار
+    const stampedSticker = session.stampedSticker;
+    const isAnimated = Boolean(session.isAnimated);
+    if (session.timer) clearTimeout(session.timer);
+    session.stampedSticker = null;
+    pendingSoundStickerMerge.delete(sessionKey);
+
+    try {
+        await currentConn.sendMessage(from, { react: { text: '⏳', key: mek.key } }).catch(() => {});
+        let opusBuf = await convertAudioBufferToOpus(audioObj.buffer, { maxSeconds: 40 });
+        audioObj.buffer = null;
+
+        if (!opusBuf || opusBuf.length === 0) {
+            await currentConn.sendMessage(from, { react: { text: '❌', key: mek.key } }).catch(() => {});
+            await currentConn.sendMessage(from, { text: '❌ فشل تجهيز الصوت لتركيبه على الاستيكر، تأكد من صحة الملف الصوتي وحاول تاني.' }, { quoted: mek }).catch(() => {});
+            return true;
+        }
+
+        const audioDurSec = Math.min(40, Number(audioObj.seconds || 0) || 0);
+        const sentOk = await sendSoundStickerMessage(currentConn, from, stampedSticker, opusBuf, audioDurSec, mek, isAnimated);
+        opusBuf = null;
+
+        if (!sentOk) {
+            await currentConn.sendMessage(from, { sticker: stampedSticker }, { quoted: mek }).catch(() => {});
+            await currentConn.sendMessage(from, { react: { text: '⚠️', key: mek.key } }).catch(() => {});
+        } else {
+            await currentConn.sendMessage(from, { react: { text: '✅', key: mek.key } }).catch(() => {});
+        }
+    } catch (err) {
+        console.error('⚠️ [Pending Sound Sticker Merge Error]:', err.message);
+        await currentConn.sendMessage(from, { react: { text: '❌', key: mek.key } }).catch(() => {});
+    } finally {
+        if (typeof global.gc === 'function') {
+            try { global.gc(); } catch (_) {}
+        }
+    }
+    return true;
+}
+
+/**
  * تنزيل ميديا من رسالة Baileys
  */
 async function downloadMedia(mediaMessage, type, targetMek = null, currentConn = null) {
@@ -422,7 +715,9 @@ async function extractMediaFromMessageOrQuoted(mek, currentConn = null) {
     }
     if (msg?.stickerMessage) {
         const buf = await downloadMedia(msg.stickerMessage, 'sticker', mek, currentConn);
-        if (buf && buf.length > 0) return { buffer: buf, type: 'sticker' };
+        if (buf && buf.length > 0) {
+            return { buffer: buf, type: 'sticker', isAnimated: Boolean(msg.stickerMessage.isAnimated) || buf.includes(Buffer.from('ANIM')) };
+        }
     }
     if (msg?.videoMessage && (!msg.videoMessage.seconds || msg.videoMessage.seconds <= 300)) {
         const buf = await downloadMedia(msg.videoMessage, 'video', mek, currentConn);
@@ -459,7 +754,9 @@ async function extractMediaFromMessageOrQuoted(mek, currentConn = null) {
         }
         if (quoted.stickerMessage) {
             const buf = await downloadMedia(quoted.stickerMessage, 'sticker', quotedMek, currentConn);
-            if (buf && buf.length > 0) return { buffer: buf, type: 'sticker' };
+            if (buf && buf.length > 0) {
+                return { buffer: buf, type: 'sticker', isAnimated: Boolean(quoted.stickerMessage.isAnimated) || buf.includes(Buffer.from('ANIM')) };
+            }
         }
         if (quoted.videoMessage && (!quoted.videoMessage.seconds || quoted.videoMessage.seconds <= 300)) {
             const buf = await downloadMedia(quoted.videoMessage, 'video', quotedMek, currentConn);
@@ -478,17 +775,100 @@ export async function handleStickerCommand(mek, currentConn, rawBody) {
         const body = rawBody || '';
         const normalized = normalizeArabic(body.trim().toLowerCase());
 
+        // فحص هل النص يمثل أمر تركيب صوت مخصص على فيديو أو استيكر (خطوتين)
+        const isCustomSoundMergeCmd = /^(?:تركيب\s*صوت|ركب\s*صوت|دمج\s*صوت|استيكر\s*تركيب|ستيكر\s*تركيب|ملصق\s*تركيب|استيكر\s*دمج|ستيكر\s*دمج|استيكر\s*صوت\s*تركيب|ستيكر\s*صوت\s*تركيب|استيكر\s*صوت\s*تاني|ستيكر\s*صوت\s*تاني)(\s|$)/i.test(normalized);
+
         // فحص هل النص يمثل أمر استيكر صوت أو استيكر فيديو (بدون صوت)
-        const isSoundStickerCmd = /^(?:استيكر\s*صوت|استيكر\s*بالصوت|ستيكر\s*صوت|ستيكر\s*بالصوت|ملصق\s*صوت|ملصق\s*بالصوت|sound\s*sticker|sticker\s*sound)(\s|$)/i.test(normalized);
-        const isVideoStickerCmd = !isSoundStickerCmd && /^(?:استيكر\s*فيديو|ستيكر\s*فيديو|ملصق\s*فيديو|فيديو\s*استيكر|video\s*sticker|sticker\s*video)(\s|$)/i.test(normalized);
+        const isSoundStickerCmd = !isCustomSoundMergeCmd && /^(?:استيكر\s*صوت|استيكر\s*بالصوت|ستيكر\s*صوت|ستيكر\s*بالصوت|ملصق\s*صوت|ملصق\s*بالصوت|sound\s*sticker|sticker\s*sound)(\s|$)/i.test(normalized);
+        const isVideoStickerCmd = !isCustomSoundMergeCmd && !isSoundStickerCmd && /^(?:استيكر\s*فيديو|ستيكر\s*فيديو|ملصق\s*فيديو|فيديو\s*استيكر|video\s*sticker|sticker\s*video)(\s|$)/i.test(normalized);
 
         // فحص هل النص يمثل أمر استيكر عادي أو سرقة وتعديل حقوق
-        const isStickerCmd = !isSoundStickerCmd && !isVideoStickerCmd && /^(?:استيكر|ستيكر|ملصق|sticker|s|سرق[هة]|اسرق|تعديل\s*(?:حقوق|حقيق)(?:\s*استيكر)?|استيكر\s*(?:حقوق|حقيق)|ستيكر\s*(?:حقوق|حقيق)|سرقة\s*استيكر|سرقة\s*الاستيكر|سرقه\s*استيكر|سرقه\s*الاستيكر)(\s|$)/i.test(normalized);
+        const isStickerCmd = !isCustomSoundMergeCmd && !isSoundStickerCmd && !isVideoStickerCmd && /^(?:استيكر|ستيكر|ملصق|sticker|s|سرق[هة]|اسرق|تعديل\s*(?:حقوق|حقيق)(?:\s*استيكر)?|استيكر\s*(?:حقوق|حقيق)|ستيكر\s*(?:حقوق|حقيق)|سرقة\s*استيكر|سرقة\s*الاستيكر|سرقه\s*استيكر|سرقه\s*الاستيكر)(\s|$)/i.test(normalized);
 
-        if (!isSoundStickerCmd && !isVideoStickerCmd && !isStickerCmd) return false;
+        if (!isCustomSoundMergeCmd && !isSoundStickerCmd && !isVideoStickerCmd && !isStickerCmd) return false;
 
         const from = mek.key?.remoteJid || mek.chat;
         if (!from) return false;
+
+        // ══════════════════════════════════════════════════════════════════
+        // 🎛️ [مسار أمر تركيب صوت مخصص على فيديو أو استيكر — خطوتين]
+        // ══════════════════════════════════════════════════════════════════
+        if (isCustomSoundMergeCmd) {
+            let customAuthor = null;
+            const matchMergeRights = body.match(/^(?:تركيب\s*صوت|ركب\s*صوت|دمج\s*صوت|(?:استيكر|ستيكر|ملصق)\s*(?:تركيب|دمج|صوت\s*تركيب|صوت\s*تاني))\s*(?:حقوق|حقيق|حقوقه|حقوقي|حقوقها)?\s*[:\-]?\s*(.+)$/i);
+            if (matchMergeRights && matchMergeRights[1]) {
+                const parsed = matchMergeRights[1].trim();
+                if (parsed && !/^(حقوق|حقوقه|حقوقي|صوت|تركيب|دمج|تاني)$/i.test(parsed)) {
+                    customAuthor = parsed;
+                }
+            }
+            if (!customAuthor && normalized.includes('شادو')) {
+                customAuthor = 'شادو';
+            }
+
+            const packname = 'Shadow Bot';
+            const author = customAuthor ? customAuthor : 'Shadow Bot';
+            const mediaObj = await extractMediaFromMessageOrQuoted(mek, currentConn);
+
+            if (!mediaObj || !mediaObj.buffer) {
+                await delay(1000);
+                await currentConn.sendMessage(from, { react: { text: '💡', key: mek.key } }).catch(() => {});
+                await currentConn.sendMessage(from, {
+                    text: `🎛️ *طريقة تركيب صوت على فيديو أو استيكر:* ✨\n\n` +
+                          `*الخطوة 1️⃣:* ابعت *فيديو* أو *استيكر* (أو صورة) واكتب في الكابشن *تركيب صوت* — أو اعمل *ريبلاي* عليه واكتب *تركيب صوت* 🎥🖼️\n` +
+                          `*الخطوة 2️⃣:* بعد ما البوت يرد عليك، ابعت *الفويس أو الصوت* اللي عايز تركّبه عليه (أو اعمل ريبلاي على أي فويس) وهيبعتلك *استيكر صوت* جاهز فوراً! 🔊✨\n\n` +
+                          `🏷️ *عايز حقوقك على الاستيكر؟*\n` +
+                          `اكتب: *تركيب صوت حقوق [اسمك]*\n` +
+                          `❌ للإلغاء في أي وقت اكتب: *الغاء*`
+                }, { quoted: mek });
+                return true;
+            }
+
+            await delay(1000);
+            await currentConn.sendMessage(from, { react: { text: '⏳', key: mek.key } }).catch(() => {});
+
+            let webpBuf = null;
+            let isAnimated = false;
+            if (mediaObj.type === 'sticker') {
+                webpBuf = mediaObj.buffer;
+                isAnimated = Boolean(mediaObj.isAnimated);
+            } else if (mediaObj.type === 'video') {
+                webpBuf = await convertVideoToWebp(mediaObj.buffer, { fullDuration: true, durationSec: Number(mediaObj.seconds || 0), maxSecondsCap: 40 });
+                isAnimated = true;
+            } else if (mediaObj.type === 'image') {
+                webpBuf = await convertImageToWebp(mediaObj.buffer);
+                isAnimated = false;
+            }
+            mediaObj.buffer = null;
+
+            if (!webpBuf || webpBuf.length === 0) {
+                await currentConn.sendMessage(from, { react: { text: '❌', key: mek.key } }).catch(() => {});
+                await currentConn.sendMessage(from, { text: '❌ فشل تجهيز الاستيكر/الفيديو، جرب تاني بفيديو أو استيكر سليم.' }, { quoted: mek });
+                return true;
+            }
+
+            const stampedSticker = await addExif(webpBuf, packname, author);
+            webpBuf = null;
+
+            const sessionKey = getPendingMergeSessionKey(mek, currentConn);
+            setPendingMergeSession(sessionKey, {
+                stampedSticker,
+                isAnimated
+            });
+
+            await currentConn.sendMessage(from, { react: { text: '🎙️', key: mek.key } }).catch(() => {});
+            await currentConn.sendMessage(from, {
+                text: `✅ *تم تجهيز الاستيكر بنجاح!* 🎬✨\n\n` +
+                      `🎙️ *الخطوة 2️⃣:* ابعت دلوقتي *الفويس أو ملف الصوت* اللي عايز تركّبه عليه (أو اعمل ريبلاي على أي فويس في الشات).\n` +
+                      `⏱️ _الحد الأقصى للصوت: 40 ثانية | المهلة: دقيقتين._\n` +
+                      `❌ للإلغاء اكتب: *الغاء*`
+            }, { quoted: mek });
+
+            if (typeof global.gc === 'function') {
+                try { global.gc(); } catch (_) {}
+            }
+            return true;
+        }
 
         // ══════════════════════════════════════════════════════════════════
         // 🔊🎬 [مسار أوامر استيكر صوت / استيكر فيديو - تحويل كامل مدة الفيديو إلى استيكر متحرك]
@@ -569,46 +949,8 @@ export async function handleStickerCommand(mek, currentConn, rawBody) {
 
             // إرسال الاستيكر بالصوت المدمج لأمر (استيكر صوت)، أو استيكر متحرك صامت لأمر (استيكر فيديو)
             let sentSuccessfully = false;
-            if (isSoundStickerCmd && audioBuf && audioBuf.length > 0 && typeof currentConn.waUploadToServer === 'function' && typeof currentConn.relayMessage === 'function') {
-                try {
-                    const audioMediaPayload = {
-                        audio: audioBuf,
-                        mimetype: 'audio/ogg; codecs=opus',
-                        ptt: true,
-                        ...(videoDurSec > 0 ? { seconds: Math.max(1, Math.round(videoDurSec)) } : {})
-                    };
-                    const [resStk, resAud] = await Promise.all([
-                        prepareWAMessageMedia({ sticker: stampedSticker }, { upload: currentConn.waUploadToServer }),
-                        prepareWAMessageMedia(audioMediaPayload, { upload: currentConn.waUploadToServer })
-                    ]);
-
-                    if (resStk?.stickerMessage && resAud?.audioMessage) {
-                        const stickerMsg = {
-                            ...resStk.stickerMessage,
-                            isAnimated: true,
-                            audioMessage: resAud.audioMessage
-                        };
-
-                        const soundStickerContent = {
-                            stickerMessage: stickerMsg,
-                            audioStickerMessage: {
-                                message: {
-                                    stickerMessage: stickerMsg
-                                }
-                            }
-                        };
-
-                        const waMsg = generateWAMessageFromContent(from, soundStickerContent, {
-                            quoted: mek,
-                            userJid: currentConn.user?.id
-                        });
-
-                        await currentConn.relayMessage(from, waMsg.message, { messageId: waMsg.key.id });
-                        sentSuccessfully = true;
-                    }
-                } catch (relayErr) {
-                    console.error('⚠️ [Sound Sticker native packaging error]:', relayErr.message);
-                }
+            if (isSoundStickerCmd && audioBuf && audioBuf.length > 0) {
+                sentSuccessfully = await sendSoundStickerMessage(currentConn, from, stampedSticker, audioBuf, videoDurSec, mek, true);
             }
 
             // الإرسال الاعتيادي للاستيكر المتحرك (لأمر استيكر فيديو أو عند تعذر تغليف الصوت)
