@@ -241,12 +241,21 @@ function runFfmpegVideoToWebp(tmpInput, tmpOutput, { size, fps, quality, maxSeco
  * تحويل فيديو أو GIF إلى ستيكر متحرك WebP سلس وسريع حتى 40 ثانية دون تعليق
  */
 export async function convertVideoToWebp(vidBuffer, options = {}) {
+    if (!vidBuffer || vidBuffer.length > 14 * 1024 * 1024) {
+        return null;
+    }
+    const rssMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
+    if (rssMb >= 205 || global.__shadowVideoStickerBusy) {
+        return null;
+    }
+    global.__shadowVideoStickerBusy = true;
     const randId = Math.random().toString(36).substring(2, 8);
     const tmpInput = path.join(os.tmpdir(), `stk_vid_in_${Date.now()}_${randId}.mp4`);
     const tmpOutput = path.join(os.tmpdir(), `stk_vid_out_${Date.now()}_${randId}.webp`);
     const MAX_STICKER_SECONDS = Math.min(40, Number(options.maxSecondsCap) || 40);
 
     const cleanup = () => {
+        global.__shadowVideoStickerBusy = false;
         try { if (fs.existsSync(tmpInput)) fs.unlinkSync(tmpInput); } catch (_) {}
         try { if (fs.existsSync(tmpOutput)) fs.unlinkSync(tmpOutput); } catch (_) {}
     };

@@ -153,9 +153,11 @@ function getSubBotsDataForBridge() {
     return [];
 }
 
-async function rtdbGet(relPath) {
+async function rtdbGet(relPath, timeoutMs = 10000) {
     try {
-        const res = await fetch(`${RTDB_URL}/${relPath}.json`);
+        const res = await fetch(`${RTDB_URL}/${relPath}.json`, {
+            signal: AbortSignal.timeout(timeoutMs)
+        });
         if (!res.ok) return null;
         const text = await res.text();
         if (!text || text === 'null') return null;
@@ -165,18 +167,40 @@ async function rtdbGet(relPath) {
     }
 }
 
-async function rtdbPut(relPath, body) {
-    const res = await fetch(`${RTDB_URL}/${relPath}.json?print=silent`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body)
-    });
-    return res.ok;
+async function rtdbPut(relPath, body, timeoutMs = 10000) {
+    try {
+        const res = await fetch(`${RTDB_URL}/${relPath}.json?print=silent`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+            signal: AbortSignal.timeout(timeoutMs)
+        });
+        return res.ok;
+    } catch (_) {
+        return false;
+    }
 }
 
-async function rtdbDelete(relPath) {
+async function rtdbPatch(relPath, body, timeoutMs = 10000) {
     try {
-        await fetch(`${RTDB_URL}/${relPath}.json`, { method: 'DELETE' });
+        const res = await fetch(`${RTDB_URL}/${relPath}.json?print=silent`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+            signal: AbortSignal.timeout(timeoutMs)
+        });
+        return res.ok;
+    } catch (_) {
+        return false;
+    }
+}
+
+async function rtdbDelete(relPath, timeoutMs = 10000) {
+    try {
+        await fetch(`${RTDB_URL}/${relPath}.json`, {
+            method: 'DELETE',
+            signal: AbortSignal.timeout(timeoutMs)
+        });
     } catch (_) {}
 }
 
@@ -307,13 +331,19 @@ async function syncWorkerMetaNow() {
         const list = getSubBotsDataForBridge();
         const registeredCount = list.filter(b => b.status === 'active' || b.status === 'stopped' || activePairingSockets.has(b.phone)).length;
         const workingCount = typeof getWorkingSubBotsCount === 'function' ? getWorkingSubBotsCount() : registeredCount;
-        await rtdbPut(`workers/${encodeURIComponent(WORKER_ID)}/meta`, {
+        const payload = {
             workerId: WORKER_ID,
             lastHeartbeat: Date.now(),
             botsCount: workingCount,
             workingBotsCount: workingCount,
             acceptingInstalls: true
-        });
+        };
+        const ok = await rtdbPut(`workers/${encodeURIComponent(WORKER_ID)}/meta`, payload, 8000);
+        if (!ok) {
+            await new Promise(r => setTimeout(r, 2500));
+            payload.lastHeartbeat = Date.now();
+            await rtdbPut(`workers/${encodeURIComponent(WORKER_ID)}/meta`, payload, 10000);
+        }
     } catch (_) {}
 }
 
@@ -897,9 +927,9 @@ export function startBridgeWorker() {
 
     console.log(`\n🔥 [Bridge Worker: ${WORKER_ID}] تم تفعيل الجسر السحابي المباشر عبر Firebase Realtime (SSE Stream) بدون أي حدود طلبات!`);
 
-    // 1. نبضة خفيفة كل دقيقتين لتقليل استهلاك Firebase بشكل كبير مع الحفاظ على دقة توزيع الحمل
+    // 1. نبضة خفيفة كل دقيقة (بمهلة 8 ثواني وإعادة محاولة) لضمان عدم ظهور أي سيرفر كـ متوقف بالغلط
     setTimeout(syncWorkerMetaNow, 800);
-    setInterval(syncWorkerMetaNow, 120000);
+    setInterval(syncWorkerMetaNow, 60000);
 
     // 1b. مزامنة البوتات الشغالة وتنظيف البوتات الميتة تلقائياً كل ساعتين لتوفير استهلاك الباندويث
     setTimeout(() => {
@@ -1049,10 +1079,8 @@ export async function selectBestWorkerForCluster(overrideWorkers = null) {
         if (!Array.isArray(overrideWorkers)) {
             const nextIndex = (rrIndex + 1) % 1000000;
             rtdbPut('lb_state/rrIndex', nextIndex).catch(() => {});
-            // رفع عداد السيرفر المختار فوراً في RTDB لمنع ذهاب طلبين متزامنين لنفس السيرفر
-            rtdbPut(`workers/${encodeURIComponent(chosen.workerId)}/meta`, {
-                workerId: chosen.workerId,
-                lastHeartbeat: chosen.lastHeartbeat || Date.now(),
+            // رفع عداد السيرفر المختار فقط عبر PATCH دون المساس بـ lastHeartbeat أو مسح الحقول الأخرى
+            rtdbPatch(`workers/${encodeURIComponent(chosen.workerId)}/meta`, {
                 botsCount: minLoad + 1
             }).catch(() => {});
         }

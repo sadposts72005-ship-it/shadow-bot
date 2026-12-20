@@ -79,27 +79,22 @@ function trimAllRuntimeCaches(aggressive = false) {
 setInterval(() => {
     try {
         const rssMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
-        if (rssMb >= 175) {
-            trimAllRuntimeCaches(rssMb >= 195);
+        if (rssMb >= 155) {
+            trimAllRuntimeCaches(rssMb >= 180);
             if (typeof global.gc === 'function') {
                 try { global.gc(); } catch (_) {}
             }
             const afterMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
-            if (afterMb >= 225) {
+            if (afterMb >= 210) {
                 _highRssStrikes++;
-                console.warn(`⚠️ [RAM Guard] استهلاك الرام مرتفع (${afterMb} MB / 256 MB) - تحذير ${_highRssStrikes}/3`);
-                if (_highRssStrikes >= 3) {
-                    console.error('🔄 [RAM Guard] تجاوز الحد الآمن للرام باستمرار؛ إعادة تشغيل نظيفة قبل تدخل OOM Killer لحماية الجلسات...');
-                    setTimeout(() => process.exit(1), 500);
+                if (_highRssStrikes === 1 || _highRssStrikes % 6 === 0) {
+                    console.warn(`⚠️ [RAM Guard] الرام مرتفع (${afterMb} MB / 256 MB) — تم تفريغ الكاشات وتأجيل المهام الثقيلة لحماية السيرفر بدون إيقافه.`);
                 }
             } else {
                 _highRssStrikes = 0;
             }
         } else {
             _highRssStrikes = 0;
-            if (typeof global.gc === 'function') {
-                try { global.gc(); } catch (_) {}
-            }
         }
     } catch (_) {}
 }, 20000);
@@ -114,7 +109,7 @@ async function runSafeDiskMaintenance() {
             if (!fs.existsSync(dir)) continue;
             const entries = await fs.promises.readdir(dir).catch(() => []);
             for (const name of entries) {
-                if (dir === os.tmpdir() && !/^(?:shadow_song_|shadow_dl_|shadow_vid_|shadow_audio_|temp_)/i.test(name)) continue;
+                if (dir === os.tmpdir() && !/^(?:shadow_song_|shadow_dl_|shadow_vid_|shadow_audio_|stk_|tts_|temp_)/i.test(name)) continue;
                 const fp = path.join(dir, name);
                 const st = await fs.promises.stat(fp).catch(() => null);
                 if (st?.isFile() && (now - st.mtimeMs) > TEMP_MAX_AGE_MS) {
