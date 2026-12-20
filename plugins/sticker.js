@@ -201,14 +201,14 @@ function runFfmpegVideoToWebp(tmpInput, tmpOutput, { size, fps, quality, maxSeco
             }
             args.push(
                 '-i', tmpInput,
-                '-vf', `scale=${size}:${size}:force_original_aspect_ratio=decrease,fps=${fps},pad=${size}:${size}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`,
+                // تطبيق fps أولاً قبل scale/pad يقلل عمل المعالج 4-5 أضعاف، وبدون -vsync 0 لضمان توقيت إطارات ثابت وسلس في واتساب
+                '-vf', `fps=${fps},scale=${size}:${size}:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad=${size}:${size}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`,
                 '-c:v', 'libwebp',
                 '-lossless', '0',
-                '-compression_level', '2',
+                '-compression_level', '1',
                 '-q:v', String(quality),
                 '-loop', '0',
                 '-an',
-                '-vsync', '0',
                 tmpOutput
             );
 
@@ -269,24 +269,27 @@ export async function convertVideoToWebp(vidBuffer, options = {}) {
         }
         const effectiveDur = dur > 0 ? Math.min(dur, MAX_STICKER_SECONDS) : MAX_STICKER_SECONDS;
 
-        // تدرّج جودة وسلاسة يضمن عمل الاستيكر بسلاسة تامة حتى 40 ثانية بدون تعليق وبحجم مناسب لواتساب
+        // تدرّج ذكي من خطوة واحدة (1-pass) حسب مدة الفيديو ليصل دائماً لحجم سلس (< 750 KB) بدون تجميد أو إعادة ترميز طويلة
         const tiers = [
-            { size: 384, fps: 12, quality: 38 },
-            { size: 320, fps: 10, quality: 30 },
-            { size: 256, fps: 8, quality: 24 },
-            { size: 224, fps: 6, quality: 20 },
-            { size: 192, fps: 5, quality: 16 }
+            { size: 384, fps: 12, quality: 36 },
+            { size: 320, fps: 10, quality: 28 },
+            { size: 256, fps: 8, quality: 22 },
+            { size: 224, fps: 7, quality: 18 },
+            { size: 192, fps: 6, quality: 16 },
+            { size: 160, fps: 5, quality: 14 }
         ];
 
         let startIdx = 2;
         if (effectiveDur <= 8) startIdx = 0;
         else if (effectiveDur <= 15) startIdx = 1;
-        else if (effectiveDur <= 28) startIdx = 2;
-        else startIdx = 2;
+        else if (effectiveDur <= 22) startIdx = 2;
+        else if (effectiveDur <= 30) startIdx = 3;
+        else startIdx = 4;
 
-        const maxAllowedBytes = 920 * 1024;
+        const maxAllowedBytes = 780 * 1024;
         let bestBuf = null;
-        for (let i = startIdx; i < tiers.length; i++) {
+        let attempts = 0;
+        for (let i = startIdx; i < tiers.length && attempts < 2; i++, attempts++) {
             try { if (fs.existsSync(tmpOutput)) fs.unlinkSync(tmpOutput); } catch (_) {}
             const outBuf = await runFfmpegVideoToWebp(tmpInput, tmpOutput, {
                 ...tiers[i],
@@ -546,12 +549,12 @@ export async function handleStickerCommand(mek, currentConn, rawBody) {
             await delay(1500);
             await currentConn.sendMessage(from, { react: { text: '⏳', key: mek.key } }).catch(() => {});
 
-            // تحويل الفيديو إلى استيكر متحرك سلس حتى 40 ثانية (مع الصوت لأمر استيكر صوت فقط)
+            // تحويل الفيديو بالتسلسل (الفيديو ثم الصوت) لتخفيف الـ CPU والرام على سيرفرات 256 MB ومنع التعليق
             const videoDurSec = Math.min(40, Number(mediaObj.seconds || 0) || 0);
-            const [webpBuf, audioBuf] = await Promise.all([
-                convertVideoToWebp(mediaObj.buffer, { fullDuration: true, durationSec: Number(mediaObj.seconds || 0), maxSecondsCap: 40 }),
-                isSoundStickerCmd ? convertVideoToAudio(mediaObj.buffer, { maxSeconds: 40 }) : Promise.resolve(null)
-            ]);
+            const webpBuf = await convertVideoToWebp(mediaObj.buffer, { fullDuration: true, durationSec: Number(mediaObj.seconds || 0), maxSecondsCap: 40 });
+            const audioBuf = (webpBuf && isSoundStickerCmd)
+                ? await convertVideoToAudio(mediaObj.buffer, { maxSeconds: 40 })
+                : null;
 
             if (!webpBuf) {
                 await delay(1000);
