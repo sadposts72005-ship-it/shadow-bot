@@ -150,7 +150,7 @@ import { startAutoReminders } from './plugins/datels.js';
 // 🤖 استيراد محرك البوتات الفرعية (Sub-Bots)
 import { initAllSubBots, cleanUnlinkedSubBots, createTtlCacheStore, recoverFromCiphertextDesync, checkAndRecoverZombieSocket, activeSubBots } from './core/subbot.js';
 import { trimPollCache } from './core/polls.js';
-import { trimAntiDeleteCaches, recordMessageForAntiDelete } from './plugins/media-tools.js';
+import { trimAntiDeleteCaches, recordMessageForAntiDelete, recordRevokeFromUpdate } from './plugins/media-tools.js';
 try { cleanUnlinkedSubBots(); } catch (_) {}
 // 🌐 استيراد وتشغيل محرك الجسر السحابي للربط مع موقع الويب وتطبيق الفلاتر (Cloud Bridge Worker)
 import { startBridgeWorker } from './core/bridge_worker.js';
@@ -938,6 +938,14 @@ export async function startShadowBot() {
         }
     });
 
+    // 🕵️‍♂️ التقاط أحداث الحذف للجميع (messages.update REVOKE في Baileys 7 — سواء من المرسل أو أدمن الجروب)
+    conn.ev.on('messages.update', (updates) => {
+        if (!Array.isArray(updates)) return;
+        for (const u of updates) {
+            recordRevokeFromUpdate(u, conn);
+        }
+    });
+
     // 📩 استقبال وفحص الرسائل الواردة وتوجيهها لملف الهاندلر
     conn.ev.on('messages.upsert', async (chatUpdate) => {
         try {
@@ -948,6 +956,7 @@ export async function startShadowBot() {
             for (const m of chatUpdate.messages) {
                 if (!m || !m.message) continue;
                 if (m.key?.id && m.message) {
+                    recordMessageForAntiDelete(m, conn);
                     mainMsgStore.set(m.key.id, m.message);
                     if (mainMsgStore.size > 50) {
                         const firstKey = mainMsgStore.keys().next().value;

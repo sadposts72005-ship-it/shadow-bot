@@ -6,10 +6,12 @@ import { sendCommandPoll, getConnBotIdKey } from '../core/polls.js';
 // لا يحفظ أي ملفات ميديا في الرام؛ فقط النص والبيانات الخفيفة (< 300 KB إجمالاً)
 // ═════════════════════════════════════════════════════════════════════════════
 const recentChatMsgsCache = new Map(); // chatScope -> Map<msgId, entry>
+const recentMsgById = new Map();       // `${botKey}_${msgId}` -> { scope, entry }
 const deletedMsgsCache = new Map();    // chatScope -> Array<deletedEntry>
 
 const MAX_TRACKED_CHATS = 25;
 const MAX_MSGS_PER_CHAT = 35;
+const MAX_BY_ID_ENTRIES = 300;
 const MAX_DELETED_CHATS = 30;
 const MAX_DELETED_PER_CHAT = 10;
 
@@ -61,9 +63,67 @@ function extractLightSummary(raw) {
     return { text: '', mediaLabel: '' };
 }
 
+function commitRevokedEntry(currentConn, fallbackFrom, targetId, revokedByJid = '') {
+    if (!targetId) return false;
+    const botKey = getConnBotIdKey(currentConn) || 'main';
+    const byIdKey = `${botKey}_${targetId}`;
+    let found = recentMsgById.get(byIdKey);
+    let scope = found?.scope || (fallbackFrom ? `${botKey}_${fallbackFrom}` : '');
+    let original = found?.entry || null;
+
+    if (!original && scope) {
+        const chatMap = recentChatMsgsCache.get(scope);
+        if (chatMap && chatMap.has(targetId)) {
+            original = chatMap.get(targetId);
+        }
+    }
+    if (!original) return false;
+
+    recentMsgById.delete(byIdKey);
+    const chatMap = recentChatMsgsCache.get(scope);
+    if (chatMap) chatMap.delete(targetId);
+
+    // منع تكرار تسجيل نفس الرسالة المحذوفة إذا وصلت عبر messages.upsert و messages.update معاً
+    let delList = deletedMsgsCache.get(scope);
+    if (!delList) {
+        delList = [];
+        deletedMsgsCache.set(scope, delList);
+        while (deletedMsgsCache.size > MAX_DELETED_CHATS) {
+            deletedMsgsCache.delete(deletedMsgsCache.keys().next().value);
+        }
+    }
+    if (delList.some(x => x.id === original.id)) return true;
+
+    delList.push({
+        ...original,
+        deletedByNum: cleanNum(revokedByJid),
+        deletedAt: Date.now()
+    });
+    if (delList.length > MAX_DELETED_PER_CHAT) {
+        delList.shift();
+    }
+    return true;
+}
+
+/**
+ * التقاط أحداث الحذف للجميع من حدث messages.update في Baileys 7
+ * (سواء حذفها صاحب الرسالة أو مشرف/أدمن الجروب)
+ */
+export function recordRevokeFromUpdate(updateItem, currentConn) {
+    try {
+        if (!updateItem?.key?.id) return false;
+        const upd = updateItem.update || {};
+        const isRevoke = upd.messageStubType === 1 || upd.messageStubType === 'REVOKE' || upd.message === null;
+        if (!isRevoke) return false;
+        const revokedBy = upd.key?.participant || updateItem.key?.participant || updateItem.key?.remoteJid || '';
+        return commitRevokedEntry(currentConn, updateItem.key.remoteJid, updateItem.key.id, revokedBy);
+    } catch (_) {
+        return false;
+    }
+}
+
 /**
  * تسجيل الرسائل الخفيفة + التقاط رسائل الحذف للجميع (protocolMessage.type === 0)
- * يُستدعى في handler.js قبل فلتر (!textLower)
  */
 export function recordMessageForAntiDelete(mek, currentConn) {
     try {
@@ -74,32 +134,14 @@ export function recordMessageForAntiDelete(mek, currentConn) {
         const raw = unwrapMsg(mek.message);
         if (!raw) return false;
 
-        const scope = getChatScope(currentConn, from);
+        const botKey = getConnBotIdKey(currentConn) || 'main';
+        const scope = `${botKey}_${from}`;
 
         // 1. التقاط رسالة حذف للجميع (REVOKE)
         const proto = raw.protocolMessage;
         if (proto && (proto.type === 0 || proto.type === 'REVOKE') && proto.key?.id) {
-            const targetId = proto.key.id;
-            const chatMap = recentChatMsgsCache.get(scope);
-            const original = chatMap ? chatMap.get(targetId) : null;
-            if (original) {
-                chatMap.delete(targetId);
-                let delList = deletedMsgsCache.get(scope);
-                if (!delList) {
-                    delList = [];
-                    deletedMsgsCache.set(scope, delList);
-                    while (deletedMsgsCache.size > MAX_DELETED_CHATS) {
-                        deletedMsgsCache.delete(deletedMsgsCache.keys().next().value);
-                    }
-                }
-                delList.push({
-                    ...original,
-                    deletedAt: Date.now()
-                });
-                if (delList.length > MAX_DELETED_PER_CHAT) {
-                    delList.shift();
-                }
-            }
+            const revokedBy = mek.key.participant || mek.key.remoteJid || '';
+            commitRevokedEntry(currentConn, from, proto.key.id, revokedBy);
             return true;
         }
 
@@ -119,7 +161,7 @@ export function recordMessageForAntiDelete(mek, currentConn) {
         }
         const senderJid = mek.key.participant || mek.key.remoteJid;
         const altJid = mek.key.participantAlt || mek.key.remoteJidAlt || '';
-        chatMap.set(mek.key.id, {
+        const entry = {
             id: mek.key.id,
             senderJid,
             senderAltJid: altJid,
@@ -129,9 +171,15 @@ export function recordMessageForAntiDelete(mek, currentConn) {
             text,
             mediaLabel,
             sentAt: Date.now()
-        });
+        };
+        chatMap.set(mek.key.id, entry);
         while (chatMap.size > MAX_MSGS_PER_CHAT) {
             chatMap.delete(chatMap.keys().next().value);
+        }
+
+        recentMsgById.set(`${botKey}_${mek.key.id}`, { scope, entry });
+        while (recentMsgById.size > MAX_BY_ID_ENTRIES) {
+            recentMsgById.delete(recentMsgById.keys().next().value);
         }
     } catch (_) {}
     return false;
@@ -140,6 +188,9 @@ export function recordMessageForAntiDelete(mek, currentConn) {
 export function trimAntiDeleteCaches() {
     while (recentChatMsgsCache.size > 12) {
         recentChatMsgsCache.delete(recentChatMsgsCache.keys().next().value);
+    }
+    while (recentMsgById.size > 120) {
+        recentMsgById.delete(recentMsgById.keys().next().value);
     }
     while (deletedMsgsCache.size > 15) {
         deletedMsgsCache.delete(deletedMsgsCache.keys().next().value);
@@ -237,8 +288,13 @@ export async function handleMediaToolsCommands({
     // ═══════════════════════════════════════════════════════════════════
     const deletedMatch = normalizedBody.match(/^(?:محذوف|المحذوف|محذوفه|رساله\s*محذوفه|رسايل\s*محذوفه|رسائل\s*محذوفه|الممسوح|ممسوح|اتمسح)(?:\s+(.+))?$/i);
     if (deletedMatch) {
-        const scope = getChatScope(currentConn, from);
-        const delList = deletedMsgsCache.get(scope) || [];
+        const botKey = getConnBotIdKey(currentConn) || 'main';
+        const scope = `${botKey}_${from}`;
+        const altScope = mek.key?.remoteJidAlt ? `${botKey}_${mek.key.remoteJidAlt}` : '';
+        const delList = [
+            ...(deletedMsgsCache.get(scope) || []),
+            ...(altScope && altScope !== scope ? (deletedMsgsCache.get(altScope) || []) : [])
+        ].sort((a, b) => (a.deletedAt || 0) - (b.deletedAt || 0));
         const arg = (deletedMatch[1] || '').trim();
 
         if (delList.length === 0) {

@@ -5,7 +5,7 @@ import dns from 'dns';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { handleAllMessages } from '../handler.js';
-import { recordMessageForAntiDelete } from '../plugins/media-tools.js';
+import { recordMessageForAntiDelete, recordRevokeFromUpdate } from '../plugins/media-tools.js';
 import { getMsgTimestamp } from './points.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -1078,6 +1078,14 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
     sock.subBotStartTime = subBotBootTime;
     sock._processedMsgIds = sock._processedMsgIds || new Set();
 
+    // 🕵️‍♂️ التقاط أحداث الحذف للجميع (messages.update REVOKE في Baileys 7 — سواء من المرسل أو أدمن الجروب)
+    sock.ev.on('messages.update', (updates) => {
+        if (!Array.isArray(updates)) return;
+        for (const u of updates) {
+            recordRevokeFromUpdate(u, sock);
+        }
+    });
+
     // ربط مستمع الرسائل بالـ Handler
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
         sock._lastInboundAt = Date.now();
@@ -1086,6 +1094,7 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
         // تخزين الرسائل في الكاش فور استلامها وقبل أي تصفية (notify أو append)
         for (const m of messages) {
             if (m && m.message && m.key?.id) {
+                recordMessageForAntiDelete(m, sock);
                 if (!sock._msgStore) sock._msgStore = new Map();
                 sock._msgStore.set(m.key.id, m.message);
                 if (sock._msgStore.size > 15) {
