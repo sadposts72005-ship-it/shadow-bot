@@ -779,16 +779,17 @@ async function createSubBotSocket(phone, sessionDir) {
     const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
     const version = await getCachedBaileysVersion();
 
-    const signalKeyCache = createTtlCacheStore(180, 180);
-    const msgRetryCounterCache = createTtlCacheStore(300, 60);
+    const signalKeyCache = createTtlCacheStore(60, 75);
+    const msgRetryCounterCache = createTtlCacheStore(90, 30);
+    const sharedSilentLogger = global.__shadowSilentLogger || (global.__shadowSilentLogger = pino({ level: 'silent', enabled: false }));
 
     const sock = makeWASocket({
         version,
-        logger: pino({ level: 'silent', enabled: false }),
+        logger: sharedSilentLogger,
         printQRInTerminal: false,
         auth: {
             creds: state.creds,
-            keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent', enabled: false }), signalKeyCache)
+            keys: makeCacheableSignalKeyStore(state.keys, sharedSilentLogger, signalKeyCache)
         },
         msgRetryCounterCache,
         enableAutoSessionRecreation: true,
@@ -796,15 +797,15 @@ async function createSubBotSocket(phone, sessionDir) {
         markOnlineOnConnect: false,
         generateHighQualityLinkPreview: false,
         syncFullHistory: false,
-        fireInitQueries: true,
+        fireInitQueries: false,
         shouldSyncHistoryMessage: () => false,
-        shouldIgnoreJid: () => false,
+        shouldIgnoreJid: (jid) => !jid || jid === 'status@broadcast' || jid.endsWith('@newsletter') || jid.endsWith('@broadcast'),
         defaultQueryTimeoutMs: 25000,
         connectTimeoutMs: 25000,
         keepAliveIntervalMs: 20000,
         qrTimeout: 60000,
         retryRequestDelayMs: 250,
-        maxMsgRetryCount: 4,
+        maxMsgRetryCount: 3,
         // 🛑 إرجاع undefined عند عدم توفر الرسالة لمنع بايلز من إرسال رسائل فارغة أو نقط (. / conversation: '') عند طلب retry
         getMessage: async (key) => {
             // الرجوع لكاش الرسائل المشترك أولاً، ثم للكاش الخاص بالبوت الفرعي

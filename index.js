@@ -38,21 +38,23 @@ console.info = function (...args) {
     _origInfo.apply(console, args);
 };
 
-// ⚡ تحرير الذاكرة دورياً وحارس حماية سيرفرات 256 MB RAM من كراش OOM المفاجئ
-let _highRssStrikes = 0;
+// ⚡ تنظيف صامت وخفيف للكاشات والذاكرة للحفاظ على ثبات السيرفر مع حتى 9 بوتات على 256 MB RAM
 function trimAllRuntimeCaches(aggressive = false) {
     try {
         if (global.mainMsgStore instanceof Map) {
             if (aggressive) global.mainMsgStore.clear();
-            else while (global.mainMsgStore.size > 15) global.mainMsgStore.delete(global.mainMsgStore.keys().next().value);
+            else while (global.mainMsgStore.size > 10) global.mainMsgStore.delete(global.mainMsgStore.keys().next().value);
         }
-        if (global.userFloodMap instanceof Map && (aggressive || global.userFloodMap.size > 100)) {
+        if (aggressive && typeof global.__shadowClearGroupMetaCache === 'function') {
+            global.__shadowClearGroupMetaCache();
+        }
+        if (global.userFloodMap instanceof Map && (aggressive || global.userFloodMap.size > 60)) {
             const nowMs = Date.now();
             for (const [k, v] of global.userFloodMap.entries()) {
                 if (!v?.blocked && (nowMs - (v?.lastBurstAt || 0)) > 60000) global.userFloodMap.delete(k);
             }
-            if (aggressive && global.userFloodMap.size > 80) {
-                while (global.userFloodMap.size > 80) global.userFloodMap.delete(global.userFloodMap.keys().next().value);
+            if (aggressive && global.userFloodMap.size > 40) {
+                while (global.userFloodMap.size > 40) global.userFloodMap.delete(global.userFloodMap.keys().next().value);
             }
         }
         if (global.conn?._signalKeyCache?.flushAll && aggressive) {
@@ -65,39 +67,33 @@ function trimAllRuntimeCaches(aggressive = false) {
             for (const item of activeSubBots.values()) {
                 const s = item?.sock;
                 if (!s) continue;
-                if (s._msgStore instanceof Map && aggressive) s._msgStore.clear();
+                if (s._msgStore instanceof Map) {
+                    if (aggressive) s._msgStore.clear();
+                    else while (s._msgStore.size > 8) s._msgStore.delete(s._msgStore.keys().next().value);
+                }
+                if (s.pmUsers instanceof Set && s.pmUsers.size > 100) s.pmUsers.clear();
+                if (s.pmUserJidMap instanceof Map && s.pmUserJidMap.size > 100) s.pmUserJidMap.clear();
                 if (aggressive) {
                     s._signalKeyCache?.flushAll?.();
                     s._msgRetryCounterCache?.flushAll?.();
                 }
             }
         }
-        trimPollCache(aggressive ? 60 : 120);
+        trimPollCache(aggressive ? 40 : 80);
     } catch (_) {}
 }
 
 setInterval(() => {
     try {
         const rssMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
-        if (rssMb >= 155) {
-            trimAllRuntimeCaches(rssMb >= 180);
+        if (rssMb >= 135) {
+            trimAllRuntimeCaches(rssMb >= 160);
             if (typeof global.gc === 'function') {
                 try { global.gc(); } catch (_) {}
             }
-            const afterMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
-            if (afterMb >= 210) {
-                _highRssStrikes++;
-                if (_highRssStrikes === 1 || _highRssStrikes % 6 === 0) {
-                    console.warn(`⚠️ [RAM Guard] الرام مرتفع (${afterMb} MB / 256 MB) — تم تفريغ الكاشات وتأجيل المهام الثقيلة لحماية السيرفر بدون إيقافه.`);
-                }
-            } else {
-                _highRssStrikes = 0;
-            }
-        } else {
-            _highRssStrikes = 0;
         }
     } catch (_) {}
-}, 20000);
+}, 15000);
 
 // 🧹 منظف القرص الآمن لسيرفرات 512 MB Storage (يعمل بشكل غير متزامن لمنع تجميد السيرفر وخطأ ENOSPC)
 async function runSafeDiskMaintenance() {
@@ -616,16 +612,17 @@ export async function startShadowBot() {
         }
     } catch (_) {}
 
-    const mainSignalKeyCache = createTtlCacheStore(180, 250);
-    const mainMsgRetryCache = createTtlCacheStore(300, 80);
+    const mainSignalKeyCache = createTtlCacheStore(60, 80);
+    const mainMsgRetryCache = createTtlCacheStore(90, 35);
+    const mainSilentLogger = pino({ level: 'silent', enabled: false });
 
     const conn = makeWASocket({
         version,
-        logger: pino({ level: 'silent', enabled: false }),
+        logger: mainSilentLogger,
         printQRInTerminal: false,
         auth: {
             creds: state.creds,
-            keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent', enabled: false }), mainSignalKeyCache)
+            keys: makeCacheableSignalKeyStore(state.keys, mainSilentLogger, mainSignalKeyCache)
         },
         msgRetryCounterCache: mainMsgRetryCache,
         enableAutoSessionRecreation: true,
@@ -633,15 +630,15 @@ export async function startShadowBot() {
         markOnlineOnConnect: false,
         generateHighQualityLinkPreview: false,
         syncFullHistory: false,
-        fireInitQueries: true,
+        fireInitQueries: false,
         shouldSyncHistoryMessage: () => false,
         defaultQueryTimeoutMs: 25000,
         connectTimeoutMs: 25000,
         keepAliveIntervalMs: 20000,
         qrTimeout: 60000,
         retryRequestDelayMs: 250,
-        maxMsgRetryCount: 4,
-        shouldIgnoreJid: () => false,
+        maxMsgRetryCount: 3,
+        shouldIgnoreJid: (jid) => !jid || jid === 'status@broadcast' || jid.endsWith('@newsletter') || jid.endsWith('@broadcast'),
         // 🛑 إرجاع undefined عند عدم توفر الرسالة لمنع بايلز من إرسال رسائل فارغة أو نقط (. / conversation: '') عند طلب retry
         getMessage: async (key) => {
             if (key?.id && mainMsgStore.has(key.id)) {

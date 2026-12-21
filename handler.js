@@ -56,10 +56,13 @@ const botSleepMap = new Map();
 
 // 📸 تم إلغاء كاش وأمر كشف نهائياً لتقليل استهلاك الذاكرة وحماية موارد البوت ⚡
 
-// 👥 كاش بيانات ومشاركي المجموعات لتسريع الفحص ومنع تكرار الاستعلامات
+// 👥 كاش بيانات ومشاركي المجموعات (مضغوط لحماية رام 256 MB مع حتى 9 بوتات)
 const groupMetaCache = new Map();
-const GROUP_META_CACHE_TTL = 300000; // 5 دقائق
-const GROUP_META_CACHE_MAX = 40;
+const GROUP_META_CACHE_TTL = 120000; // دقيقتين
+const GROUP_META_CACHE_MAX = 20;
+global.__shadowClearGroupMetaCache = () => {
+    try { groupMetaCache.clear(); } catch (_) {}
+};
 async function getCachedGroupMetadata(conn, gid) {
     if (!conn || !gid || !gid.endsWith('@g.us')) return null;
     const now = Date.now();
