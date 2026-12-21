@@ -1,0 +1,466 @@
+import { downloadContentFromMessage, downloadMediaMessage } from '@whiskeysockets/baileys';
+import { sendCommandPoll, getConnBotIdKey } from '../core/polls.js';
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 🕵️‍♂️ كاش خفيف جداً للرسائل المحذوفة (Anti-Delete) — محدود لحماية رام 256 MB
+// لا يحفظ أي ملفات ميديا في الرام؛ فقط النص والبيانات الخفيفة (< 300 KB إجمالاً)
+// ═════════════════════════════════════════════════════════════════════════════
+const recentChatMsgsCache = new Map(); // chatScope -> Map<msgId, entry>
+const deletedMsgsCache = new Map();    // chatScope -> Array<deletedEntry>
+
+const MAX_TRACKED_CHATS = 25;
+const MAX_MSGS_PER_CHAT = 35;
+const MAX_DELETED_CHATS = 30;
+const MAX_DELETED_PER_CHAT = 10;
+
+function normalizeAr(text) {
+    if (!text) return '';
+    return String(text)
+        .trim()
+        .toLowerCase()
+        .replace(/[أإآ]/g, 'ا')
+        .replace(/ة/g, 'ه')
+        .replace(/ى/g, 'ي');
+}
+
+function cleanNum(jid) {
+    if (!jid) return '';
+    return String(jid).split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
+}
+
+function getChatScope(currentConn, from) {
+    const botKey = getConnBotIdKey(currentConn) || 'main';
+    return `${botKey}_${from}`;
+}
+
+function unwrapMsg(m) {
+    let cur = m;
+    let depth = 0;
+    while (cur && depth < 6) {
+        depth++;
+        if (cur.ephemeralMessage?.message) cur = cur.ephemeralMessage.message;
+        else if (cur.viewOnceMessage?.message) cur = cur.viewOnceMessage.message;
+        else if (cur.viewOnceMessageV2?.message) cur = cur.viewOnceMessageV2.message;
+        else if (cur.documentWithCaptionMessage?.message) cur = cur.documentWithCaptionMessage.message;
+        else break;
+    }
+    return cur;
+}
+
+function extractLightSummary(raw) {
+    if (!raw || typeof raw !== 'object') return { text: '', mediaLabel: '' };
+    if (raw.conversation) return { text: raw.conversation.slice(0, 350), mediaLabel: '' };
+    if (raw.extendedTextMessage?.text) return { text: raw.extendedTextMessage.text.slice(0, 350), mediaLabel: '' };
+    if (raw.imageMessage) return { text: (raw.imageMessage.caption || '').slice(0, 300), mediaLabel: '🖼️ صورة' };
+    if (raw.videoMessage) return { text: (raw.videoMessage.caption || '').slice(0, 300), mediaLabel: '🎥 فيديو' };
+    if (raw.audioMessage) return { text: '', mediaLabel: raw.audioMessage.ptt ? '🎙️ فويس (رسالة صوتية)' : '🎵 ملف صوتي' };
+    if (raw.stickerMessage) return { text: '', mediaLabel: '🎭 استيكر' };
+    if (raw.documentMessage) return { text: (raw.documentMessage.fileName || raw.documentMessage.caption || '').slice(0, 200), mediaLabel: '📄 ملف' };
+    if (raw.contactMessage || raw.contactsArrayMessage) return { text: '', mediaLabel: '👤 جهة اتصال' };
+    if (raw.locationMessage) return { text: '', mediaLabel: '📍 موقع' };
+    return { text: '', mediaLabel: '' };
+}
+
+/**
+ * تسجيل الرسائل الخفيفة + التقاط رسائل الحذف للجميع (protocolMessage.type === 0)
+ * يُستدعى في handler.js قبل فلتر (!textLower)
+ */
+export function recordMessageForAntiDelete(mek, currentConn) {
+    try {
+        if (!mek?.message || !mek?.key?.remoteJid) return false;
+        const from = mek.key.remoteJid;
+        if (from === 'status@broadcast' || from.endsWith('@newsletter')) return false;
+
+        const raw = unwrapMsg(mek.message);
+        if (!raw) return false;
+
+        const scope = getChatScope(currentConn, from);
+
+        // 1. التقاط رسالة حذف للجميع (REVOKE)
+        const proto = raw.protocolMessage;
+        if (proto && (proto.type === 0 || proto.type === 'REVOKE') && proto.key?.id) {
+            const targetId = proto.key.id;
+            const chatMap = recentChatMsgsCache.get(scope);
+            const original = chatMap ? chatMap.get(targetId) : null;
+            if (original) {
+                chatMap.delete(targetId);
+                let delList = deletedMsgsCache.get(scope);
+                if (!delList) {
+                    delList = [];
+                    deletedMsgsCache.set(scope, delList);
+                    while (deletedMsgsCache.size > MAX_DELETED_CHATS) {
+                        deletedMsgsCache.delete(deletedMsgsCache.keys().next().value);
+                    }
+                }
+                delList.push({
+                    ...original,
+                    deletedAt: Date.now()
+                });
+                if (delList.length > MAX_DELETED_PER_CHAT) {
+                    delList.shift();
+                }
+            }
+            return true;
+        }
+
+        // 2. تسجيل الرسالة الخفيفة الواردة (تخطي رسائل البوت نفسه)
+        if (mek.key.fromMe || !mek.key.id) return false;
+        const { text, mediaLabel } = extractLightSummary(raw);
+        if (!text && !mediaLabel) return false;
+
+        let chatMap = recentChatMsgsCache.get(scope);
+        if (!chatMap) {
+            chatMap = new Map();
+            recentChatMsgsCache.set(scope, chatMap);
+            while (recentChatMsgsCache.size > MAX_TRACKED_CHATS) {
+                recentChatMsgsCache.delete(recentChatMsgsCache.keys().next().value);
+            }
+        }
+        const senderJid = mek.key.participant || mek.key.remoteJid;
+        const altJid = mek.key.participantAlt || mek.key.remoteJidAlt || '';
+        chatMap.set(mek.key.id, {
+            id: mek.key.id,
+            senderJid,
+            senderAltJid: altJid,
+            senderNum: cleanNum(altJid || senderJid) || cleanNum(senderJid),
+            senderLidNum: cleanNum(senderJid),
+            pushName: (mek.pushName || '').slice(0, 40),
+            text,
+            mediaLabel,
+            sentAt: Date.now()
+        });
+        while (chatMap.size > MAX_MSGS_PER_CHAT) {
+            chatMap.delete(chatMap.keys().next().value);
+        }
+    } catch (_) {}
+    return false;
+}
+
+export function trimAntiDeleteCaches() {
+    while (recentChatMsgsCache.size > 12) {
+        recentChatMsgsCache.delete(recentChatMsgsCache.keys().next().value);
+    }
+    while (deletedMsgsCache.size > 15) {
+        deletedMsgsCache.delete(deletedMsgsCache.keys().next().value);
+    }
+}
+
+function formatTimeAgo(ts) {
+    const diffSec = Math.max(1, Math.floor((Date.now() - ts) / 1000));
+    if (diffSec < 60) return `منذ ${diffSec} ثانية`;
+    const mins = Math.floor(diffSec / 60);
+    if (mins < 60) return `منذ ${mins} دقيقة`;
+    const hrs = Math.floor(mins / 60);
+    return `منذ ${hrs} ساعة`;
+}
+
+function formatDeletedItem(item, index) {
+    const who = item.senderNum ? `@${item.senderNum}` : (item.pushName || 'مستخدم');
+    const when = formatTimeAgo(item.deletedAt || item.sentAt || Date.now());
+    let contentLine = '';
+    if (item.mediaLabel && item.text) {
+        contentLine = `${item.mediaLabel}\n💬 النص: ${item.text}`;
+    } else if (item.mediaLabel) {
+        contentLine = item.mediaLabel;
+    } else {
+        contentLine = item.text || 'رسالة فارغة';
+    }
+    return `*${index + 1})* 👤 ${who}${item.pushName ? ` (${item.pushName})` : ''} — _${when}_\n📝 ${contentLine}`;
+}
+
+/**
+ * تنزيل صورة من الرسالة الحالية أو من الريبلاي
+ */
+async function extractImageBuffer(mek, currentConn) {
+    const raw = unwrapMsg(mek.message);
+    if (raw?.imageMessage) {
+        try {
+            const buf = await downloadMediaMessage(mek, 'buffer', {}, { reuploadRequest: currentConn.updateMediaMessage });
+            if (buf && buf.length > 0) return buf;
+        } catch (_) {}
+        try {
+            const stream = await downloadContentFromMessage(raw.imageMessage, 'image');
+            const chunks = [];
+            for await (const c of stream) chunks.push(c);
+            const buf = Buffer.concat(chunks);
+            if (buf.length > 0) return buf;
+        } catch (_) {}
+    }
+
+    const ctx = raw?.extendedTextMessage?.contextInfo ||
+                mek.message?.extendedTextMessage?.contextInfo ||
+                raw?.imageMessage?.contextInfo;
+    const quoted = unwrapMsg(ctx?.quotedMessage);
+    if (quoted?.imageMessage) {
+        const quotedMek = {
+            key: {
+                remoteJid: mek.key?.remoteJid,
+                id: ctx?.stanzaId,
+                participant: ctx?.participant
+            },
+            message: quoted
+        };
+        try {
+            const buf = await downloadMediaMessage(quotedMek, 'buffer', {}, { reuploadRequest: currentConn.updateMediaMessage });
+            if (buf && buf.length > 0) return buf;
+        } catch (_) {}
+        try {
+            const stream = await downloadContentFromMessage(quoted.imageMessage, 'image');
+            const chunks = [];
+            for await (const c of stream) chunks.push(c);
+            const buf = Buffer.concat(chunks);
+            if (buf.length > 0) return buf;
+        } catch (_) {}
+    }
+    return null;
+}
+
+/**
+ * معالج الأوامر: محذوف | تغيير خلفية | تغيير بروفايل
+ */
+export async function handleMediaToolsCommands({
+    mek,
+    currentConn,
+    from,
+    normalizedBody,
+    rawBody,
+    isRealGroup,
+    isSleepOwner,
+    isAbsoluteOwner,
+    checkIsGroupAdmin,
+    isHajj,
+    respondWithStrictTiming
+}) {
+    // ═══════════════════════════════════════════════════════════════════
+    // 1️⃣ أمر (محذوف) — عرض الرسائل المحذوفة في الخاص أو الجروب
+    // ═══════════════════════════════════════════════════════════════════
+    const deletedMatch = normalizedBody.match(/^(?:محذوف|المحذوف|محذوفه|رساله\s*محذوفه|رسايل\s*محذوفه|رسائل\s*محذوفه|الممسوح|ممسوح|اتمسح)(?:\s+(.+))?$/i);
+    if (deletedMatch) {
+        const scope = getChatScope(currentConn, from);
+        const delList = deletedMsgsCache.get(scope) || [];
+        const arg = (deletedMatch[1] || '').trim();
+
+        if (delList.length === 0) {
+            await respondWithStrictTiming('📭', async () => {
+                await currentConn.sendMessage(from, {
+                    text: '📭 *لا توجد رسائل محذوفة مسجلة في هذا الشات حتى الآن.*\n💡 أي رسالة تتحذف من هنا ورايح هيسجلها البوت وتقدر تشوفها فوراً بأمر *محذوف*.'
+                }, { quoted: mek });
+            });
+            return true;
+        }
+
+        // فحص إذا كان المستخدم عامل منشن أو ريبلاي على شخص معين
+        const ctx = mek.message?.extendedTextMessage?.contextInfo;
+        const mentionedJids = Array.isArray(ctx?.mentionedJid) ? ctx.mentionedJid : [];
+        const quotedParticipant = ctx?.participant || '';
+        const argDigits = arg.replace(/[^0-9]/g, '');
+
+        const targetNums = new Set();
+        for (const j of mentionedJids) {
+            const n = cleanNum(j);
+            if (n) targetNums.add(n);
+        }
+        if (quotedParticipant && !arg) {
+            const n = cleanNum(quotedParticipant);
+            if (n) targetNums.add(n);
+        }
+        if (argDigits.length >= 7) {
+            targetNums.add(argDigits);
+        }
+
+        // حالة المنشن / الريبلاي على شخص محدد
+        if (targetNums.size > 0) {
+            const matched = delList
+                .filter(item =>
+                    targetNums.has(item.senderNum) ||
+                    targetNums.has(item.senderLidNum) ||
+                    (item.senderJid && mentionedJids.includes(item.senderJid))
+                )
+                .slice(-3)
+                .reverse();
+
+            if (matched.length === 0) {
+                await respondWithStrictTiming('🔍', async () => {
+                    await currentConn.sendMessage(from, {
+                        text: '🔍 *لم يتم العثور على رسائل محذوفة مسجلة لهذا الشخص مؤخراً في هذا الشات.*'
+                    }, { quoted: mek });
+                });
+                return true;
+            }
+
+            const mentions = [...new Set(matched.map(x => x.senderAltJid || x.senderJid).filter(Boolean))];
+            const lines = matched.map((item, idx) => formatDeletedItem(item, idx)).join('\n\n');
+            await respondWithStrictTiming('🕵️‍♂️', async () => {
+                await currentConn.sendMessage(from, {
+                    text: `🕵️‍♂️ *آخر الرسائل اللي حذفها الشخص ده:*\n\n${lines}`,
+                    mentions
+                }, { quoted: mek });
+            });
+            return true;
+        }
+
+        // حالة تحديد العدد مباشرة (محذوف 1 / محذوف 2 / محذوف 3 / محذوف الكل)
+        let requestedCount = 0;
+        if (/^(?:1|١|اخر\s*رساله|واحد)$/i.test(arg)) requestedCount = 1;
+        else if (/^(?:2|٢|اخر\s*رسالتين|اتنين|اثنين)$/i.test(arg)) requestedCount = 2;
+        else if (/^(?:3|٣|تلاته|ثلاثه)$/i.test(arg)) requestedCount = 3;
+        else if (/^(?:4|٤|5|٥)$/i.test(arg)) requestedCount = Number(arg.replace(/[٤]/g, '4').replace(/[٥]/g, '5'));
+        else if (/^(?:الكل|كل|جميع)$/i.test(arg)) requestedCount = Math.min(5, delList.length);
+
+        if (requestedCount > 0) {
+            const picked = delList.slice(-requestedCount).reverse();
+            const mentions = [...new Set(picked.map(x => x.senderAltJid || x.senderJid).filter(Boolean))];
+            const lines = picked.map((item, idx) => formatDeletedItem(item, idx)).join('\n\n');
+            await respondWithStrictTiming('🕵️‍♂️', async () => {
+                await currentConn.sendMessage(from, {
+                    text: `🕵️‍♂️ *آخر ${picked.length === 1 ? 'رسالة محذوفة' : `${picked.length} رسائل محذوفة`} في الشات:*\n\n${lines}`,
+                    mentions
+                }, { quoted: mek });
+            });
+            return true;
+        }
+
+        // حالة كتابة (محذوف) لوحدها -> عرض استطلاع اختيار العدد
+        const options = [
+            { label: '1️⃣ آخر رسالة محذوفة', command: 'محذوف 1' }
+        ];
+        if (delList.length >= 2) {
+            options.push({ label: '2️⃣ آخر رسالتين محذوفتين', command: 'محذوف 2' });
+        }
+        if (delList.length >= 3) {
+            options.push({ label: '3️⃣ آخر 3 رسائل محذوفة', command: 'محذوف 3' });
+        }
+        if (delList.length >= 4) {
+            options.push({ label: `📋 عرض آخر ${Math.min(5, delList.length)} رسائل محذوفة`, command: `محذوف ${Math.min(5, delList.length)}` });
+        }
+
+        const botIdKey = getConnBotIdKey(currentConn);
+        const sentPoll = await sendCommandPoll(currentConn, from, {
+            title: `🕵️‍♂️ يوجد ${delList.length} رسالة محذوفة — اختار عايز تشوف كام رسالة؟ (أو اكتب: محذوف @منشن)`,
+            options,
+            quoted: mek,
+            botIdKey,
+            chatScopeKey: 'deleted_msgs'
+        });
+        if (!sentPoll) {
+            await respondWithStrictTiming('🕵️‍♂️', async () => {
+                await currentConn.sendMessage(from, {
+                    text: `🕵️‍♂️ *يوجد (${delList.length}) رسالة محذوفة مسجلة هنا.*\n\n` +
+                          `• اكتب *محذوف 1* لآخر رسالة\n` +
+                          `• اكتب *محذوف 2* لآخر رسالتين\n` +
+                          `• اكتب *محذوف @منشن* لآخر رسالة حذفها شخص معين`
+                }, { quoted: mek });
+            });
+        }
+        return true;
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // 2️⃣ أمر (تغيير بروفايل) — تغيير صورة البروفايل الخاصة برقم البوت
+    // ═══════════════════════════════════════════════════════════════════
+    const isBotPfpCmd = /^(?:تغيير|تغير|غير|تعديل)\s*(?:ال)?(?:بروفايل|صوره\s*البروفايل|صورة\s*البروفايل|بروفايلي|صوره\s*البوت|صورة\s*البوت)(?:\s|$)/i.test(normalizedBody);
+    if (isBotPfpCmd) {
+        if (!isSleepOwner && !isAbsoluteOwner && !mek.key?.fromMe) {
+            await respondWithStrictTiming('❌', async () => {
+                await currentConn.sendMessage(from, {
+                    text: '❌ هذا الأمر مخصص لصاحب البوت والحج الأساسي فقط! 👑'
+                }, { quoted: mek });
+            });
+            return true;
+        }
+
+        const imgBuf = await extractImageBuffer(mek, currentConn);
+        if (!imgBuf) {
+            await respondWithStrictTiming('💡', async () => {
+                await currentConn.sendMessage(from, {
+                    text: '👤 *طريقة تغيير صورة بروفايل رقم البوت:*\n\n' +
+                          '1️⃣ ابعت الصورة واكتب في الكابشن: *تغيير بروفايل*\n' +
+                          '2️⃣ أو اعمل *ريبلاي* على أي صورة واكتب: *تغيير بروفايل* 📸'
+                }, { quoted: mek });
+            });
+            return true;
+        }
+
+        await respondWithStrictTiming('⏳', async () => {
+            try {
+                const myNum = cleanNum(currentConn.user?.id);
+                const myJid = myNum ? `${myNum}@s.whatsapp.net` : currentConn.user?.id;
+                await currentConn.updateProfilePicture(myJid, imgBuf);
+                await currentConn.sendMessage(from, { react: { text: '✅', key: mek.key } }).catch(() => {});
+                await currentConn.sendMessage(from, {
+                    text: '✅ *تم تغيير صورة البروفايل الخاصة بالبوت بنجاح!* 👤✨'
+                }, { quoted: mek });
+            } catch (err) {
+                console.error('⚠️ [Change Bot PFP Error]:', err?.message || err);
+                await currentConn.sendMessage(from, { react: { text: '❌', key: mek.key } }).catch(() => {});
+                await currentConn.sendMessage(from, {
+                    text: '❌ تعذر تغيير صورة البروفايل حالياً، تأكد إن الصورة سليمة وحاول تاني.'
+                }, { quoted: mek });
+            }
+        });
+        return true;
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // 3️⃣ أمر (تغيير خلفية / تغيير صورة الجروب)
+    // ═══════════════════════════════════════════════════════════════════
+    const isGroupPicCmd = /^(?:تغيير|تغير|غير|تعديل)\s*(?:خلفي[هة]|خلفية|صور[هة]|صورة)\s*(?:ال)?(?:جروب|قروب|روم|مجموع[هة])(?:\s|$)|^(?:تغيير|تغير|غير)\s*(?:خلفي[هة]|خلفية)(?:\s|$)/i.test(normalizedBody);
+    if (isGroupPicCmd) {
+        if (!isRealGroup) {
+            await respondWithStrictTiming('💡', async () => {
+                await currentConn.sendMessage(from, {
+                    text: '💡 أمر *تغيير خلفية* يُستخدم داخل الجروبات لتغيير صورة الجروب عند الجميع.\n👤 لو عايز تغيّر صورة البروفايل بتاعة رقم البوت اكتب: *تغيير بروفايل* على الصورة.'
+                }, { quoted: mek });
+            });
+            return true;
+        }
+
+        let isGroupAdmin = false;
+        if (!isHajj && !isAbsoluteOwner && !isSleepOwner && !mek.key?.fromMe && typeof checkIsGroupAdmin === 'function') {
+            try { isGroupAdmin = Boolean(await checkIsGroupAdmin()); } catch (_) {}
+        }
+        if (!isGroupAdmin && !isHajj && !isAbsoluteOwner && !isSleepOwner && !mek.key?.fromMe) {
+            await respondWithStrictTiming('❌', async () => {
+                await currentConn.sendMessage(from, {
+                    text: '❌ هذا الأمر مخصص لمشرفي الجروب والحج فقط! 🛡️'
+                }, { quoted: mek });
+            });
+            return true;
+        }
+
+        const imgBuf = await extractImageBuffer(mek, currentConn);
+        if (!imgBuf) {
+            await respondWithStrictTiming('💡', async () => {
+                await currentConn.sendMessage(from, {
+                    text: '🖼️ *طريقة تغيير صورة الجروب:*\n\n' +
+                          '1️⃣ ابعت الصورة واكتب في الكابشن: *تغيير خلفية*\n' +
+                          '2️⃣ أو اعمل *ريبلاي* على أي صورة واكتب: *تغيير خلفية* ✨'
+                }, { quoted: mek });
+            });
+            return true;
+        }
+
+        await respondWithStrictTiming('⏳', async () => {
+            try {
+                await currentConn.updateProfilePicture(from, imgBuf);
+                await currentConn.sendMessage(from, { react: { text: '✅', key: mek.key } }).catch(() => {});
+                await currentConn.sendMessage(from, {
+                    text: '✅ *تم تغيير صورة الجروب بنجاح عند الجميع!* 🖼️✨'
+                }, { quoted: mek });
+            } catch (err) {
+                const errStr = String(err?.message || err || '').toLowerCase();
+                console.error('⚠️ [Change Group Pic Error]:', errStr);
+                await currentConn.sendMessage(from, { react: { text: '⚠️', key: mek.key } }).catch(() => {});
+                const needAdmin = errStr.includes('not-authorized') || errStr.includes('forbidden') || errStr.includes('401') || errStr.includes('403');
+                await currentConn.sendMessage(from, {
+                    text: needAdmin
+                        ? '⚠️ *لازم ترفع البوت أدمن في الجروب عشان يقدر يغيّر صورة الجروب عند الكل!*\n💡 _ملاحظة: واتساب لا يسمح لأي بوت بتغيير خلفية الشات الداخلية على جهاز الشخص، فقط صورة الجروب._'
+                        : '❌ تعذر تغيير صورة الجروب حالياً، تأكد إن البوت أدمن والصورة سليمة وحاول تاني.'
+                }, { quoted: mek });
+            }
+        });
+        return true;
+    }
+
+    return false;
+}

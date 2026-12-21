@@ -16,6 +16,7 @@ import translateModule, { handleTranslateCommand, checkTranslateSession } from '
 import downloaderModule, { handleConvertCommand, checkConvertSession } from './plugins/downloader.js';
 import datelsHandler, { extractMessageBody, extractTarget } from './plugins/datels.js';
 import { checkPendingSoundStickerAudio } from './plugins/sticker.js';
+import { recordMessageForAntiDelete, handleMediaToolsCommands } from './plugins/media-tools.js';
 import { handleAiCommand } from './plugins/ai.js';
 import { decryptIncomingPollVote, getConnBotIdKey } from './core/polls.js';
 import { dispatchBalancedSubBotPairing, dispatchClusterGroupBroadcast } from './core/bridge_worker.js';
@@ -1485,6 +1486,11 @@ export async function handleAllMessages(mek, currentConn) {
             } catch (_) {}
         }
 
+        // 🕵️‍♂️ تسجيل خفيف للرسائل + التقاط رسائل الحذف للجميع لأمر (محذوف)
+        if (recordMessageForAntiDelete(mek, currentConn)) {
+            return;
+        }
+
         // 🔓 جلب النص بأعلى مرونة لفك تشفير كافة أنواع الرسائل
         const body = extractMessageBody(mek);
         let textLower = body.toLowerCase().trim();
@@ -2136,6 +2142,35 @@ export async function handleAllMessages(mek, currentConn) {
 
         // 🚫 فحص حظر المستخدم
         if (isUserBanned([sender, mek.key?.participantAlt, mek.key?.remoteJidAlt, mek._pollVoterJid].filter(Boolean), localDB, currentConn) && !isAbsoluteOwner) return;
+
+        // 🖼️🕵️‍♂️ أوامر (محذوف / تغيير خلفية / تغيير بروفايل)
+        if (await handleMediaToolsCommands({
+            mek,
+            currentConn,
+            from,
+            normalizedBody,
+            rawBody: body,
+            isRealGroup,
+            isSleepOwner,
+            isAbsoluteOwner,
+            isHajj,
+            respondWithStrictTiming,
+            checkIsGroupAdmin: async () => {
+                if (!isRealGroup) return false;
+                const gMeta = await getCachedGroupMetadata(currentConn, from);
+                if (!gMeta?.participants) return false;
+                const sNum = getCleanNumber(mek.key?.participantAlt || sender);
+                const sLid = getCleanNumber(sender);
+                return gMeta.participants.some(p => {
+                    if (!p.admin) return false;
+                    const pNum = getCleanNumber(p.phoneNumber || p.id);
+                    const pLid = getCleanNumber(p.id);
+                    return (sNum && (pNum === sNum || pLid === sNum)) || (sLid && (pNum === sLid || pLid === sLid));
+                });
+            }
+        })) {
+            return;
+        }
 
         // 📩 [أمر سجل رد + الرد التلقائي في الخاص مرة واحدة كل 12 ساعة - خاص بصاحب البوت الفرعي والحج الأساسي فقط]
         const canConfigureDmReply = isAbsoluteOwner || (currentConn.isSubBot && isSubBotMainOwner);

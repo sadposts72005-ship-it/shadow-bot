@@ -80,6 +80,7 @@ function trimAllRuntimeCaches(aggressive = false) {
             }
         }
         trimPollCache(aggressive ? 40 : 80);
+        if (aggressive) trimAntiDeleteCaches();
     } catch (_) {}
 }
 
@@ -149,6 +150,7 @@ import { startAutoReminders } from './plugins/datels.js';
 // 🤖 استيراد محرك البوتات الفرعية (Sub-Bots)
 import { initAllSubBots, cleanUnlinkedSubBots, createTtlCacheStore, recoverFromCiphertextDesync, checkAndRecoverZombieSocket, activeSubBots } from './core/subbot.js';
 import { trimPollCache } from './core/polls.js';
+import { trimAntiDeleteCaches } from './plugins/media-tools.js';
 try { cleanUnlinkedSubBots(); } catch (_) {}
 // 🌐 استيراد وتشغيل محرك الجسر السحابي للربط مع موقع الويب وتطبيق الفلاتر (Cloud Bridge Worker)
 import { startBridgeWorker } from './core/bridge_worker.js';
