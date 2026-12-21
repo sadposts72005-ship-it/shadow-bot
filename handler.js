@@ -2154,6 +2154,7 @@ export async function handleAllMessages(mek, currentConn) {
             isSleepOwner,
             isAbsoluteOwner,
             isHajj,
+            lidMap: localDB?.lidMap,
             respondWithStrictTiming,
             checkIsGroupAdmin: async () => {
                 if (!isRealGroup) return false;

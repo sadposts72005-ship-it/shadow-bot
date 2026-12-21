@@ -9,11 +9,11 @@ const recentChatMsgsCache = new Map(); // chatScope -> Map<msgId, entry>
 const recentMsgById = new Map();       // `${botKey}_${msgId}` -> { scope, entry }
 const deletedMsgsCache = new Map();    // chatScope -> Array<deletedEntry>
 
-const MAX_TRACKED_CHATS = 25;
-const MAX_MSGS_PER_CHAT = 35;
-const MAX_BY_ID_ENTRIES = 300;
-const MAX_DELETED_CHATS = 30;
-const MAX_DELETED_PER_CHAT = 10;
+const MAX_TRACKED_CHATS = 150;
+const MAX_MSGS_PER_CHAT = 40;
+const MAX_BY_ID_ENTRIES = 2500;
+const MAX_DELETED_CHATS = 100;
+const MAX_DELETED_PER_CHAT = 15;
 
 function normalizeAr(text) {
     if (!text) return '';
@@ -38,12 +38,16 @@ function getChatScope(currentConn, from) {
 function unwrapMsg(m) {
     let cur = m;
     let depth = 0;
-    while (cur && depth < 6) {
+    while (cur && depth < 10) {
         depth++;
         if (cur.ephemeralMessage?.message) cur = cur.ephemeralMessage.message;
+        else if (cur.deviceSentMessage?.message) cur = cur.deviceSentMessage.message;
         else if (cur.viewOnceMessage?.message) cur = cur.viewOnceMessage.message;
         else if (cur.viewOnceMessageV2?.message) cur = cur.viewOnceMessageV2.message;
+        else if (cur.viewOnceMessageV2Extension?.message) cur = cur.viewOnceMessageV2Extension.message;
         else if (cur.documentWithCaptionMessage?.message) cur = cur.documentWithCaptionMessage.message;
+        else if (cur.associatedChildMessage?.message) cur = cur.associatedChildMessage.message;
+        else if (cur.editedMessage?.message) cur = cur.editedMessage.message;
         else break;
     }
     return cur;
@@ -154,10 +158,13 @@ export function recordMessageForAntiDelete(mek, currentConn) {
         let chatMap = recentChatMsgsCache.get(scope);
         if (!chatMap) {
             chatMap = new Map();
-            recentChatMsgsCache.set(scope, chatMap);
-            while (recentChatMsgsCache.size > MAX_TRACKED_CHATS) {
-                recentChatMsgsCache.delete(recentChatMsgsCache.keys().next().value);
-            }
+        } else {
+            // تحديث ترتيب LRU عشان الشات النشط ميتحذفش أبداً
+            recentChatMsgsCache.delete(scope);
+        }
+        recentChatMsgsCache.set(scope, chatMap);
+        while (recentChatMsgsCache.size > MAX_TRACKED_CHATS) {
+            recentChatMsgsCache.delete(recentChatMsgsCache.keys().next().value);
         }
         const senderJid = mek.key.participant || mek.key.remoteJid;
         const altJid = mek.key.participantAlt || mek.key.remoteJidAlt || '';
@@ -186,13 +193,13 @@ export function recordMessageForAntiDelete(mek, currentConn) {
 }
 
 export function trimAntiDeleteCaches() {
-    while (recentChatMsgsCache.size > 12) {
+    while (recentChatMsgsCache.size > 80) {
         recentChatMsgsCache.delete(recentChatMsgsCache.keys().next().value);
     }
-    while (recentMsgById.size > 120) {
+    while (recentMsgById.size > 1200) {
         recentMsgById.delete(recentMsgById.keys().next().value);
     }
-    while (deletedMsgsCache.size > 15) {
+    while (deletedMsgsCache.size > 60) {
         deletedMsgsCache.delete(deletedMsgsCache.keys().next().value);
     }
 }
@@ -281,6 +288,7 @@ export async function handleMediaToolsCommands({
     isAbsoluteOwner,
     checkIsGroupAdmin,
     isHajj,
+    lidMap,
     respondWithStrictTiming
 }) {
     // ═══════════════════════════════════════════════════════════════════
@@ -313,17 +321,20 @@ export async function handleMediaToolsCommands({
         const argDigits = arg.replace(/[^0-9]/g, '');
 
         const targetNums = new Set();
-        for (const j of mentionedJids) {
-            const n = cleanNum(j);
-            if (n) targetNums.add(n);
-        }
-        if (quotedParticipant && !arg) {
-            const n = cleanNum(quotedParticipant);
-            if (n) targetNums.add(n);
-        }
-        if (argDigits.length >= 7) {
-            targetNums.add(argDigits);
-        }
+        const addWithLid = (val) => {
+            const n = cleanNum(val);
+            if (!n) return;
+            targetNums.add(n);
+            if (lidMap && typeof lidMap === 'object') {
+                if (lidMap[n]) targetNums.add(cleanNum(lidMap[n]));
+                for (const [k, v] of Object.entries(lidMap)) {
+                    if (cleanNum(v) === n) targetNums.add(cleanNum(k));
+                }
+            }
+        };
+        for (const j of mentionedJids) addWithLid(j);
+        if (quotedParticipant && !arg) addWithLid(quotedParticipant);
+        if (argDigits.length >= 7) addWithLid(argDigits);
 
         // حالة المنشن / الريبلاي على شخص محدد
         if (targetNums.size > 0) {
