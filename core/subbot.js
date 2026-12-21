@@ -5,6 +5,7 @@ import dns from 'dns';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { handleAllMessages } from '../handler.js';
+import { recordMessageForAntiDelete } from '../plugins/media-tools.js';
 import { getMsgTimestamp } from './points.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -1115,6 +1116,10 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
                 sock._ciphertextFailCount = 0;
                 const msgKeys = Object.keys(m.message).filter(k => k !== 'messageContextInfo');
                 if (msgKeys.length === 0) continue;
+                // 🕵️‍♂️ التقاط رسائل الحذف للجميع (protocolMessage REVOKE) قبل تجاهل protocolMessage
+                if (m.message?.protocolMessage || m.message?.ephemeralMessage?.message?.protocolMessage) {
+                    recordMessageForAntiDelete(m, sock);
+                }
                 if (msgKeys.every(k => k === 'protocolMessage' || k === 'senderKeyDistributionMessage')) continue;
 
                 // منع تكرار معالجة نفس الرسالة إذا وصلت عبر notify و append معاً

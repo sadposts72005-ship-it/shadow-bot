@@ -150,7 +150,7 @@ import { startAutoReminders } from './plugins/datels.js';
 // 🤖 استيراد محرك البوتات الفرعية (Sub-Bots)
 import { initAllSubBots, cleanUnlinkedSubBots, createTtlCacheStore, recoverFromCiphertextDesync, checkAndRecoverZombieSocket, activeSubBots } from './core/subbot.js';
 import { trimPollCache } from './core/polls.js';
-import { trimAntiDeleteCaches } from './plugins/media-tools.js';
+import { trimAntiDeleteCaches, recordMessageForAntiDelete } from './plugins/media-tools.js';
 try { cleanUnlinkedSubBots(); } catch (_) {}
 // 🌐 استيراد وتشغيل محرك الجسر السحابي للربط مع موقع الويب وتطبيق الفلاتر (Cloud Bridge Worker)
 import { startBridgeWorker } from './core/bridge_worker.js';
@@ -971,6 +971,10 @@ export async function startShadowBot() {
                 conn._ciphertextFailCount = 0;
                 const msgKeys = Object.keys(m.message).filter(k => k !== 'messageContextInfo');
                 if (msgKeys.length === 0) continue;
+                // 🕵️‍♂️ التقاط رسائل الحذف للجميع (protocolMessage REVOKE) قبل تجاهل protocolMessage
+                if (m.message?.protocolMessage || m.message?.ephemeralMessage?.message?.protocolMessage) {
+                    recordMessageForAntiDelete(m, conn);
+                }
                 if (msgKeys.every(k => k === 'protocolMessage' || k === 'senderKeyDistributionMessage')) continue;
 
                 if (m.key?.id) {

@@ -103,8 +103,9 @@ export function recordMessageForAntiDelete(mek, currentConn) {
             return true;
         }
 
-        // 2. تسجيل الرسالة الخفيفة الواردة (تخطي رسائل البوت نفسه)
-        if (mek.key.fromMe || !mek.key.id) return false;
+        // 2. تسجيل الرسالة الخفيفة الواردة (تخطي ردود البوت الآلية فقط، مع تسجيل رسائل صاحب الرقم العادية)
+        if (!mek.key.id) return false;
+        if (global.subBotSentMsgIds?.has(mek.key.id) || currentConn?.sentMsgIds?.has(mek.key.id)) return false;
         const { text, mediaLabel } = extractLightSummary(raw);
         if (!text && !mediaLabel) return false;
 
