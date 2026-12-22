@@ -596,6 +596,7 @@ export async function handleMediaToolsCommands({
             options.push({ label: `📋 عرض آخر ${Math.min(5, delList.length)} رسائل محذوفة`, command: `محذوف ${Math.min(5, delList.length)}` });
         }
 
+        await currentConn.sendMessage(from, { react: { text: '🕵️‍♂️', key: mek.key } }).catch(() => {});
         const botIdKey = getConnBotIdKey(currentConn);
         const sentPoll = await sendCommandPoll(currentConn, from, {
             title: `🕵️‍♂️ يوجد ${delList.length} رسالة محذوفة — اختار عايز تشوف كام رسالة؟ (أو اكتب: محذوف @منشن)`,
