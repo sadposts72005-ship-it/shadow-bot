@@ -4783,7 +4783,7 @@ export async function handleAllMessages(mek, currentConn) {
             }
 
             const rawCountStr = (tahfeelMatch[1] || '').replace(/[٠-٩]/g, d => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
-            const requestedCount = parseInt(rawCountStr, 10) || 5;
+            const requestedCount = rawCountStr ? (parseInt(rawCountStr, 10) || 1) : 1;
             const safeCount = Math.max(1, Math.min(15, requestedCount));
 
             const tahfeelKey = `${botIdKey}_${from}`;
