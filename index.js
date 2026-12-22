@@ -7,8 +7,12 @@ import http from 'http';
 import net from 'net';
 import v8 from 'v8';
 import vm from 'vm';
+import axios from 'axios';
 import { execSync, exec } from 'child_process';
 import { handleAllMessages } from './handler.js';
+
+// ⏱️ مهلة افتراضية صارمة لجميع طلبات axios لمنع تعليق أي أمر للأبد
+axios.defaults.timeout = 15000;
 
 // 🛡️ حارس النسخة الواحدة الصارم: منع تشغيل نسختين من البوت على الجهاز نهائياً لمنع تعارض السوكيت (440) وخروج البوتات
 const INSTANCE_LOCK_PORT = 34567;
@@ -1026,13 +1030,17 @@ export async function startShadowBot() {
                     } catch (_) {}
                 }
 
-                // 🚀 تمرير الرسالة فوراً للمفسر (Handler) بدون حجب باقي الرسائل (بحد أقصى 10 متزامنة)
+                // 🚀 تمرير الرسالة فوراً للمفسر (Handler) بدون حجب باقي الرسائل (مع حماية 45 ثانية ضد التعليق)
                 conn._inFlightMsgs = (conn._inFlightMsgs || 0);
+                const runMainHandler = () => Promise.race([
+                    handleAllMessages(m, conn),
+                    new Promise(r => setTimeout(r, 45000))
+                ]);
                 if (conn._inFlightMsgs >= 10) {
-                    await handleAllMessages(m, conn);
+                    await runMainHandler().catch(() => {});
                 } else {
                     conn._inFlightMsgs++;
-                    handleAllMessages(m, conn)
+                    runMainHandler()
                         .catch((err) => {
                             console.error('❌ خطأ في معالجة رسالة بالبوت الأساسي:', err?.message || err);
                         })

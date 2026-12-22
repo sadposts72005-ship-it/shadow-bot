@@ -4688,30 +4688,38 @@ export async function handleAllMessages(mek, currentConn) {
             return;
         }
 
-        // مصفوفة الشتائم الصريحة فقط (مع حدود كلمات دقيقة لتجنب التقاط كلمات عادية بالخطأ)
+        // مصفوفة موسّعة وشاملة للشتائم والإهانات المصرية الصريحة (مع إزالة التطويل وتكرار الحروف وحدود كلمات دقيقة)
         const explicitCurseWords = [
-            'كسمك', 'كسم', 'كس امك', 'كس اختك', 'كسختك', 'كسامك', 'كسمكم', 'كسمكوا', 'كسمينك', 'كسمين امك', 'كسمين', 'كسك',
-            'خول', 'خوله', 'معرص', 'معرصه', 'عرص', 'عرصه',
-            'متناك', 'متناكه', 'منيوك', 'منيوكه', 'منيكه', 'منيك',
-            'شرموط', 'شرموطه', 'شرمطه', 'قحبه',
-            'بضان', 'مبضون',
-            'زاني', 'زانيه', 'انيك', 'انيكك', 'نيكو', 'نيك', 'اركبك',
-            'طيزك', 'طيز', 'زبك',
-            'ابن الكلب', 'ابن الوسخه', 'ابن المتناكه', 'ابن الشرموطه', 'ابن القحبه', 'ابن الزانيه', 'ابن الخول', 'ابن العرص',
-            'يلعن امك', 'يلعن ابوك', 'يلعن ميتينك', 'يلعن دينك', 'انعل امك', 'انعل ابوك',
-            'كول خرا', 'كل خرا'
+            'كسمك', 'كسم', 'كس امك', 'كس اختك', 'كسختك', 'كسامك', 'كسمكم', 'كسمكوا', 'كسمينك', 'كسمين امك', 'كسمين', 'كسك', 'كس ام',
+            'خول', 'خوله', 'خولات', 'معرص', 'معرصه', 'معرصين', 'عرص', 'عرصه', 'عرصات',
+            'متناك', 'متناكه', 'متناكين', 'منيوك', 'منيوكه', 'منيكه', 'منيك', 'تتناك', 'يتناك',
+            'شرموط', 'شرموطه', 'شرمطه', 'شراميط', 'قحبه', 'قحاب', 'لبوه', 'مومس', 'عاهره', 'داعر',
+            'بضان', 'مبضون', 'بضنتني', 'مبضن',
+            'زاني', 'زانيه', 'انيك', 'انيكك', 'نيكو', 'نيك', 'ناكك', 'اركبك', 'تتفشخ', 'افشخك', 'فشخك',
+            'طيزك', 'طيز', 'زبك', 'زبي', 'زبرك', 'زبر', 'خرا', 'خرايا', 'خريان', 'كول خرا', 'كل خرا',
+            'ابن الكلب', 'ابن الوسخه', 'ابن المتناكه', 'ابن الشرموطه', 'ابن القحبه', 'ابن الزانيه', 'ابن الخول', 'ابن العرص', 'ابن اللبوه', 'ابن الحرام', 'ابن ستين', 'ابن الجزم', 'ابن الجزمه', 'ابن العرصه', 'ولاد الوسخه', 'ولاد الكلب', 'ولاد المتناكه',
+            'يلعن امك', 'يلعن ابوك', 'يلعن ميتينك', 'يلعن دينك', 'يلعن شكلك', 'يلعن سلسفيلك', 'انعل امك', 'انعل ابوك', 'لعنه الله عليك', 'ملعون',
+            'وسخ', 'وسخه', 'قذر', 'قذره', 'زباله', 'حقير', 'حقيره', 'سافل', 'سافله', 'منحط', 'واطي', 'واطيه', 'خسيس', 'ندل', 'مهزء', 'مهزق', 'مخنث', 'ديوث', 'قواد', 'جحش', 'تيس', 'خروف', 'كلب', 'كلبه', 'حيوان', 'حيوانه', 'حمار', 'حماره', 'بهيمه', 'غبي', 'غبيه', 'اهبل', 'هبله', 'عبيط', 'عبيطه', 'متخلف', 'متخلفه', 'معتوه', 'تافه', 'مقرف', 'جزمه', 'نعل', 'طز فيك', 'انقلع', 'غور في داهيه', 'اخرس يلا', 'تفو عليك', 'تف عليك'
         ];
-        const cleanCurseText = normalizeArabic((textLower || '').replace(/[\u064B-\u065F\u0670]/g, ''));
+        const collapseElongated = (str) => String(str || '')
+            .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+            .replace(/(.)\1{2,}/g, '$1');
+        const cleanCurseText = normalizeArabic(collapseElongated(textLower));
+        const normalizedCollapsed = normalizeArabic(collapseElongated(normalizedBody));
         const escapedCurses = explicitCurseWords
-            .map(w => normalizeArabic(w).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+'))
+            .map(w => normalizeArabic(collapseElongated(w)).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+'))
             .join('|');
         const explicitCurseBoundaryRegex = new RegExp(
-            `(?:^|[\\s.,!?،؛:\\-_"'()/\\\\])(?:و|ف|ب)?(?:يا\\s+)?(?:${escapedCurses})(?=$|[\\s.,!?،؛:\\-_"'()/\\\\])`,
+            `(?:^|[\\s.,!?،؛:\\-_"'()/\\\\])(?:و|ف|ب)?(?:يا\\s+)?(?:ال)?(?:${escapedCurses})(?=$|[\\s.,!?،؛:\\-_"'()/\\\\])`,
             'i'
         );
-        const isExactShatema = explicitCurseWords.some(w => normalizedBody === normalizeArabic(w) || normalizedBody === `يا ${normalizeArabic(w)}`);
+        const isExactShatema = explicitCurseWords.some(w => {
+            const cw = normalizeArabic(collapseElongated(w));
+            return normalizedCollapsed === cw || normalizedCollapsed === `يا ${cw}` || normalizedCollapsed === `ال${cw}` || normalizedCollapsed === `يا ال${cw}`;
+        });
         const isCursePresent = isExactShatema ||
             explicitCurseBoundaryRegex.test(normalizedBody) ||
+            explicitCurseBoundaryRegex.test(normalizedCollapsed) ||
             explicitCurseBoundaryRegex.test(cleanCurseText);
 
         const isBadPersonality = Boolean(
@@ -4754,11 +4762,89 @@ export async function handleAllMessages(mek, currentConn) {
         // الشتيمة موجهة للبوت إذا كان ريبلاي عليه، أو منشن له، أو نودي بالاسم مع الشتيمة، أو في الخاص
         const isCurseTargetingBot = isCursePresent && (wasExplicitlyTargetedAtMe || isQuotedToMe || isMentioned || hasBotKeyword || !isRealGroup);
 
+        // 🎭 [أمر تحفيل (هزار وقصف جبهات كوميدي) — مخصص لصاحب البوت والحجوج والحج الأساسي فقط]
+        const stopTahfeelMatch = /^(?:وقف|ايقاف|إيقاف|كفايه|كفاية)\s*تحفيل$/i.test(normalizedBody);
+        if (stopTahfeelMatch && (isAbsoluteOwner || isSubBotMainOwner || isHajj || isSleepOwner)) {
+            global.__shadowTahfeelStop = global.__shadowTahfeelStop || new Set();
+            global.__shadowTahfeelStop.add(`${botIdKey}_${from}`);
+            await respondWithStrictTiming('🛑', async () => {
+                await currentConn.sendMessage(from, { text: '🛑 تم إيقاف التحفيل فوراً!' }, { quoted: mek });
+            });
+            return;
+        }
+
+        const tahfeelMatch = normalizedBody.match(/^تحفيل(?:\s+([0-9٠-٩]+))?/i);
+        if (tahfeelMatch) {
+            if (!isAbsoluteOwner && !isSubBotMainOwner && !isHajj && !isSleepOwner && !mek.key?.fromMe) {
+                await respondWithStrictTiming('❌', async () => {
+                    await currentConn.sendMessage(from, { text: '❌ أمر *تحفيل* مخصص لصاحب البوت والحجوج فقط! 👑' }, { quoted: mek });
+                });
+                return;
+            }
+
+            const rawCountStr = (tahfeelMatch[1] || '').replace(/[٠-٩]/g, d => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+            const requestedCount = parseInt(rawCountStr, 10) || 5;
+            const safeCount = Math.max(1, Math.min(15, requestedCount));
+
+            const tahfeelKey = `${botIdKey}_${from}`;
+            global.__shadowTahfeelActive = global.__shadowTahfeelActive || new Set();
+            global.__shadowTahfeelStop = global.__shadowTahfeelStop || new Set();
+            if (global.__shadowTahfeelActive.has(tahfeelKey)) {
+                await currentConn.sendMessage(from, { text: '⚠️ في تحفيل شغال بالفعل في الشات ده! اكتب *وقف تحفيل* لإيقافه.' }, { quoted: mek }).catch(() => {});
+                return;
+            }
+
+            const tCtx = extractContextInfo(mek);
+            const mentioned = Array.isArray(tCtx?.mentionedJid) && tCtx.mentionedJid.length > 0 ? tCtx.mentionedJid[0] : (tCtx?.participant || '');
+            const targetTag = mentioned ? `@${getCleanNumber(mentioned)} ` : '';
+            const targetMentions = mentioned ? [mentioned] : [];
+
+            const tahfeelLines = [
+                'انت لسه صاحي ولا الـ Wi-Fi اللي معلق في دماغك؟ 😂🔥',
+                'يا عم انت بتكتب رسالة واحدة في نص ساعة وفي الآخر تطلع نقطة 💀🤣',
+                'شكلك داخل الجروب بالغلطة، باب الخروج على يمينك يا نجم 🚪😂',
+                'دماغك شغالة بباقة 2G ولا إيه يا كابتن؟ 📶🔥',
+                'لو الكسل بطولة أولمبية كنت أخدت الدهب من غير ما تتحرك 🏅😂',
+                'إنت حضورك في الجروب زي السلك الفاضي.. منظر بس ⚡🤣',
+                'يا عم اهدى شوية ده الجروب هيقع من كتر الهيبة الوهمية دي 😎💥',
+                'فينك يا أسطورة؟ اختفيت زي الشاحن لما نحتاجه 🔋😂',
+                'انت بترد بعد 3 أيام كأنك باعت جواب بالحمام الزاجل 🕊️🤣',
+                'كل ما تتكلم بحس إن فيه إعلان هينط في النص 📺😂',
+                'يلا يا بطل شد حيلك بدل ما نعملك تذكرة خروج VIP 🎫🔥',
+                'انت عبقري بس في عالم موازي ملوش علاقة بالواقع 🌌🤣',
+                'الكيبورد بتاعك بيستغيث منك كل ما تفتحه ⌨️😂',
+                'أوعى تنسى تشحن دماغك قبل ما ترد المرة الجاية 🔌🔥',
+                'خلاص يا نجم كفاية عليك كده النهاردة لحسن الجبهة طارت 🚀😂'
+            ];
+
+            global.__shadowTahfeelActive.add(tahfeelKey);
+            global.__shadowTahfeelStop.delete(tahfeelKey);
+            await currentConn.sendMessage(from, { react: { text: '🔥', key: mek.key } }).catch(() => {});
+
+            try {
+                for (let i = 0; i < safeCount; i++) {
+                    if (global.__shadowTahfeelStop.has(tahfeelKey)) break;
+                    const line = tahfeelLines[i % tahfeelLines.length];
+                    await currentConn.sendMessage(from, {
+                        text: `🔥 ${targetTag}${line}`,
+                        mentions: targetMentions
+                    }).catch(() => {});
+                    if (i < safeCount - 1) {
+                        await delay(1800);
+                    }
+                }
+            } finally {
+                global.__shadowTahfeelActive.delete(tahfeelKey);
+                global.__shadowTahfeelStop.delete(tahfeelKey);
+            }
+            return;
+        }
+
         // 🔥 لو البوت قليل الأدب ووصله شتيمة موجهة له (ريبلاي عليه أو منشن أو مع كلمة بوت): يشتم ويرد بقسوة!
-        // استثناء: الحج شادو أو صاحب البوت الفرعي (أبوه) مبيشتمهمش وبيقولهم عشان انت ابويا مسموحلك
+        // استثناء: الحج شادو أو صاحب البوت الفرعي أو الحجوج مبيشتمهمش
         if (isBadPersonality) {
             if (isCurseTargetingBot) {
-                const isFather = isAbsoluteOwner || isSubBotMainOwner || (currentConn.isSubBot && isSubBotAdmin);
+                const isFather = isAbsoluteOwner || isSubBotMainOwner || isHajj || (currentConn.isSubBot && isSubBotAdmin);
                 if (isFather) {
                     const isFemale = (subBotConfig?.gender === 'female' || currentConn.gender === 'female');
                     const fatherReply = isFemale ? 

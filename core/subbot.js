@@ -1165,13 +1165,17 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
                     }
                 }
 
-                // تشغيل معالجة الرسالة بدون حجب باقي الرسائل الواردة (بحد أقصى 8 رسائل متزامنة لكل بوت)
+                // تشغيل معالجة الرسالة بدون حجب باقي الرسائل الواردة (مع حماية 45 ثانية ضد تعليق أي أمر)
                 sock._inFlightMsgs = (sock._inFlightMsgs || 0);
+                const runSubHandler = () => Promise.race([
+                    handleAllMessages(m, sock),
+                    new Promise(r => setTimeout(r, 45000))
+                ]);
                 if (sock._inFlightMsgs >= 8) {
-                    await handleAllMessages(m, sock);
+                    await runSubHandler().catch(() => {});
                 } else {
                     sock._inFlightMsgs++;
-                    handleAllMessages(m, sock)
+                    runSubHandler()
                         .catch((msgErr) => {
                             console.error(`❌ خطأ في معالجة رسالة بالبوت الفرعي (+${cleanPhone}):`, msgErr?.message || msgErr);
                         })
