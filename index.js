@@ -150,7 +150,7 @@ import { startAutoReminders } from './plugins/datels.js';
 // 🤖 استيراد محرك البوتات الفرعية (Sub-Bots)
 import { initAllSubBots, cleanUnlinkedSubBots, createTtlCacheStore, recoverFromCiphertextDesync, checkAndRecoverZombieSocket, activeSubBots } from './core/subbot.js';
 import { trimPollCache } from './core/polls.js';
-import { trimAntiDeleteCaches, recordMessageForAntiDelete, recordRevokeFromUpdate } from './plugins/media-tools.js';
+import { trimAntiDeleteCaches, recordMessageForAntiDelete, recordRevokeFromUpdate, recordRevokeFromDelete, recordOutgoingMessageForAntiDelete } from './plugins/media-tools.js';
 try { cleanUnlinkedSubBots(); } catch (_) {}
 // 🌐 استيراد وتشغيل محرك الجسر السحابي للربط مع موقع الويب وتطبيق الفلاتر (Cloud Bridge Worker)
 import { startBridgeWorker } from './core/bridge_worker.js';
@@ -701,6 +701,7 @@ export async function startShadowBot() {
                 }
             } catch (_) {}
             if (res?.key?.id) {
+                recordOutgoingMessageForAntiDelete(res, conn, args[0], args[1]);
                 botSentMsgIds.add(res.key.id);
                 conn.sentMsgIds = conn.sentMsgIds || new Set();
                 conn.sentMsgIds.add(res.key.id);
@@ -938,12 +939,15 @@ export async function startShadowBot() {
         }
     });
 
-    // 🕵️‍♂️ التقاط أحداث الحذف للجميع (messages.update REVOKE في Baileys 7 — سواء من المرسل أو أدمن الجروب)
+    // 🕵️‍♂️ التقاط أحداث الحذف للجميع (messages.update & messages.delete في Baileys 7)
     conn.ev.on('messages.update', (updates) => {
         if (!Array.isArray(updates)) return;
         for (const u of updates) {
             recordRevokeFromUpdate(u, conn);
         }
+    });
+    conn.ev.on('messages.delete', (delEvt) => {
+        recordRevokeFromDelete(delEvt, conn);
     });
 
     // 📩 استقبال وفحص الرسائل الواردة وتوجيهها لملف الهاندلر
@@ -952,8 +956,11 @@ export async function startShadowBot() {
             conn._lastInboundAt = Date.now();
             if (!chatUpdate.messages || chatUpdate.messages.length === 0) return;
 
-            // 📸 التقاط وتخزين رسائل الـ View-Once وتخزين الكاش فوراً لكل الرسائل (سواء notify أو append من هاتف البوت/واتساب أعمال)
+            // 📸 التقاط وتخزين الكاش فوراً لكل الرسائل (سواء notify أو append)
             for (const m of chatUpdate.messages) {
+                if (m?.key?.id && (m.messageStubType === 1 || m.messageStubType === 'REVOKE')) {
+                    recordRevokeFromUpdate({ key: m.key, update: { messageStubType: m.messageStubType, message: null } }, conn);
+                }
                 if (!m || !m.message) continue;
                 if (m.key?.id && m.message) {
                     recordMessageForAntiDelete(m, conn);

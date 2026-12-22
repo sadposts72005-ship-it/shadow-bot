@@ -110,6 +110,82 @@ function commitRevokedEntry(currentConn, fallbackFrom, targetId, revokedByJid = 
 }
 
 /**
+ * تسجيل الرسائل التي يرسلها البوت نفسه عبر sendMessage حتى يمكن استرجاعها بأمر (محذوف) لو تم حذفها
+ */
+export function recordOutgoingMessageForAntiDelete(res, currentConn, from, payload) {
+    try {
+        const msgId = res?.key?.id;
+        const chatJid = res?.key?.remoteJid || from;
+        if (!msgId || !chatJid || chatJid === 'status@broadcast' || chatJid.endsWith('@newsletter')) return;
+        if (!payload || typeof payload !== 'object' || payload.react || payload.delete) return;
+
+        let text = '';
+        let mediaLabel = '';
+        if (typeof payload.text === 'string') text = payload.text.slice(0, 350);
+        else if (payload.image) { mediaLabel = '🖼️ صورة'; text = String(payload.caption || '').slice(0, 300); }
+        else if (payload.video) { mediaLabel = '🎥 فيديو'; text = String(payload.caption || '').slice(0, 300); }
+        else if (payload.audio) { mediaLabel = payload.ptt ? '🎙️ فويس' : '🎵 ملف صوتي'; }
+        else if (payload.sticker) { mediaLabel = '🎭 استيكر'; }
+        else if (payload.document) { mediaLabel = '📄 ملف'; text = String(payload.fileName || payload.caption || '').slice(0, 200); }
+        else if (payload.poll?.name) { mediaLabel = '📊 استطلاع'; text = String(payload.poll.name).slice(0, 250); }
+        if (!text && !mediaLabel) return;
+
+        const botKey = getConnBotIdKey(currentConn) || 'main';
+        const scope = `${botKey}_${chatJid}`;
+        const botNum = cleanNum(currentConn?.user?.id || currentConn?.subBotPhone);
+        const botJid = botNum ? `${botNum}@s.whatsapp.net` : (currentConn?.user?.id || '');
+
+        let chatMap = recentChatMsgsCache.get(scope);
+        if (!chatMap) chatMap = new Map();
+        else recentChatMsgsCache.delete(scope);
+        recentChatMsgsCache.set(scope, chatMap);
+        while (recentChatMsgsCache.size > MAX_TRACKED_CHATS) {
+            recentChatMsgsCache.delete(recentChatMsgsCache.keys().next().value);
+        }
+
+        const entry = {
+            id: msgId,
+            senderJid: botJid,
+            senderAltJid: botJid,
+            senderNum: botNum,
+            senderLidNum: botNum,
+            pushName: currentConn?.botName || 'البوت',
+            text,
+            mediaLabel,
+            sentAt: Date.now()
+        };
+        chatMap.set(msgId, entry);
+        while (chatMap.size > MAX_MSGS_PER_CHAT) {
+            chatMap.delete(chatMap.keys().next().value);
+        }
+        recentMsgById.set(`${botKey}_${msgId}`, { scope, entry });
+        while (recentMsgById.size > MAX_BY_ID_ENTRIES) {
+            recentMsgById.delete(recentMsgById.keys().next().value);
+        }
+    } catch (_) {}
+}
+
+/**
+ * التقاط أحداث الحذف من حدث messages.delete في Baileys 7
+ */
+export function recordRevokeFromDelete(deleteEvent, currentConn) {
+    try {
+        const keys = Array.isArray(deleteEvent?.keys) ? deleteEvent.keys : [];
+        let hit = false;
+        for (const k of keys) {
+            if (k?.id) {
+                if (commitRevokedEntry(currentConn, k.remoteJid, k.id, k.participant || k.remoteJid || '')) {
+                    hit = true;
+                }
+            }
+        }
+        return hit;
+    } catch (_) {
+        return false;
+    }
+}
+
+/**
  * التقاط أحداث الحذف للجميع من حدث messages.update في Baileys 7
  * (سواء حذفها صاحب الرسالة أو مشرف/أدمن الجروب)
  */
@@ -149,9 +225,8 @@ export function recordMessageForAntiDelete(mek, currentConn) {
             return true;
         }
 
-        // 2. تسجيل الرسالة الخفيفة الواردة (تخطي ردود البوت الآلية فقط، مع تسجيل رسائل صاحب الرقم العادية)
+        // 2. تسجيل كل الرسائل الخفيفة الواردة (بما فيها رسائل البوت وصاحب الرقم)
         if (!mek.key.id) return false;
-        if (global.subBotSentMsgIds?.has(mek.key.id) || currentConn?.sentMsgIds?.has(mek.key.id)) return false;
         const { text, mediaLabel } = extractLightSummary(raw);
         if (!text && !mediaLabel) return false;
 
@@ -297,12 +372,43 @@ export async function handleMediaToolsCommands({
     const deletedMatch = normalizedBody.match(/^(?:محذوف|المحذوف|محذوفه|رساله\s*محذوفه|رسايل\s*محذوفه|رسائل\s*محذوفه|الممسوح|ممسوح|اتمسح)(?:\s+(.+))?$/i);
     if (deletedMatch) {
         const botKey = getConnBotIdKey(currentConn) || 'main';
-        const scope = `${botKey}_${from}`;
-        const altScope = mek.key?.remoteJidAlt ? `${botKey}_${mek.key.remoteJidAlt}` : '';
-        const delList = [
-            ...(deletedMsgsCache.get(scope) || []),
-            ...(altScope && altScope !== scope ? (deletedMsgsCache.get(altScope) || []) : [])
-        ].sort((a, b) => (a.deletedAt || 0) - (b.deletedAt || 0));
+        const candidateScopes = new Set([`${botKey}_${from}`]);
+        if (mek.key?.remoteJidAlt) candidateScopes.add(`${botKey}_${mek.key.remoteJidAlt}`);
+        // في الخاص: دعم مطابقة الـ LID و الـ PN معاً عبر lidMap
+        if (!isRealGroup && lidMap && typeof lidMap === 'object') {
+            const fNum = cleanNum(from);
+            if (fNum) {
+                if (lidMap[fNum]) {
+                    const mapped = cleanNum(lidMap[fNum]);
+                    if (mapped) {
+                        candidateScopes.add(`${botKey}_${mapped}@s.whatsapp.net`);
+                        candidateScopes.add(`${botKey}_${mapped}@lid`);
+                    }
+                }
+                for (const [k, v] of Object.entries(lidMap)) {
+                    if (cleanNum(v) === fNum) {
+                        const ck = cleanNum(k);
+                        if (ck) {
+                            candidateScopes.add(`${botKey}_${ck}@lid`);
+                            candidateScopes.add(`${botKey}_${ck}@s.whatsapp.net`);
+                        }
+                    }
+                }
+            }
+        }
+        const seenDelIds = new Set();
+        const delList = [];
+        for (const sc of candidateScopes) {
+            const arr = deletedMsgsCache.get(sc);
+            if (!arr) continue;
+            for (const item of arr) {
+                if (item?.id && !seenDelIds.has(item.id)) {
+                    seenDelIds.add(item.id);
+                    delList.push(item);
+                }
+            }
+        }
+        delList.sort((a, b) => (a.deletedAt || 0) - (b.deletedAt || 0));
         const arg = (deletedMatch[1] || '').trim();
 
         if (delList.length === 0) {

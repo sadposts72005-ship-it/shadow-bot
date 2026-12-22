@@ -5,7 +5,7 @@ import dns from 'dns';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { handleAllMessages } from '../handler.js';
-import { recordMessageForAntiDelete, recordRevokeFromUpdate } from '../plugins/media-tools.js';
+import { recordMessageForAntiDelete, recordRevokeFromUpdate, recordRevokeFromDelete, recordOutgoingMessageForAntiDelete } from '../plugins/media-tools.js';
 import { getMsgTimestamp } from './points.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -878,6 +878,7 @@ async function createSubBotSocket(phone, sessionDir) {
                 }
             } catch (_) {}
             if (res?.key?.id) {
+                recordOutgoingMessageForAntiDelete(res, sock, args[0], args[1]);
                 subBotSentMsgIds.add(res.key.id);
                 sock.sentMsgIds = sock.sentMsgIds || new Set();
                 sock.sentMsgIds.add(res.key.id);
@@ -1078,12 +1079,15 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
     sock.subBotStartTime = subBotBootTime;
     sock._processedMsgIds = sock._processedMsgIds || new Set();
 
-    // 🕵️‍♂️ التقاط أحداث الحذف للجميع (messages.update REVOKE في Baileys 7 — سواء من المرسل أو أدمن الجروب)
+    // 🕵️‍♂️ التقاط أحداث الحذف للجميع (messages.update & messages.delete في Baileys 7)
     sock.ev.on('messages.update', (updates) => {
         if (!Array.isArray(updates)) return;
         for (const u of updates) {
             recordRevokeFromUpdate(u, sock);
         }
+    });
+    sock.ev.on('messages.delete', (delEvt) => {
+        recordRevokeFromDelete(delEvt, sock);
     });
 
     // ربط مستمع الرسائل بالـ Handler
@@ -1093,6 +1097,9 @@ export function attachSubBotActiveListeners(sock, cleanPhone, cfg, sessionDir, m
 
         // تخزين الرسائل في الكاش فور استلامها وقبل أي تصفية (notify أو append)
         for (const m of messages) {
+            if (m?.key?.id && (m.messageStubType === 1 || m.messageStubType === 'REVOKE')) {
+                recordRevokeFromUpdate({ key: m.key, update: { messageStubType: m.messageStubType, message: null } }, sock);
+            }
             if (m && m.message && m.key?.id) {
                 recordMessageForAntiDelete(m, sock);
                 if (!sock._msgStore) sock._msgStore = new Map();
