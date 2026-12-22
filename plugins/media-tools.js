@@ -54,17 +54,107 @@ function unwrapMsg(m) {
 }
 
 function extractLightSummary(raw) {
-    if (!raw || typeof raw !== 'object') return { text: '', mediaLabel: '' };
-    if (raw.conversation) return { text: raw.conversation.slice(0, 350), mediaLabel: '' };
-    if (raw.extendedTextMessage?.text) return { text: raw.extendedTextMessage.text.slice(0, 350), mediaLabel: '' };
-    if (raw.imageMessage) return { text: (raw.imageMessage.caption || '').slice(0, 300), mediaLabel: '🖼️ صورة' };
-    if (raw.videoMessage) return { text: (raw.videoMessage.caption || '').slice(0, 300), mediaLabel: '🎥 فيديو' };
-    if (raw.audioMessage) return { text: '', mediaLabel: raw.audioMessage.ptt ? '🎙️ فويس (رسالة صوتية)' : '🎵 ملف صوتي' };
-    if (raw.stickerMessage) return { text: '', mediaLabel: '🎭 استيكر' };
-    if (raw.documentMessage) return { text: (raw.documentMessage.fileName || raw.documentMessage.caption || '').slice(0, 200), mediaLabel: '📄 ملف' };
-    if (raw.contactMessage || raw.contactsArrayMessage) return { text: '', mediaLabel: '👤 جهة اتصال' };
-    if (raw.locationMessage) return { text: '', mediaLabel: '📍 موقع' };
-    return { text: '', mediaLabel: '' };
+    if (!raw || typeof raw !== 'object') return { text: '', mediaLabel: '', mediaType: '', mediaObj: null };
+    if (raw.conversation) return { text: raw.conversation.slice(0, 350), mediaLabel: '', mediaType: '', mediaObj: null };
+    if (raw.extendedTextMessage?.text) return { text: raw.extendedTextMessage.text.slice(0, 350), mediaLabel: '', mediaType: '', mediaObj: null };
+    if (raw.imageMessage) {
+        const im = raw.imageMessage;
+        const mediaObj = (im.mediaKey && (im.directPath || im.url) && Number(im.fileLength || 0) <= 6 * 1024 * 1024)
+            ? {
+                url: im.url,
+                directPath: im.directPath,
+                mediaKey: im.mediaKey,
+                fileEncSha256: im.fileEncSha256,
+                fileSha256: im.fileSha256,
+                mimetype: im.mimetype || 'image/jpeg'
+            }
+            : null;
+        return { text: (im.caption || '').slice(0, 300), mediaLabel: '🖼️ صورة', mediaType: mediaObj ? 'image' : '', mediaObj };
+    }
+    if (raw.videoMessage) return { text: (raw.videoMessage.caption || '').slice(0, 300), mediaLabel: '🎥 فيديو', mediaType: '', mediaObj: null };
+    if (raw.audioMessage) {
+        const am = raw.audioMessage;
+        const mediaObj = (am.mediaKey && (am.directPath || am.url) && Number(am.fileLength || 0) <= 6 * 1024 * 1024)
+            ? {
+                url: am.url,
+                directPath: am.directPath,
+                mediaKey: am.mediaKey,
+                fileEncSha256: am.fileEncSha256,
+                fileSha256: am.fileSha256,
+                mimetype: am.mimetype || 'audio/ogg; codecs=opus',
+                ptt: Boolean(am.ptt),
+                seconds: Number(am.seconds || 0)
+            }
+            : null;
+        return { text: '', mediaLabel: am.ptt ? '🎙️ فويس (رسالة صوتية)' : '🎵 ملف صوتي', mediaType: mediaObj ? 'audio' : '', mediaObj };
+    }
+    if (raw.stickerMessage) return { text: '', mediaLabel: '🎭 استيكر', mediaType: '', mediaObj: null };
+    if (raw.documentMessage) return { text: (raw.documentMessage.fileName || raw.documentMessage.caption || '').slice(0, 200), mediaLabel: '📄 ملف', mediaType: '', mediaObj: null };
+    if (raw.contactMessage || raw.contactsArrayMessage) return { text: '', mediaLabel: '👤 جهة اتصال', mediaType: '', mediaObj: null };
+    if (raw.locationMessage) return { text: '', mediaLabel: '📍 موقع', mediaType: '', mediaObj: null };
+    return { text: '', mediaLabel: '', mediaType: '', mediaObj: null };
+}
+
+/**
+ * تنزيل الصورة أو الفويس المحذوف عند الطلب فقط (بدون تخزين ملفات ثقيلة في الرام)
+ */
+async function downloadRevokedMediaBuffer(item) {
+    if (!item?.mediaObj || !item?.mediaType) return null;
+    try {
+        const stream = await downloadContentFromMessage(item.mediaObj, item.mediaType);
+        const chunks = [];
+        let total = 0;
+        for await (const c of stream) {
+            total += c.length;
+            if (total > 6 * 1024 * 1024) return null;
+            chunks.push(c);
+        }
+        const buf = Buffer.concat(chunks);
+        return buf.length > 0 ? buf : null;
+    } catch (_) {
+        return null;
+    }
+}
+
+/**
+ * إرسال قائمة الرسائل المحذوفة مع إعادة إرسال الصور والفويسات المحذوفة فعلياً
+ */
+async function sendRecoveredDeletedItems(currentConn, from, mek, items, headerText) {
+    const mentions = [...new Set(items.map(x => x.senderAltJid || x.senderJid).filter(Boolean))];
+    const lines = items.map((item, idx) => formatDeletedItem(item, idx)).join('\n\n');
+    await currentConn.sendMessage(from, {
+        text: `${headerText}\n\n${lines}`,
+        mentions
+    }, { quoted: mek });
+
+    // إعادة إرسال الصور والفويسات المحذوفة عند الطلب (بحد أقصى 3 ميديا في المرة لحماية السيرفر)
+    let sentMedia = 0;
+    for (const item of items) {
+        if (sentMedia >= 3) break;
+        if (!item?.mediaObj || (item.mediaType !== 'image' && item.mediaType !== 'audio')) continue;
+        let buf = await downloadRevokedMediaBuffer(item);
+        if (!buf) continue;
+        try {
+            const who = item.senderNum ? `@${item.senderNum}` : (item.pushName || 'مستخدم');
+            const itemMentions = (item.senderAltJid || item.senderJid) ? [item.senderAltJid || item.senderJid] : [];
+            if (item.mediaType === 'image') {
+                await currentConn.sendMessage(from, {
+                    image: buf,
+                    caption: `🖼️ *صورة محذوفة من:* ${who}${item.text ? `\n💬 ${item.text}` : ''}`,
+                    mentions: itemMentions
+                }, { quoted: mek });
+            } else if (item.mediaType === 'audio') {
+                await currentConn.sendMessage(from, {
+                    audio: buf,
+                    mimetype: item.mediaObj.mimetype || 'audio/ogg; codecs=opus',
+                    ptt: Boolean(item.mediaObj.ptt),
+                    ...(item.mediaObj.seconds > 0 ? { seconds: item.mediaObj.seconds } : {})
+                }, { quoted: mek });
+            }
+            sentMedia++;
+        } catch (_) {}
+        buf = null;
+    }
 }
 
 function commitRevokedEntry(currentConn, fallbackFrom, targetId, revokedByJid = '') {
@@ -225,9 +315,9 @@ export function recordMessageForAntiDelete(mek, currentConn) {
             return true;
         }
 
-        // 2. تسجيل كل الرسائل الخفيفة الواردة (بما فيها رسائل البوت وصاحب الرقم)
+        // 2. تسجيل كل الرسائل الخفيفة الواردة (بما فيها رسائل البوت وصاحب الرقم + مؤشر الصور والفويسات بدون تحميلها للرام)
         if (!mek.key.id) return false;
-        const { text, mediaLabel } = extractLightSummary(raw);
+        const { text, mediaLabel, mediaType, mediaObj } = extractLightSummary(raw);
         if (!text && !mediaLabel) return false;
 
         let chatMap = recentChatMsgsCache.get(scope);
@@ -252,6 +342,8 @@ export function recordMessageForAntiDelete(mek, currentConn) {
             pushName: (mek.pushName || '').slice(0, 40),
             text,
             mediaLabel,
+            mediaType,
+            mediaObj,
             sentAt: Date.now()
         };
         chatMap.set(mek.key.id, entry);
@@ -369,7 +461,7 @@ export async function handleMediaToolsCommands({
     // ═══════════════════════════════════════════════════════════════════
     // 1️⃣ أمر (محذوف) — عرض الرسائل المحذوفة في الخاص أو الجروب
     // ═══════════════════════════════════════════════════════════════════
-    const deletedMatch = normalizedBody.match(/^(?:محذوف|المحذوف|محذوفه|رساله\s*محذوفه|رسايل\s*محذوفه|رسائل\s*محذوفه|الممسوح|ممسوح|اتمسح)(?:\s+(.+))?$/i);
+    const deletedMatch = normalizedBody.match(/^(?:محذوف|المحذوف|محذوفه|محزوف|المحزوف|محزوفه|رساله\s*محذوفه|رسايل\s*محذوفه|رسائل\s*محذوفه|الممسوح|ممسوح|اتمسح)(?:\s+(.+))?$/i);
     if (deletedMatch) {
         const botKey = getConnBotIdKey(currentConn) || 'main';
         const candidateScopes = new Set([`${botKey}_${from}`]);
@@ -462,13 +554,8 @@ export async function handleMediaToolsCommands({
                 return true;
             }
 
-            const mentions = [...new Set(matched.map(x => x.senderAltJid || x.senderJid).filter(Boolean))];
-            const lines = matched.map((item, idx) => formatDeletedItem(item, idx)).join('\n\n');
             await respondWithStrictTiming('🕵️‍♂️', async () => {
-                await currentConn.sendMessage(from, {
-                    text: `🕵️‍♂️ *آخر الرسائل اللي حذفها الشخص ده:*\n\n${lines}`,
-                    mentions
-                }, { quoted: mek });
+                await sendRecoveredDeletedItems(currentConn, from, mek, matched, '🕵️‍♂️ *آخر الرسائل اللي حذفها الشخص ده:*');
             });
             return true;
         }
@@ -483,13 +570,14 @@ export async function handleMediaToolsCommands({
 
         if (requestedCount > 0) {
             const picked = delList.slice(-requestedCount).reverse();
-            const mentions = [...new Set(picked.map(x => x.senderAltJid || x.senderJid).filter(Boolean))];
-            const lines = picked.map((item, idx) => formatDeletedItem(item, idx)).join('\n\n');
             await respondWithStrictTiming('🕵️‍♂️', async () => {
-                await currentConn.sendMessage(from, {
-                    text: `🕵️‍♂️ *آخر ${picked.length === 1 ? 'رسالة محذوفة' : `${picked.length} رسائل محذوفة`} في الشات:*\n\n${lines}`,
-                    mentions
-                }, { quoted: mek });
+                await sendRecoveredDeletedItems(
+                    currentConn,
+                    from,
+                    mek,
+                    picked,
+                    `🕵️‍♂️ *آخر ${picked.length === 1 ? 'رسالة محذوفة' : `${picked.length} رسائل محذوفة`} في الشات:*`
+                );
             });
             return true;
         }
