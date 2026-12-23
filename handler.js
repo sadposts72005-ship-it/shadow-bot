@@ -115,7 +115,7 @@ function loadRuntimeControls() {
             }
             if (data.botMute && typeof data.botMute === 'object') {
                 for (const [k, v] of Object.entries(data.botMute)) {
-                    if (v) botMuteMap.set(k, true);
+                    if (v) botMuteMap.set(k, typeof v === 'string' ? v : 'all');
                 }
             }
             if (data.botWakeTime && typeof data.botWakeTime === 'object') {
@@ -137,7 +137,7 @@ function saveRuntimeControls() {
         }
         const muteObj = {};
         for (const [k, v] of botMuteMap.entries()) {
-            if (v) muteObj[k] = true;
+            if (v) muteObj[k] = typeof v === 'string' ? v : 'all';
         }
         const wakeObj = {};
         for (const [k, v] of botWakeTimeMap.entries()) {
@@ -167,8 +167,8 @@ function setRoomSleep(roomKey) {
     saveRuntimeControls();
 }
 
-function setRoomMute(roomKey) {
-    botMuteMap.set(roomKey, true);
+function setRoomMute(roomKey, mode = 'all') {
+    botMuteMap.set(roomKey, mode || 'all');
     botSleepMap.delete(roomKey);
     saveRuntimeControls();
 }
@@ -781,7 +781,7 @@ function parseControlAction(text, myNames = [], otherNames = []) {
     const wakePhrases = ['الغاء الخمول', 'إلغاء الخمول', 'فك الكتم', 'فك الصمت', 'الغاء الكتم', 'الغاء الصمت', 'افتح البوت', 'فتح البوت', 'افتح يا بوت'];
 
     const stopKeywords = ['وقف', 'وقفي', 'نام', 'نامي', 'خمول'];
-    const wakeKeywords = ['شغل', 'شغلي', 'تشغيل', 'اصحي', 'اصحى', 'اصحيي', 'اصحا', 'صحي', 'صحى', 'استيقظ', 'قوم', 'قومي', 'اتكلم', 'اتكلمي'];
+    const wakeKeywords = ['شغل', 'شغلي', 'تشغيل', 'اصحي', 'اصحى', 'اصحيي', 'اصحا', 'صحي', 'صحى', 'استيقظ', 'قوم', 'قومي', 'اتكلم', 'اتكلمي', 'اكلم', 'اكلمي'];
     const muteKeywords = ['اسكت', 'اسكتي', 'اخرس', 'اخرسي', 'صمت'];
 
     let action = null;
@@ -1960,13 +1960,61 @@ export async function handleAllMessages(mek, currentConn) {
 
         // 💤 فحص الحالة الحالية (صمت / نوم) قبل تنفيذ أي أمر جديد
         const allGroupsMuteKey = `${botIdKey}__ALL_GROUPS__`;
-        const isAllGroupsMuted = botMuteMap.get(allGroupsMuteKey) || false;
+        const rawRoomMute = botMuteMap.get(roomKey) || null;
+        const rawAllGroupsMute = botMuteMap.get(allGroupsMuteKey) || null;
+        const isAllGroupsMuted = Boolean(rawAllGroupsMute);
         const isCurrentRoomSleeping = botSleepMap.get(roomKey) || false;
-        const isCurrentRoomMuted = (botMuteMap.get(roomKey) || false) || (isRealGroup && isAllGroupsMuted);
+        const activeMuteModeRaw = rawRoomMute || (isRealGroup ? rawAllGroupsMute : null);
+        const activeMuteMode = activeMuteModeRaw === true ? 'all' : (activeMuteModeRaw || null);
+
+        // 🤫 [أمر اسكت الانتقائي: اسكت ما عدا انا | اسكت ما عدا انا والحجوج | اسكت ما عدا انا والمشرفين (للجروب الحالي أو لكل الجروبات)]
+        const selectiveMuteMatch = normalizedBody.match(
+            /^(?:اسكت|اسكتي|اخرس|اخرسي|صمت)(?:\s+(?:في\s+)?(?:كل|جميع)\s+(?:ال)?(?:جروبات|قروبات|رومات|مجموعات))?\s+(?:ما\s*عدا|معدا|الا|إلا)\s+(.+)$/i
+        );
+        if (selectiveMuteMatch) {
+            const targetScopeAllGroups = /(?:كل|جميع)\s+(?:ال)?(?:جروبات|قروبات|رومات|مجموعات)/i.test(normalizedBody);
+            const exceptPart = (selectiveMuteMatch[1] || '').trim();
+            let selectiveMode = null;
+            if (/(?:مشرفين|المشرفين|مشرف|ادمن|الادمن|ادمنيه|الادمنيه)/i.test(exceptPart)) {
+                selectiveMode = 'except_admins';
+            } else if (/(?:حجوج|الحجوج|حجاج|الحجاج|الحج|حج)/i.test(exceptPart)) {
+                selectiveMode = 'except_hajj';
+            } else if (/(?:انا|أنا|صاحب\s*البوت|المالك|نفسي|ليا)/i.test(exceptPart)) {
+                selectiveMode = 'except_owner';
+            }
+
+            if (selectiveMode) {
+                if (!isSleepOwner && !mek.key?.fromMe) {
+                    if (isRealGroup) return;
+                    await respondWithStrictTiming('❌', async () => {
+                        await currentConn.sendMessage(from, { text: '❌ هذا الأمر مخصص للحج وأصحاب البوت فقط! 👑' }, { quoted: mek });
+                    });
+                    return;
+                }
+
+                const masterTitle = isAbsoluteOwner ? 'يا حاج شادو يا غالي يا كبير' : 'يا صاحب البوت';
+                const targetKey = targetScopeAllGroups ? allGroupsMuteKey : roomKey;
+                const placeLabel = targetScopeAllGroups ? 'كل الجروبات' : (isRealGroup ? 'هذا الجروب' : 'هذه المحادثة الخاصة');
+                setRoomMute(targetKey, selectiveMode);
+
+                const modeDesc = selectiveMode === 'except_owner'
+                    ? 'سكت البوت عن الجميع *ما عدا صاحب البوت والحج الأساسي فقط* 👑'
+                    : selectiveMode === 'except_hajj'
+                        ? 'سكت البوت عن الجميع *ما عدا صاحب البوت والحجوج فقط* 👑⚔️'
+                        : 'سكت البوت عن الأعضاء فقط، *ويستجيب للمشرفين والحجوج وصاحب البوت* 🛡️👑';
+
+                await respondWithStrictTiming('🤫', async () => {
+                    await currentConn.sendMessage(from, {
+                        text: `🤫 *أمرك ${masterTitle}! تم تفعيل الصمت الانتقائي لبوت (${botName}) في ${placeLabel}.*\n✅ ${modeDesc}\n💡 لإعادة تشغيل البوت للجميع أرسل: *(اتكلم)* أو *(اكلم)* أو *(اصحي)*.`
+                    }, { quoted: mek });
+                });
+                return;
+            }
+        }
 
         // 🤫 [أمر اسكت / اتكلم في كل الجروبات (يعمل في الخاص أو أي جروب ويسكت/يشغل البوت في كل الجروبات)]
         const isAllGroupsMuteCmd = /^(?:اسكت|اسكتي|اخرس|اخرسي|صمت)\s+(?:في\s+)?(?:كل|جميع)\s+(?:ال)?(?:جروبات|قروبات|رومات|مجموعات)$/i.test(normalizedBody);
-        const isAllGroupsUnmuteCmd = /^(?:اتكلم|اتكلمي|اصحي|اصحى|اصحا|صحي|شغل|شغلي|تشغيل|فك\s*صمت|فك\s*كتم|الغاء\s*صمت)\s+(?:في\s+)?(?:كل|جميع)\s+(?:ال)?(?:جروبات|قروبات|رومات|مجموعات)$/i.test(normalizedBody);
+        const isAllGroupsUnmuteCmd = /^(?:اتكلم|اتكلمي|اكلم|اكلمي|اصحي|اصحى|اصحا|صحي|شغل|شغلي|تشغيل|فك\s*صمت|فك\s*كتم|الغاء\s*صمت)\s+(?:في\s+)?(?:كل|جميع)\s+(?:ال)?(?:جروبات|قروبات|رومات|مجموعات)$/i.test(normalizedBody);
 
         if (isAllGroupsMuteCmd || isAllGroupsUnmuteCmd) {
             if (!isSleepOwner && !mek.key?.fromMe) {
@@ -1979,7 +2027,7 @@ export async function handleAllMessages(mek, currentConn) {
 
             const masterTitle = isAbsoluteOwner ? 'يا حاج شادو يا غالي يا كبير' : 'يا صاحب البوت';
             if (isAllGroupsMuteCmd) {
-                setRoomMute(allGroupsMuteKey);
+                setRoomMute(allGroupsMuteKey, 'all');
                 await respondWithStrictTiming('🤫', async () => {
                     await currentConn.sendMessage(from, {
                         text: `🤫 *أمرك ${masterTitle}! تم كتم صوت بوت (${botName}) بالكامل في كل الجروبات بنجاح.* 🤐\nلن يرد البوت في أي جروب نهائياً (ويظل شغالاً معك في الخاص).\n💡 لإعادة تشغيله في كل الجروبات أرسل هنا أو في أي جروب: *(اتكلم في كل الجروبات)* أو *(اصحي في كل الجروبات)*.`
@@ -2010,7 +2058,41 @@ export async function handleAllMessages(mek, currentConn) {
         // 🎮 [أوامر التحكم الشاملة: وقف / شغل / نام / اصحي / اسكت / اتكلم مع التخصيص بالاسم وعزل البوتات]
         const ctrlAction = parseControlAction(normalizedBody, myNames, [...otherBotNames, ...otherCallNames]);
 
-        // 🤫 إذا كان البوت مكتوماً بأمر (اسكت): يفتح ويستجيب لأي أمر إيقاظ/تشغيل/فتح/اتكلم من المالك أو الحج (ويصمت عن الباقي)
+        // 🤫 حساب هل المرسل الحالي ممنوع من التحدث مع البوت حسب وضع الصمت (all / except_owner / except_hajj / except_admins)
+        let isCurrentRoomMuted = false;
+        if (activeMuteMode) {
+            if (activeMuteMode === 'all') {
+                isCurrentRoomMuted = true;
+            } else if (activeMuteMode === 'except_owner') {
+                isCurrentRoomMuted = !(isSleepOwner || isAbsoluteOwner || mek.key?.fromMe);
+            } else if (activeMuteMode === 'except_hajj') {
+                isCurrentRoomMuted = !(isSleepOwner || isAbsoluteOwner || isHajj || mek.key?.fromMe);
+            } else if (activeMuteMode === 'except_admins') {
+                if (isSleepOwner || isAbsoluteOwner || isHajj || mek.key?.fromMe) {
+                    isCurrentRoomMuted = false;
+                } else if (isRealGroup) {
+                    let senderIsAdmin = false;
+                    try {
+                        const gMeta = await getCachedGroupMetadata(currentConn, from);
+                        if (gMeta?.participants) {
+                            const sNum = getCleanNumber(mek.key?.participantAlt || sender);
+                            const sLid = getCleanNumber(sender);
+                            senderIsAdmin = gMeta.participants.some(p => {
+                                if (!p.admin) return false;
+                                const pNum = getCleanNumber(p.phoneNumber || p.id);
+                                const pLid = getCleanNumber(p.id);
+                                return (sNum && (pNum === sNum || pLid === sNum)) || (sLid && (pNum === sLid || pLid === sLid));
+                            });
+                        }
+                    } catch (_) {}
+                    isCurrentRoomMuted = !senderIsAdmin;
+                } else {
+                    isCurrentRoomMuted = true;
+                }
+            }
+        }
+
+        // 🤫 إذا كان البوت مكتوماً للمرسل الحالي: لا يفتح إلا بأمر إيقاظ/اتكلم/اكلم من المالك أو الحج
         if (isCurrentRoomMuted) {
             const isUnmuteWakeCmd = Boolean(
                 ctrlAction &&
