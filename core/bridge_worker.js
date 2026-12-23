@@ -357,6 +357,7 @@ async function syncWorkerMetaNow() {
         const payload = {
             workerId: WORKER_ID,
             lastHeartbeat: Date.now(),
+            online: true,
             botsCount: workingCount,
             workingBotsCount: workingCount,
             acceptingInstalls: true
@@ -954,6 +955,22 @@ export function startBridgeWorker() {
     setTimeout(syncWorkerMetaNow, 800);
     setInterval(syncWorkerMetaNow, 60000);
 
+    // 🔌 إعلان الخروج الفوري عند إيقاف السيرفر (SIGTERM/SIGINT) عشان باقي السيرفرات والموقع ميتأثروش ولا يبطؤوا لحظة واحدة
+    if (!global.__shadowOfflineSignalHooked) {
+        global.__shadowOfflineSignalHooked = true;
+        const markOfflineAndExit = async () => {
+            try {
+                await rtdbPatch(`workers/${encodeURIComponent(WORKER_ID)}/meta`, {
+                    online: false,
+                    lastHeartbeat: 0
+                }, 1500);
+            } catch (_) {}
+            process.exit(0);
+        };
+        process.once('SIGTERM', markOfflineAndExit);
+        process.once('SIGINT', markOfflineAndExit);
+    }
+
     // 1b. مزامنة البوتات الشغالة وتنظيف البوتات الميتة تلقائياً كل ساعتين لتوفير استهلاك الباندويث
     setTimeout(() => {
         if (typeof global.reconcileSubBotsWithCloud === 'function') {
@@ -1065,8 +1082,9 @@ export async function getActiveClusterWorkers() {
         const active = [];
         for (const [key, val] of Object.entries(data)) {
             if (val && typeof val === 'object' && val.meta && typeof val.meta === 'object') {
+                if (val.meta.online === false) continue;
                 const lastHb = Number(val.meta.lastHeartbeat) || 0;
-                if ((now - lastHb) < 300000) {
+                if ((now - lastHb) < 130000) {
                     active.push({
                         workerId: String(val.meta.workerId || key),
                         botsCount: Number(val.meta.botsCount) || 0,
