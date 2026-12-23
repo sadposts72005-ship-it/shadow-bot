@@ -25,6 +25,29 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const BOT_ROOT = path.resolve(__dirname, '..');
+
+// 📄 قراءة ملف .env تلقائياً (لدعم استضافة Wispbyte وغيرها بدون أي مكتبات إضافية)
+try {
+    const envPath = path.join(BOT_ROOT, '.env');
+    if (fs.existsSync(envPath)) {
+        const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
+        for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line || line.startsWith('#')) continue;
+            const eqIdx = line.indexOf('=');
+            if (eqIdx <= 0) continue;
+            const key = line.slice(0, eqIdx).trim();
+            let val = line.slice(eqIdx + 1).trim();
+            if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+                val = val.slice(1, -1);
+            }
+            if (key && !process.env[key]) {
+                process.env[key] = val;
+            }
+        }
+    }
+} catch (_) {}
+
 const SUB_BOTS_REGISTRY = path.join(BOT_ROOT, 'sessions', 'sub_bots_registry.json');
 const SUB_BOTS_DIR = path.join(BOT_ROOT, 'sessions', 'sub_bots');
 const ISSUES_DB_FILE = path.join(BOT_ROOT, 'sessions', 'issues_db.json');
