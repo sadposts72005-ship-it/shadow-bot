@@ -12,7 +12,8 @@ const BACKUP_PATHS = [
 let _dbCache = {
     path: '',
     sig: '',
-    data: null
+    data: null,
+    checkedAt: 0
 };
 
 function getSafeMtime(filePath) {
@@ -25,8 +26,13 @@ function getSafeMtime(filePath) {
 
 export function loadLocalDB() {
     const activeDbPath = path.join(process.cwd(), 'scramble_db.json');
+    const now = Date.now();
+    if (_dbCache.data && _dbCache.path === activeDbPath && (now - _dbCache.checkedAt) < 2000) {
+        return _dbCache.data;
+    }
     const mainSig = `${activeDbPath}|${getSafeMtime(activeDbPath)}|${getSafeMtime(BACKUP_PATHS[0])}|${getSafeMtime(BACKUP_PATHS[1])}`;
     if (_dbCache.data && _dbCache.path === activeDbPath && _dbCache.sig === mainSig) {
+        _dbCache.checkedAt = now;
         return _dbCache.data;
     }
 
@@ -171,7 +177,8 @@ export function loadLocalDB() {
     _dbCache = {
         path: activeDbPath,
         sig: `${activeDbPath}|${getSafeMtime(activeDbPath)}|${getSafeMtime(BACKUP_PATHS[0])}|${getSafeMtime(BACKUP_PATHS[1])}`,
-        data: db
+        data: db,
+        checkedAt: Date.now()
     };
 
     return db;
@@ -208,7 +215,8 @@ export function saveLocalDB(data) {
         _dbCache = {
             path: activeDbPath,
             sig: `${activeDbPath}|${getSafeMtime(activeDbPath)}|${getSafeMtime(BACKUP_PATHS[0])}|${getSafeMtime(BACKUP_PATHS[1])}`,
-            data
+            data,
+            checkedAt: Date.now()
         };
     } catch (e) {
         console.error("خطأ في حفظ قاعدة البيانات:", e?.message || e);

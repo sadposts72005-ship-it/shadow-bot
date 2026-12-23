@@ -91,6 +91,36 @@ async function getCachedGroupMetadata(conn, gid) {
     return cached?.data || null;
 }
 const botWakeTimeMap = new Map();
+// مصفوفة الشتائم المترجمة مسبقاً لمرة واحدة عند التشغيل (توفير ضخم للـ CPU على سيرفرات Wispbyte و Bot-Hosting)
+const _collapseCurseText = (str) => String(str || '')
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+    .replace(/(.)\1{2,}/g, '$1');
+const _normCurse = (str) => _collapseCurseText(str).trim().toLowerCase().replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي');
+const PRECOMPILED_EXPLICIT_CURSES = [
+    'كسمك', 'كسم', 'كس امك', 'كس اختك', 'كسختك', 'كسامك', 'كسمكم', 'كسمكوا', 'كسمينك', 'كسمين امك', 'كسمين', 'كسك', 'كس ام',
+    'خول', 'خوله', 'خولات', 'معرص', 'معرصه', 'معرصين', 'عرص', 'عرصه', 'عرصات',
+    'متناك', 'متناكه', 'متناكين', 'منيوك', 'منيوكه', 'منيكه', 'منيك', 'تتناك', 'يتناك',
+    'شرموط', 'شرموطه', 'شرمطه', 'شراميط', 'قحبه', 'قحاب', 'لبوه', 'مومس', 'عاهره', 'داعر',
+    'بضان', 'مبضون', 'بضنتني', 'مبضن',
+    'زاني', 'زانيه', 'انيك', 'انيكك', 'نيكو', 'نيك', 'ناكك', 'اركبك', 'تتفشخ', 'افشخك', 'فشخك',
+    'طيزك', 'طيز', 'زبك', 'زبي', 'زبرك', 'زبر', 'خرا', 'خرايا', 'خريان', 'كول خرا', 'كل خرا',
+    'ابن الكلب', 'ابن الوسخه', 'ابن المتناكه', 'ابن الشرموطه', 'ابن القحبه', 'ابن الزانيه', 'ابن الخول', 'ابن العرص', 'ابن اللبوه', 'ابن الحرام', 'ابن ستين', 'ابن الجزم', 'ابن الجزمه', 'ابن العرصه', 'ولاد الوسخه', 'ولاد الكلب', 'ولاد المتناكه',
+    'يلعن امك', 'يلعن ابوك', 'يلعن ميتينك', 'يلعن دينك', 'يلعن شكلك', 'يلعن سلسفيلك', 'انعل امك', 'انعل ابوك', 'لعنه الله عليك', 'ملعون',
+    'وسخ', 'وسخه', 'قذر', 'قذره', 'زباله', 'حقير', 'حقيره', 'سافل', 'سافله', 'منحط', 'واطي', 'واطيه', 'خسيس', 'ندل', 'مهزء', 'مهزق', 'مخنث', 'ديوث', 'قواد', 'جحش', 'تيس', 'خروف', 'كلب', 'كلبه', 'حيوان', 'حيوانه', 'حمار', 'حماره', 'بهيمه', 'غبي', 'غبيه', 'اهبل', 'هبله', 'عبيط', 'عبيطه', 'متخلف', 'متخلفه', 'معتوه', 'تافه', 'مقرف', 'جزمه', 'نعل', 'طز فيك', 'انقلع', 'غور في داهيه', 'اخرس يلا', 'تفو عليك', 'تف عليك'
+];
+const PRECOMPILED_CURSE_SET = new Set();
+for (const w of PRECOMPILED_EXPLICIT_CURSES) {
+    const cw = _normCurse(w);
+    PRECOMPILED_CURSE_SET.add(cw);
+    PRECOMPILED_CURSE_SET.add(`يا ${cw}`);
+    PRECOMPILED_CURSE_SET.add(`ال${cw}`);
+    PRECOMPILED_CURSE_SET.add(`يا ال${cw}`);
+}
+const PRECOMPILED_CURSE_REGEX = new RegExp(
+    `(?:^|[\\s.,!?،؛:\\-_"'()/\\\\])(?:و|ف|ب)?(?:يا\\s+)?(?:ال)?(?:${PRECOMPILED_EXPLICIT_CURSES.map(w => _normCurse(w).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+')).join('|')})(?=$|[\\s.,!?،؛:\\-_"'()/\\\\])`,
+    'i'
+);
+
 // 🤫 خريطة كتم الصوت المعزولة (اسكت / اتكلم) لكل بوت
 const botMuteMap = new Map();
 
@@ -4770,45 +4800,22 @@ export async function handleAllMessages(mek, currentConn) {
             return;
         }
 
-        // مصفوفة موسّعة وشاملة للشتائم والإهانات المصرية الصريحة (مع إزالة التطويل وتكرار الحروف وحدود كلمات دقيقة)
-        const explicitCurseWords = [
-            'كسمك', 'كسم', 'كس امك', 'كس اختك', 'كسختك', 'كسامك', 'كسمكم', 'كسمكوا', 'كسمينك', 'كسمين امك', 'كسمين', 'كسك', 'كس ام',
-            'خول', 'خوله', 'خولات', 'معرص', 'معرصه', 'معرصين', 'عرص', 'عرصه', 'عرصات',
-            'متناك', 'متناكه', 'متناكين', 'منيوك', 'منيوكه', 'منيكه', 'منيك', 'تتناك', 'يتناك',
-            'شرموط', 'شرموطه', 'شرمطه', 'شراميط', 'قحبه', 'قحاب', 'لبوه', 'مومس', 'عاهره', 'داعر',
-            'بضان', 'مبضون', 'بضنتني', 'مبضن',
-            'زاني', 'زانيه', 'انيك', 'انيكك', 'نيكو', 'نيك', 'ناكك', 'اركبك', 'تتفشخ', 'افشخك', 'فشخك',
-            'طيزك', 'طيز', 'زبك', 'زبي', 'زبرك', 'زبر', 'خرا', 'خرايا', 'خريان', 'كول خرا', 'كل خرا',
-            'ابن الكلب', 'ابن الوسخه', 'ابن المتناكه', 'ابن الشرموطه', 'ابن القحبه', 'ابن الزانيه', 'ابن الخول', 'ابن العرص', 'ابن اللبوه', 'ابن الحرام', 'ابن ستين', 'ابن الجزم', 'ابن الجزمه', 'ابن العرصه', 'ولاد الوسخه', 'ولاد الكلب', 'ولاد المتناكه',
-            'يلعن امك', 'يلعن ابوك', 'يلعن ميتينك', 'يلعن دينك', 'يلعن شكلك', 'يلعن سلسفيلك', 'انعل امك', 'انعل ابوك', 'لعنه الله عليك', 'ملعون',
-            'وسخ', 'وسخه', 'قذر', 'قذره', 'زباله', 'حقير', 'حقيره', 'سافل', 'سافله', 'منحط', 'واطي', 'واطيه', 'خسيس', 'ندل', 'مهزء', 'مهزق', 'مخنث', 'ديوث', 'قواد', 'جحش', 'تيس', 'خروف', 'كلب', 'كلبه', 'حيوان', 'حيوانه', 'حمار', 'حماره', 'بهيمه', 'غبي', 'غبيه', 'اهبل', 'هبله', 'عبيط', 'عبيطه', 'متخلف', 'متخلفه', 'معتوه', 'تافه', 'مقرف', 'جزمه', 'نعل', 'طز فيك', 'انقلع', 'غور في داهيه', 'اخرس يلا', 'تفو عليك', 'تف عليك'
-        ];
-        const collapseElongated = (str) => String(str || '')
-            .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
-            .replace(/(.)\1{2,}/g, '$1');
-        const cleanCurseText = normalizeArabic(collapseElongated(textLower));
-        const normalizedCollapsed = normalizeArabic(collapseElongated(normalizedBody));
-        const escapedCurses = explicitCurseWords
-            .map(w => normalizeArabic(collapseElongated(w)).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+'))
-            .join('|');
-        const explicitCurseBoundaryRegex = new RegExp(
-            `(?:^|[\\s.,!?،؛:\\-_"'()/\\\\])(?:و|ف|ب)?(?:يا\\s+)?(?:ال)?(?:${escapedCurses})(?=$|[\\s.,!?،؛:\\-_"'()/\\\\])`,
-            'i'
-        );
-        const isExactShatema = explicitCurseWords.some(w => {
-            const cw = normalizeArabic(collapseElongated(w));
-            return normalizedCollapsed === cw || normalizedCollapsed === `يا ${cw}` || normalizedCollapsed === `ال${cw}` || normalizedCollapsed === `يا ال${cw}`;
-        });
-        const isCursePresent = isExactShatema ||
-            explicitCurseBoundaryRegex.test(normalizedBody) ||
-            explicitCurseBoundaryRegex.test(normalizedCollapsed) ||
-            explicitCurseBoundaryRegex.test(cleanCurseText);
-
         const isBadPersonality = Boolean(
             currentConn.personality === 'bad' || 
             currentConn.subBotConfig?.personality === 'bad' || 
             subBotConfig?.personality === 'bad'
         );
+
+        // فحص الشتائم باستخدام الـ Regex المترجم مسبقاً (فقط للبوت قليل الأدب لتوفير الـ CPU تماماً)
+        let isCursePresent = false;
+        if (isBadPersonality) {
+            const normalizedCollapsed = normalizeArabic(_collapseCurseText(normalizedBody));
+            const cleanCurseText = normalizeArabic(_collapseCurseText(textLower));
+            isCursePresent = PRECOMPILED_CURSE_SET.has(normalizedCollapsed) ||
+                PRECOMPILED_CURSE_REGEX.test(normalizedBody) ||
+                PRECOMPILED_CURSE_REGEX.test(normalizedCollapsed) ||
+                PRECOMPILED_CURSE_REGEX.test(cleanCurseText);
+        }
 
         // استخراج بيانات الرد والمنشن للتأكد هل الشتيمة موجهة للبوت تحديداً أم للأعضاء
         const ctxInfo = extractContextInfo(mek);

@@ -415,9 +415,13 @@ export function unmarkDeletedSubBot(phone) {
  * تحميل سجل البوتات الفرعية مع الحماية من استرجاع البوتات المحذوفة (وكاش خفيف بالذاكرة لتخفيف الضغط عن القرص)
  */
 export function loadSubBotsRegistry() {
-    const sig = `${getFileMtimeMs(PRIMARY_REGISTRY_FILE)}|${getFileMtimeMs(REGISTRY_FILE)}|${getFileMtimeMs(DELETED_BOTS_FILE)}`;
     const now = Date.now();
-    if (_registryCache.data && _registryCache.sig === sig && (now - _registryCache.at) < 3000) {
+    if (_registryCache.data && (now - _registryCache.at) < 3000) {
+        return _registryCache.data;
+    }
+    const sig = `${getFileMtimeMs(PRIMARY_REGISTRY_FILE)}|${getFileMtimeMs(REGISTRY_FILE)}|${getFileMtimeMs(DELETED_BOTS_FILE)}`;
+    if (_registryCache.data && _registryCache.sig === sig) {
+        _registryCache.at = now;
         return _registryCache.data;
     }
 
