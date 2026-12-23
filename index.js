@@ -88,17 +88,37 @@ function trimAllRuntimeCaches(aggressive = false) {
     } catch (_) {}
 }
 
+function detectContainerRamLimitMb() {
+    try {
+        for (const p of ['/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes']) {
+            if (!fs.existsSync(p)) continue;
+            const raw = fs.readFileSync(p, 'utf8').trim();
+            if (raw && raw !== 'max') {
+                const bytes = Number(raw);
+                if (Number.isFinite(bytes) && bytes > 64 * 1024 * 1024 && bytes < 64 * 1024 * 1024 * 1024) {
+                    return Math.round(bytes / (1024 * 1024));
+                }
+            }
+        }
+    } catch (_) {}
+    return 256;
+}
+const CONTAINER_RAM_MB = detectContainerRamLimitMb();
+const CACHE_TRIM_MB = CONTAINER_RAM_MB >= 400 ? Math.round(CONTAINER_RAM_MB * 0.62) : 165;
+const GC_TRIGGER_MB = CONTAINER_RAM_MB >= 400 ? Math.round(CONTAINER_RAM_MB * 0.75) : 195;
+
+// فحص خفيف كل دقيقة لتقليل استهلاك الـ CPU (مهم جداً لاستضافات مثل Wispbyte اللي بتوقف السيرفر فوق 15% CPU)
 setInterval(() => {
     try {
         const rssMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
-        if (rssMb >= 135) {
-            trimAllRuntimeCaches(rssMb >= 160);
-            if (typeof global.gc === 'function') {
+        if (rssMb >= CACHE_TRIM_MB) {
+            trimAllRuntimeCaches(rssMb >= GC_TRIGGER_MB);
+            if (rssMb >= GC_TRIGGER_MB && typeof global.gc === 'function') {
                 try { global.gc(); } catch (_) {}
             }
         }
     } catch (_) {}
-}, 15000);
+}, 60000);
 
 // 🧹 منظف القرص الآمن لسيرفرات 512 MB Storage (يعمل بشكل غير متزامن لمنع تجميد السيرفر وخطأ ENOSPC)
 async function runSafeDiskMaintenance() {
