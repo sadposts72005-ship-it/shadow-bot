@@ -4806,14 +4806,15 @@ export async function handleAllMessages(mek, currentConn) {
             subBotConfig?.personality === 'bad'
         );
 
-        // فحص الشتائم باستخدام الـ Regex المترجم مسبقاً (فقط للبوت قليل الأدب لتوفير الـ CPU تماماً)
-        let isCursePresent = false;
-        if (isBadPersonality) {
-            const normalizedCollapsed = normalizeArabic(_collapseCurseText(normalizedBody));
+        // فحص الشتائم باستخدام الـ Regex المترجم مسبقاً (O(1) Set + Regex مترجم مرة واحدة)
+        const normalizedCollapsedForCurse = normalizeArabic(_collapseCurseText(normalizedBody));
+        const isExactShatema = PRECOMPILED_CURSE_SET.has(normalizedCollapsedForCurse);
+        let isCursePresent = isExactShatema;
+        if (!isCursePresent && isBadPersonality) {
             const cleanCurseText = normalizeArabic(_collapseCurseText(textLower));
-            isCursePresent = PRECOMPILED_CURSE_SET.has(normalizedCollapsed) ||
+            isCursePresent =
                 PRECOMPILED_CURSE_REGEX.test(normalizedBody) ||
-                PRECOMPILED_CURSE_REGEX.test(normalizedCollapsed) ||
+                PRECOMPILED_CURSE_REGEX.test(normalizedCollapsedForCurse) ||
                 PRECOMPILED_CURSE_REGEX.test(cleanCurseText);
         }
 

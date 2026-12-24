@@ -1270,13 +1270,13 @@ async function getSoundCloudClientId(forceRefresh = false) {
             return _scClientIdCache.value;
         }
         const html = await homeRes.text();
-        const scripts = [...html.matchAll(/https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+\.js/g)].map(m => m[0]).slice(-4);
+        const scripts = [...html.matchAll(/https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+\.js/g)].map(m => m[0]).slice(-8);
         if (scripts.length > 0) {
             const foundId = await Promise.any(scripts.map(async (jsUrl) => {
-                const jsRes = await fetch(jsUrl, { headers: { 'User-Agent': SC_UA }, signal: AbortSignal.timeout(4000) });
+                const jsRes = await fetch(jsUrl, { headers: { 'User-Agent': SC_UA }, signal: AbortSignal.timeout(5000) });
                 if (!jsRes.ok) throw new Error('bad status');
                 const js = await jsRes.text();
-                const m = js.match(/client_id\s*:\s*"([A-Za-z0-9]{20,40})"/);
+                const m = js.match(/client_id\s*[:=]\s*["']([A-Za-z0-9]{20,40})["']/);
                 if (!m?.[1]) throw new Error('no id');
                 return m[1];
             })).catch(() => null);
