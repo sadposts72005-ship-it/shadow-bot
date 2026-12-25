@@ -2480,9 +2480,14 @@ export async function handleAllMessages(mek, currentConn) {
 
             setBotLanguage(currentConn, resolvedLang);
             await respondWithStrictTiming('🌍', async () => {
-                await currentConn.sendMessage(from, {
-                    text: `✅ *تم تغيير لغة بوت (${botName}) بنجاح إلى:* ${resolvedLang.label} 🌍✨\nمن الآن سيتحدث البوت معكم بهذه اللغة.\n💡 للرجوع للعربية في أي وقت اكتب: *لغة عربي* أو *lang ar*`
-                }, { quoted: mek });
+                const guideAfterSwitch =
+                    `✅ *تم تغيير لغة بوت (${botName}) بالكامل إلى:* ${resolvedLang.label} 🌍✨\n\n` +
+                    `📌 *من الآن كل ردود البوت والمنيو والنداء والأوامر هتكون بهذه اللغة!*\n` +
+                    `📋 لعرض كل الأوامر باللغة الجديدة اكتب: *اوامر* أو *menu*\n` +
+                    `🤖 للنداء على البوت اكتب: *bot* أو *${botName}*\n` +
+                    `🎵 أمثلة أوامر سريعة: *sticker* | *sound sticker* | *song [name]* | *image [name]* | *speak [text]* | *deleted* | *lock group* | *open group*\n\n` +
+                    `🔄 للرجوع للعربية في أي وقت اكتب: *لغة عربي* أو *lang ar*`;
+                await currentConn.sendMessage(from, { text: guideAfterSwitch }, { quoted: mek });
             });
             return;
         }

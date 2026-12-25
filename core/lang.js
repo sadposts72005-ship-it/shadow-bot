@@ -124,25 +124,81 @@ export function resolveLanguageInput(rawInput) {
     const cleaned = normLangToken(rawInput);
     if (!cleaned) return null;
 
+    // 1. مطابقة تامة أولاً (لمنع تداخل الأكواد القصيرة مثل ar و ma داخل كلمات أخرى)
     for (const lang of WORLD_LANGUAGES) {
         for (const alias of lang.aliases) {
             const na = normLangToken(alias);
-            if (cleaned === na || cleaned === `ال${na}` || cleaned.includes(na)) {
+            if (cleaned === na || cleaned === `ال${na}`) {
                 return { code: lang.code, label: lang.label };
             }
         }
     }
 
-    // دعم أي كود ISO مباشر مكون من حرفين (مثل: sv, ca, eu, gl, is, ka, hy, km, lo, my, ne, si...)
+    // 2. مطابقة جزئية للأسماء الطويلة فقط (>= 4 أحرف)
+    for (const lang of WORLD_LANGUAGES) {
+        for (const alias of lang.aliases) {
+            const na = normLangToken(alias);
+            if (na.length >= 4 && cleaned.includes(na)) {
+                return { code: lang.code, label: lang.label };
+            }
+        }
+    }
+
+    // 3. دعم أي كود ISO مباشر مكون من حرفين (مثل: sv, ca, eu, gl, is, ka, hy, km, lo, my, ne, si...)
     if (/^[a-z]{2}(?:-[a-z]{2})?$/i.test(cleaned)) {
         return { code: cleaned.toLowerCase(), label: cleaned.toUpperCase() };
     }
     return null;
 }
 
+async function translateChunkReliable(chunk, targetLangCode) {
+    // 1. المحرك الأساسي: Google Translate GTX
+    try {
+        const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLangCode)}&dt=t&q=${encodeURIComponent(chunk)}`;
+        const res = await fetch(url, { signal: AbortSignal.timeout(4500) });
+        if (res.ok) {
+            const data = await res.json();
+            if (Array.isArray(data?.[0])) {
+                const out = data[0].map(part => (Array.isArray(part) ? (part[0] || '') : '')).join('').trim();
+                if (out) return out;
+            }
+        }
+    } catch (_) {}
+
+    // 2. البديل الأول: Google Clients5 (لا يتأثر غالباً بحدود الـ IP)
+    try {
+        const url2 = `https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=ar&tl=${encodeURIComponent(targetLangCode)}&q=${encodeURIComponent(chunk)}`;
+        const res2 = await fetch(url2, { signal: AbortSignal.timeout(4500) });
+        if (res2.ok) {
+            const data2 = await res2.json();
+            const out2 = Array.isArray(data2)
+                ? (typeof data2[0] === 'string' ? data2[0] : (Array.isArray(data2[0]) ? data2[0][0] : ''))
+                : '';
+            if (out2 && String(out2).trim()) return String(out2).trim();
+        }
+    } catch (_) {}
+
+    // 3. البديل الثاني المستقل: MyMemory API (للنصوص القصيرة <= 480 حرف)
+    if (chunk.length <= 480) {
+        try {
+            const url3 = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(chunk)}&langpair=ar|${encodeURIComponent(targetLangCode)}`;
+            const res3 = await fetch(url3, { signal: AbortSignal.timeout(4500) });
+            if (res3.ok) {
+                const data3 = await res3.json();
+                const out3 = data3?.responseData?.translatedText;
+                if (out3 && typeof out3 === 'string' && out3.trim() && !out3.includes('MYMEMORY WARNING')) {
+                    return out3.trim();
+                }
+            }
+        } catch (_) {}
+    }
+
+    return null;
+}
+
 /**
- * ترجمة تلقائية سريعة وخفيفة للرسائل الخارجة من البوت عند تفعيل لغة غير العربية
- * تحافظ على الروابط والمنشن وتنسيق واتساب مع كاش مدمج لسرعة فورية
+ * ترجمة تلقائية سريعة وموثوقة للرسائل الخارجة من البوت عند تفعيل لغة غير العربية
+ * تحافظ على الروابط والمنشن وتنسيق واتساب مع 3 محركات بديلة وكاش مدمج
  */
 export async function translateBotOutputText(text, targetLangCode) {
     if (!text || typeof text !== 'string' || !targetLangCode || targetLangCode === 'ar') return text;
@@ -164,7 +220,7 @@ export async function translateBotOutputText(text, targetLangCode) {
     }
     const trimmed = text.trim();
     if (!trimmed || trimmed.length < 2) return text;
-    // لا نترجم النصوص التي لا تحتوي على أحرف عربية أصلاً (مثل الأكواد أو الأرقام أو الإنجليزية الجاهزة)
+    // لا نترجم النصوص التي لا تحتوي على أحرف عربية أصلاً
     if (!/[\u0600-\u06FF]/.test(trimmed)) return text;
 
     const cacheKey = `${targetLangCode}::${trimmed}`;
@@ -181,12 +237,8 @@ export async function translateBotOutputText(text, targetLangCode) {
     });
 
     try {
-        const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLangCode)}&dt=t&q=${encodeURIComponent(safeText.slice(0, 2600))}`;
-        const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
-        if (!res.ok) return text;
-        const data = await res.json();
-        if (Array.isArray(data?.[0])) {
-            let translated = data[0].map(part => (Array.isArray(part) ? (part[0] || '') : '')).join('');
+        let translated = await translateChunkReliable(safeText.slice(0, 2600), targetLangCode);
+        if (translated) {
             for (let i = 0; i < placeholders.length; i++) {
                 translated = translated.replace(new RegExp(`\\[\\[\\s*P${i}\\s*\\]\\]`, 'gi'), placeholders[i]);
             }
@@ -239,6 +291,7 @@ export async function translateIncomingForeignCommand(rawBody, botLangCode) {
 
     const low = trimmed.toLowerCase();
     // أوامر سريعة فورية (0ms) بالإنجليزية والفرنسية والإسبانية والتركية والألمانية
+    if (/^(?:bot|hey\s*bot|hi\s*bot|hello\s*bot)$/i.test(low)) return 'بوت';
     if (/^(?:menu|commands|help|cmds|liste|comandos|menü|komutlar)$/i.test(low)) return 'منيو';
     if (/^(?:sound\s*sticker|sticker\s*sound|audio\s*sticker)$/i.test(low)) return 'استيكر صوت';
     if (/^(?:video\s*sticker|sticker\s*video)$/i.test(low)) return 'استيكر فيديو';
