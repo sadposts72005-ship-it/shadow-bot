@@ -17,7 +17,7 @@ import downloaderModule, { handleConvertCommand, checkConvertSession } from './p
 import datelsHandler, { extractMessageBody, extractTarget } from './plugins/datels.js';
 import { checkPendingSoundStickerAudio } from './plugins/sticker.js';
 import { recordMessageForAntiDelete, handleMediaToolsCommands } from './plugins/media-tools.js';
-import { getBotLanguage, setBotLanguage, resolveLanguageInput } from './core/lang.js';
+import { getBotLanguage, setBotLanguage, resolveLanguageInput, translateIncomingForeignCommand } from './core/lang.js';
 import { handleAiCommand } from './plugins/ai.js';
 import { decryptIncomingPollVote, getConnBotIdKey } from './core/polls.js';
 import { dispatchBalancedSubBotPairing, dispatchClusterGroupBroadcast } from './core/bridge_worker.js';
@@ -2255,6 +2255,26 @@ export async function handleAllMessages(mek, currentConn) {
 
         // 🚫 فحص حظر المستخدم
         if (isUserBanned([sender, mek.key?.participantAlt, mek.key?.remoteJidAlt, mek._pollVoterJid].filter(Boolean), localDB, currentConn) && !isAbsoluteOwner) return;
+
+        // 🌍 إذا كانت لغة البوت مضبوطة على لغة غير العربية والمستخدم كتب أمر بتلك اللغة -> نحوله لأمر البوت الحقيقي تلقائياً
+        const activeBotLang = getBotLanguage(currentConn);
+        if (activeBotLang.code !== 'ar' && activeBotLang.code !== 'ar-MA' && !/^(?:language|lang|اوامر|منيو|لغة|لغه)(\s|$)/i.test(normalizedBody)) {
+            const mappedForeignCmd = await translateIncomingForeignCommand(body, activeBotLang.code);
+            if (mappedForeignCmd) {
+                body = mappedForeignCmd;
+                textLower = mappedForeignCmd.toLowerCase().trim();
+                normalizedBody = normalizeArabic(textLower);
+                if (mek.message?.imageMessage) {
+                    mek = { ...mek, message: { ...mek.message, imageMessage: { ...mek.message.imageMessage, caption: mappedForeignCmd } }, text: mappedForeignCmd };
+                } else if (mek.message?.videoMessage) {
+                    mek = { ...mek, message: { ...mek.message, videoMessage: { ...mek.message.videoMessage, caption: mappedForeignCmd } }, text: mappedForeignCmd };
+                } else if (mek.message?.extendedTextMessage) {
+                    mek = { ...mek, message: { ...mek.message, extendedTextMessage: { ...mek.message.extendedTextMessage, text: mappedForeignCmd } }, text: mappedForeignCmd };
+                } else {
+                    mek = { ...mek, message: { ...mek.message, conversation: mappedForeignCmd }, text: mappedForeignCmd };
+                }
+            }
+        }
 
         // 🧠⚡ [توجيه الطلبات الطبيعية والذكاء الاصطناعي باسم البوت مباشرة: "شادو انت بتعمل اي" / "ايس اعملي ده استيكر صوت" / "شادو هاتلي اغنية كذا"]
         let pendingBotNameAiQuestion = null;

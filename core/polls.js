@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { getBotLanguage, translateTextArray } from './lang.js';
 import { decryptPollVote, getKeyAuthor, jidNormalizedUser } from '@whiskeysockets/baileys';
 import { loadLocalDB } from './database.js';
 
@@ -326,6 +327,31 @@ export async function sendCommandPoll(conn, jid, {
 
     if (cleanOptions.length === 0) return null;
 
+    // 🌍 ترجمة عنوان وخيارات الاستطلاع قبل التشفير/الـ hash لو لغة البوت غير العربية عشان التصويت يشتغل 100% بكل اللغات
+    let finalTitle = String(title || 'اختر أمراً:').slice(0, 240);
+    const botLang = getBotLanguage(conn);
+    if (botLang && botLang.code && botLang.code !== 'ar') {
+        try {
+            const toTranslate = [finalTitle, ...cleanOptions.map(o => o.label)];
+            const translatedList = await translateTextArray(toTranslate, botLang.code);
+            if (Array.isArray(translatedList) && translatedList.length === toTranslate.length) {
+                finalTitle = String(translatedList[0] || finalTitle).slice(0, 240);
+                const usedTrLabels = new Set();
+                for (let i = 0; i < cleanOptions.length; i++) {
+                    let lbl = String(translatedList[i + 1] || cleanOptions[i].label).trim().slice(0, 95);
+                    if (!lbl) lbl = cleanOptions[i].label;
+                    let dup = 2;
+                    const baseLbl = lbl;
+                    while (usedTrLabels.has(lbl)) {
+                        lbl = `${baseLbl} (${dup++})`;
+                    }
+                    usedTrLabels.add(lbl);
+                    cleanOptions[i].label = lbl;
+                }
+            }
+        } catch (_) {}
+    }
+
     const messageSecret = crypto.randomBytes(32);
     const optionMap = {};
     const values = [];
@@ -342,7 +368,7 @@ export async function sendCommandPoll(conn, jid, {
     try {
         sentMsg = await conn.sendMessage(jid, {
             poll: {
-                name: String(title || 'اختر أمراً:').slice(0, 240),
+                name: finalTitle,
                 values,
                 selectableCount: Math.max(1, Math.min(selectableCount, values.length)),
                 messageSecret

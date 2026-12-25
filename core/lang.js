@@ -201,3 +201,116 @@ export async function translateBotOutputText(text, targetLangCode) {
     } catch (_) {}
     return text;
 }
+
+/**
+ * ترجمة مصفوفة نصوص دفعة واحدة (مثل عنوان وخيارات الاستطلاعات في المنيو) في طلب واحد سريع
+ */
+export async function translateTextArray(items, targetLangCode) {
+    if (!Array.isArray(items) || items.length === 0 || !targetLangCode || targetLangCode === 'ar') return items;
+    if (targetLangCode === 'ar-MA') {
+        return Promise.all(items.map(s => translateBotOutputText(s, 'ar-MA')));
+    }
+    const SEP = '\n⟦SEP⟧\n';
+    const joined = items.map(x => String(x || '')).join(SEP);
+    if (!/[\u0600-\u06FF]/.test(joined)) return items;
+    const translated = await translateBotOutputText(joined, targetLangCode);
+    const parts = translated.split(/\s*⟦\s*SEP\s*⟧\s*/i);
+    if (parts.length === items.length) {
+        return parts.map((p, idx) => (p && p.trim()) ? p.trim() : items[idx]);
+    }
+    return Promise.all(items.map(s => translateBotOutputText(s, targetLangCode)));
+}
+
+const incomingCmdCache = new Map();
+const MAX_INCOMING_CMD_CACHE = 150;
+
+/**
+ * تحويل الأوامر المكتوبة بلغة أجنبية (إنجليزي / فرنسي / إسباني / تركي / إلخ) لأوامر البوت الحقيقية
+ * مع بقاء (اوامر / منيو / لغة / lang) شغالة دائماً بكل اللغات
+ */
+export async function translateIncomingForeignCommand(rawBody, botLangCode) {
+    if (!rawBody || typeof rawBody !== 'string' || !botLangCode || botLangCode === 'ar' || botLangCode === 'ar-MA') {
+        return null;
+    }
+    const trimmed = rawBody.trim();
+    if (!trimmed || trimmed.length > 160) return null;
+    // لو النص عربي بالفعل -> لا حاجة للترجمة
+    if (/[\u0600-\u06FF]/.test(trimmed)) return null;
+
+    const low = trimmed.toLowerCase();
+    // أوامر سريعة فورية (0ms) بالإنجليزية والفرنسية والإسبانية والتركية والألمانية
+    if (/^(?:menu|commands|help|cmds|liste|comandos|menü|komutlar)$/i.test(low)) return 'منيو';
+    if (/^(?:sound\s*sticker|sticker\s*sound|audio\s*sticker)$/i.test(low)) return 'استيكر صوت';
+    if (/^(?:video\s*sticker|sticker\s*video)$/i.test(low)) return 'استيكر فيديو';
+    if (/^(?:merge\s*sound|add\s*sound|custom\s*sound\s*sticker)$/i.test(low)) return 'تركيب صوت';
+    if (/^(?:sticker|autocollant|pegatina|çıkartma)$/i.test(low)) return 'استيكر';
+    if (/^(?:deleted|antidelete|supprimé|eliminado|silinen)(?:\s+(.*))?$/i.test(low)) {
+        const m = trimmed.match(/^(?:deleted|antidelete|supprimé|eliminado|silinen)(?:\s+(.*))?$/i);
+        return m?.[1] ? `محذوف ${m[1].trim()}` : 'محذوف';
+    }
+    if (/^(?:lock\s*group|close\s*group|fermer\s*groupe|cerrar\s*grupo)$/i.test(low)) return 'قفل الجروب';
+    if (/^(?:open\s*group|unlock\s*group|ouvrir\s*groupe|abrir\s*grupo)$/i.test(low)) return 'فتح الجروب';
+    if (/^(?:group\s*info|room\s*info)$/i.test(low)) return 'معلومات الروم';
+    if (/^(?:clean\s*room|clean\s*group)$/i.test(low)) return 'تنضيف الروم';
+    if (/^(?:prayer\s*times|salat|prière)$/i.test(low)) return 'مواقيت الصلاة';
+    if (/^(?:mute|silence|shut\s*up)$/i.test(low)) return 'اسكت';
+    if (/^(?:unmute|talk|speak\s*again|wake\s*up)$/i.test(low)) return 'اتكلم';
+    if (/^(?:profile|my\s*card)$/i.test(low)) return 'بروفايل';
+    if (/^(?:pfp|avatar|dp)(?:\s+(.*))?$/i.test(low)) return 'بروف';
+    if (/^(?:kick|remove)(?:\s+(.*))?$/i.test(low)) return 'طرد';
+    if (/^(?:tag\s*all|mention\s*all|everyone)(?:\s+(.*))?$/i.test(low)) {
+        const m = trimmed.match(/^(?:tag\s*all|mention\s*all|everyone)(?:\s+(.*))?$/i);
+        return m?.[1] ? `منشن ${m[1].trim()}` : 'منشن';
+    }
+    if (/^(?:xo|tic\s*tac\s*toe|ttt)$/i.test(low)) return 'اكس او';
+    if (/^(?:football|soccer)$/i.test(low)) return 'كورة';
+    if (/^(?:puzzle)$/i.test(low)) return 'بازل';
+    if (/^(?:movies|film)$/i.test(low)) return 'افلام';
+    if (/^(?:guess)$/i.test(low)) return 'احزر';
+    if (/^(?:truth|saraha)$/i.test(low)) return 'صراحة';
+
+    const prefixMaps = [
+        { rx: /^(?:song|play|music|chanson|cancion|canción|şarkı|lied)\s+(.+)$/i, ar: 'اغنية' },
+        { rx: /^(?:ai\s*image|draw|imagine)\s+(.+)$/i, ar: 'صوره ai' },
+        { rx: /^(?:image|img|photo|pic|bild|foto|resim)\s+(.+)$/i, ar: 'صوره' },
+        { rx: /^(?:speak|say\s*voice|tts|voice)\s+(.+)$/i, ar: 'انطق' },
+        { rx: /^(?:say|repeat)\s+(.+)$/i, ar: 'قول' },
+        { rx: /^(?:quran|surah)\s+(.+)$/i, ar: 'قران' },
+        { rx: /^(?:download|dl|convert)\s+(.+)$/i, ar: 'تحويل' },
+        { rx: /^(?:translate|tr)\s*(.*)$/i, ar: 'ترجمه' },
+        { rx: /^(?:font|fonts|style)\s+(.+)$/i, ar: 'خط' },
+        { rx: /^(?:ask|question)\s+(.+)$/i, ar: 'سؤال' }
+    ];
+    for (const pm of prefixMaps) {
+        const m = trimmed.match(pm.rx);
+        if (m) {
+            const arg = (m[1] || '').trim();
+            return arg ? `${pm.ar} ${arg}` : pm.ar;
+        }
+    }
+
+    // للأوامر القصيرة بأي لغة عالمية أخرى (ياباني / روسي / كوري / هندي / إلخ): ترجمة سريعة للكلمة الأولى فقط
+    if (trimmed.length <= 45 && !/^https?:\/\//i.test(trimmed)) {
+        const cKey = `${botLangCode}::${low}`;
+        if (incomingCmdCache.has(cKey)) return incomingCmdCache.get(cKey);
+        try {
+            const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=ar&dt=t&q=${encodeURIComponent(trimmed)}`;
+            const res = await fetch(url, { signal: AbortSignal.timeout(3000) });
+            if (res.ok) {
+                const data = await res.json();
+                const arOut = Array.isArray(data?.[0])
+                    ? data[0].map(p => (Array.isArray(p) ? (p[0] || '') : '')).join('').trim()
+                    : '';
+                if (arOut && /[\u0600-\u06FF]/.test(arOut)) {
+                    incomingCmdCache.set(cKey, arOut);
+                    if (incomingCmdCache.size > MAX_INCOMING_CMD_CACHE) {
+                        incomingCmdCache.delete(incomingCmdCache.keys().next().value);
+                    }
+                    return arOut;
+                }
+            }
+        } catch (_) {}
+    }
+
+    return null;
+}

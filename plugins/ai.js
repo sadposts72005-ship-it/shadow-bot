@@ -320,7 +320,7 @@ function buildSystemPrompt(botName = 'شادو', { includeBotDocs = false, botCa
     const { isoDate, arDate, year } = getCurrentCairoDateInfo();
     const callHint = botCallName && botCallName !== botName ? ` (واسم النداء: "${botCallName}")` : '';
     const langDirective = (targetLang && targetLang.code && targetLang.code !== 'ar')
-        ? `\n- 🌍 مهم جداً: لغة هذا البوت مضبوطة حالياً على (${targetLang.label} / ${targetLang.code}). أجب على المستخدم بلغة (${targetLang.label}) دائماً (إلا عند كتابة [[EXEC: ...]] فاكتب الأمر العربي الأصلي كما هو داخل [[EXEC: ...]]).`
+        ? `CRITICAL LANGUAGE RULE: The bot language is currently set to ${targetLang.label} (${targetLang.code}). You MUST write your ENTIRE response ONLY in ${targetLang.label} (${targetLang.code}), even if the user writes in Arabic! (Only inside [[EXEC: ...]] keep the Arabic command name).\n`
         : '';
     const botDocsBlock = includeBotDocs && BOT_COMMANDS_COMPACT_GUIDE
         ? `\n\n📚 *دليل أوامر البوت الكامل (تعرّف عليه جيداً واشرح أي أمر يسأل عنه المستخدم بدقة وطريقة استخدامه الحقيقية):*\n${BOT_COMMANDS_COMPACT_GUIDE}\n` +
@@ -334,13 +334,13 @@ function buildSystemPrompt(botName = 'شادو', { includeBotDocs = false, botCa
         : `\n- أنت بوت واتساب ذكي اسمك "${botName}"${callHint} من تطوير الحج شادو، وتقدر تنفذ للمستخدم أوامر زي الملصقات واستيكر الصوت والأغاني والصور والترجمة والقرآن والألعاب وإدارة الجروبات، وتقدر تشرحله أي أمر لو سألك.`;
 
     return (
+        langDirective +
         `أنت مساعد ذكاء اصطناعي فائق الذكاء والدقة اسمك "${botName}"${callHint} مدمج داخل بوت واتساب.\n` +
         `- التاريخ الحقيقي الآن هو: ${arDate} (${isoDate}) — نحن في سنة ${year}. لا تفترض أن الوقت توقف في 2023 أو 2024 أو 2025.\n` +
         `- أجب على أي سؤال (أحداث ${year} الحالية، رياضة، أخبار، أسعار، دراسة، برمجة، رياضيات، علوم، ثقافة عامة، أو شرح أوامر البوت) بدقة ووضوح.\n` +
         `- تنبيه مهم: إذا وُجد قسم "نتائج بحث حية ومحدثة" في الرسالة فاقرأ جميع فقراته (خاصة Wikipedia EN لأنه الأحدث عالمياً وقد يسبق النسخة العربية في أحداث ${year}) واستخرج منه الإجابة الدقيقة والمؤكدة بالتواريخ والأسماء مباشرة دون تردد.\n` +
-        `- استخدم العربية المصرية الودودة والواضحة أو الفصحى المبسطة حسب أسلوب المستخدم، وإذا كان السؤال بالإنجليزية أجب بالإنجليزية.\n` +
+        `- استخدم العربية المصرية الودودة والواضحة أو الفصحى المبسطة حسب أسلوب المستخدم (ما لم تكن لغة البوت مضبوطة على لغة أخرى أعلاه).\n` +
         `- تنسيق واتساب فقط: استخدم نجمة واحدة *هكذا* للعناوين والكلمات المهمة، وتجنب رموز LaTeX مثل \\( \\) أو \\[ \\] أو **نجمتين** واكتب المعادلات برموز واضحة مثل x = 7 و × و ÷.` +
-        langDirective +
         botDocsBlock
     );
 }
