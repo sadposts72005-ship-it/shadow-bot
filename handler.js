@@ -2264,7 +2264,7 @@ export async function handleAllMessages(mek, currentConn) {
             if (!currentConn.isSubBot) botTriggerNames.push('شادو');
             const uniqueBotTriggerNames = Array.from(new Set(botTriggerNames.map(n => normalizeArabic(n.toLowerCase()).trim()).filter(n => n.length >= 2)));
 
-            if (uniqueBotTriggerNames.length > 0 && normalizedBody.length > 2) {
+            if (!mek._fromAiExec && uniqueBotTriggerNames.length > 0 && normalizedBody.length > 2) {
                 const escapedBotNames = uniqueBotTriggerNames
                     .sort((a, b) => b.length - a.length)
                     .map(n => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
@@ -2289,11 +2289,45 @@ export async function handleAllMessages(mek, currentConn) {
                         const resolveNaturalBotCommand = (rawText, normText) => {
                             if (isAskingHowOrWhat) return null;
 
-                            // 1. أوامر مباشرة مكتوبة بعد اسم البوت (مثل: شادو اغنية كذا / ايس استيكر صوت / شادو منيو)
-                            const directCmdRx = /^(?:استيكر|ستيكر|ملصق|تركيب\s*صوت|ركب\s*صوت|دمج\s*صوت|اغنيه|شغل|انطق|صوره|بروف|بروفايل|بطاقتي|سجل|خط|تحويل|ترجمه|قران|مواقيت\s*الصلاه|صوت\s*الاذان|محذوف|محزوف|تغيير\s*خلفيه|تغيير\s*بروفايل|منيو|اوامر|اكس\s*او|بكاسه|كوره|احزر|رتب|بازل|افلام|صراحه|زواج|قفل|فتح|طرد|كتم|فك\s*كتم|حذف|احذف|منشن|مخفي|راقب|فك\s*راقب|تنضيف\s*الروم|تنظيف\s*الروم|حمايه\s*الجروب|تنبيه|لينك|رابط|عدد\s*الناس|معلومات\s*الروم|اقبل\s*طلبات|وقف\s*طلبات)(\s|$)/i;
+                            // 1. أوامر مباشرة مكتوبة بعد اسم البوت (مثل: شادو سجل رد كذا / ايس اغنية كذا / شادو منيو)
+                            const directCmdRx = /^(?:سجل\s*رد|تسجيل\s*رد|الغاء\s*سجل\s*رد|مسح\s*سجل\s*رد|حذف\s*سجل\s*رد|استيكر|ستيكر|ملصق|تركيب\s*صوت|ركب\s*صوت|دمج\s*صوت|اغنيه|شغل|انطق|صوره|بروف|بروفايل|بطاقتي|سجل|خط|تحويل|ترجمه|قران|مواقيت\s*الصلاه|صوت\s*الاذان|محذوف|محزوف|تغيير\s*خلفيه|تغيير\s*بروفايل|منيو|اوامر|اكس\s*او|بكاسه|كوره|احزر|رتب|بازل|افلام|صراحه|زواج|قفل|فتح|طرد|كتم|فك\s*كتم|المكتومين|حذف|احذف|منشن|مخفي|راقب|فك\s*راقب|المراقبين|تنضيف\s*الروم|تنظيف\s*الروم|حمايه\s*الجروب|تنبيه|الغي\s*التنبيهات|صفر\s*التنبيهات|رفع\s*تنبيه|نزل\s*تنبيه|رفع\s*ادمن|نزل\s*ادمن|ترقيه|تنزيل|رفع\s*حج|نزل\s*حج|حظر\s*مستخدم|فك\s*حظر\s*مستخدم|تعديل|تفعيل\s*الترحيب|الغاء\s*الترحيب|وقف\s*مسلم|تشغيل\s*مسلم|لينك|رابط|عدد\s*الناس|معلومات\s*الروم|اقبل\s*طلبات|وقف\s*طلبات|لاست\s*ركوست|قول|ادخل|غادر|الغاء\s*تنصيب|اذاعه|ازاعه)(\s|$)/i;
                             if (directCmdRx.test(normText)) return rawText;
 
-                            // 2. طلبات طبيعية بالعامية المصرية -> تحويلها للأمر الفعلي
+                            // 2. طلبات طبيعية بالعامية المصرية -> تحويلها للأمر الفعلي فوراً
+                            const saveReplyM = rawText.match(/(?:سجل|سجلي|سجلهولي|اعمل|اعملي|حط|حطلي)\s*(?:لي\s*)?(?:ال)?رد(?:\s*التلقائي|\s*في\s*الخاص|\s*خاص)?\s*[:\-]?\s*([\s\S]+)$/i);
+                            if (saveReplyM?.[1]) return `سجل رد ${saveReplyM[1].trim()}`;
+                            if (/(?:امسح|احذف|الغي|إلغاء|الغاء|شيل)\s*(?:سجل\s*)?(?:ال)?رد(?:\s*التلقائي)?/i.test(normText)) return 'الغاء سجل رد';
+
+                            const renameM = rawText.match(/(?:غير|غيّر|عدل|عدلي|خلي)\s*اسمك\s*(?:الي|إلى|لـ|ل|ب)?\s+(.+)$/i);
+                            if (renameM?.[1]) return `تعديل ${renameM[1].trim()}`;
+
+                            if (/(?:غير|غيّر|عدل|بدل)\s*(?:صور[هة]|صورة)?\s*(?:ال)?بروفايل(?:ك)?/i.test(normText)) return 'تغيير بروفايل';
+                            if (/(?:غير|غيّر|عدل|بدل)\s*(?:خلفي[هة]|صور[هة])\s*(?:ال)?(?:جروب|قروب|روم)/i.test(normText)) return 'تغيير خلفية';
+
+                            const sayM = rawText.match(/(?:قول|قولي|كرر|اكتب)\s+([\s\S]+)$/i);
+                            if (sayM?.[1] && !/بصوت/.test(normText)) return `قول ${sayM[1].trim()}`;
+
+                            if (/^(?:اطرد|طرد|خرّج|خرج)\b/i.test(normText)) return 'طرد';
+                            if (/^(?:ارفع|رقيه|رقي)\s*(?:ادمن|مشرف)/i.test(normText)) return 'رفع ادمن';
+                            if (/^(?:نزل|شيل)\s*(?:ادمن|مشرف|الادمن|المشرف)/i.test(normText)) return 'نزل ادمن';
+                            if (/^(?:اكتم|اعمل\s*كتم)\b/i.test(normText)) return 'كتم';
+                            if (/^(?:فك|الغي)\s*(?:ال)?كتم\b/i.test(normText)) return 'فك كتم';
+                            if (/^(?:امسح|احذف)\s*(?:الرساله|دي|ده)?$/i.test(normText)) return 'حذف';
+                            if (/^(?:شغل|فعل)\s*(?:حمايه\s*الجروب|الحمايه)$/i.test(normText)) return 'حماية الجروب تشغيل';
+                            if (/^(?:وقف|اقفل|الغي)\s*(?:حمايه\s*الجروب|الحمايه)$/i.test(normText)) return 'حماية الجروب ايقاف';
+                            if (/^(?:شغل|فعل)\s*(?:ال)?ترحيب$/i.test(normText)) return 'تفعيل الترحيب';
+                            if (/^(?:وقف|اقفل|الغي)\s*(?:ال)?ترحيب$/i.test(normText)) return 'الغاء الترحيب';
+                            if (/^(?:اعمل|ادي|اديله)\s*تنبيه\b/i.test(normText)) return 'تنبيه';
+                            if (/^(?:احظر|اعمل\s*حظر)\b/i.test(normText)) return 'حظر مستخدم';
+                            if (/^(?:فك\s*حظر|الغي\s*حظر)\b/i.test(normText)) return 'فك حظر مستخدم';
+                            if (/^(?:هات|ابعت|وريني)\s*(?:بروف|صوره\s*بروفايل)/i.test(normText)) return 'بروف';
+                            if (/^(?:هات|وريني)\s*(?:بطاقتي|بروفايلي)$/i.test(normText)) return 'بروفايل';
+                            if (/^(?:هات|ابعت)\s*(?:لينك|رابط)\s*(?:ال)?(?:جروب|روم)?$/i.test(normText)) return 'لينك';
+                            if (/^(?:كام\s*واحد|عدد\s*الاعضاء|عدد\s*الناس)/i.test(normText)) return 'عدد الناس';
+                            if (/^(?:اطلع|اخرج|غادر)\s*(?:من\s*)?(?:ال)?(?:جروب|روم)$/i.test(normText)) return 'غادر الجروب';
+                            const joinM = rawText.match(/(?:ادخل|خش)\s*(?:ال)?(?:جروب|روم)?\s*(https?:\/\/chat\.whatsapp\.com\/\S+)/i);
+                            if (joinM?.[1]) return `ادخل ${joinM[1]}`;
+
                             if (/(?:استيكر|ستيكر|ملصق)\s*(?:ب)?صوت|صوت\s*(?:استيكر|ستيكر)/i.test(normText)) {
                                 if (/(?:ركب|تركيب|دمج)/.test(normText)) return 'تركيب صوت';
                                 return 'استيكر صوت';
@@ -3160,14 +3194,30 @@ export async function handleAllMessages(mek, currentConn) {
         if (handledByAdmin) return;
 
         // 🤖 [أمر الذكاء الاصطناعي الشامل: سؤال <السؤال> / ai <السؤال> أو مناداة البوت باسمه مباشرة مثل "شادو انت بتعمل اي"]
-        if (await handleAiCommand(mek, currentConn, body, {
+        const aiResult = await handleAiCommand(mek, currentConn, body, {
             sender,
             isRealGroup,
             normalizedBody,
             botName,
             botCallName,
             ...(pendingBotNameAiQuestion ? { forcedQuestion: pendingBotNameAiQuestion } : {})
-        })) return;
+        });
+        if (aiResult && typeof aiResult === 'object' && aiResult.execCommand && !mek._fromAiExec) {
+            const cmdToRun = String(aiResult.execCommand).trim();
+            let execMek;
+            if (mek.message?.imageMessage) {
+                execMek = { ...mek, _fromAiExec: true, message: { ...mek.message, imageMessage: { ...mek.message.imageMessage, caption: cmdToRun } }, text: cmdToRun };
+            } else if (mek.message?.videoMessage) {
+                execMek = { ...mek, _fromAiExec: true, message: { ...mek.message, videoMessage: { ...mek.message.videoMessage, caption: cmdToRun } }, text: cmdToRun };
+            } else if (mek.message?.extendedTextMessage) {
+                execMek = { ...mek, _fromAiExec: true, message: { ...mek.message, extendedTextMessage: { ...mek.message.extendedTextMessage, text: cmdToRun } }, text: cmdToRun };
+            } else {
+                execMek = { ...mek, _fromAiExec: true, message: { ...mek.message, conversation: cmdToRun }, text: cmdToRun };
+            }
+            await handleAllMessages(execMek, currentConn);
+            return;
+        }
+        if (aiResult) return;
         
         const now = Date.now();
 
