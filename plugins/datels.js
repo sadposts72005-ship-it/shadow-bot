@@ -3243,13 +3243,24 @@ const datelsHandler = {
                 let selectedVoice = isFemaleBot ? 'ar-EG-SalmaNeural' : 'ar-EG-ShakirNeural';
                 let textToSpeak = body.replace(/^(?:\.|\/|!)?(انطق|فويس)\s*/i, '').trim();
 
-                // دعم اختيار الصوت يدوياً: (انطق بنت ...) أو (انطق ولد ...)
-                if (/^(بنت|سلمي|سلمى|انثى|أنثى)\s+/i.test(textToSpeak)) {
+                // دعم اختيار الصوت يدوياً بأي صيغة: (انطق بنت ...) أو (انطق ... بصوت البنت) أو (انطق بصوت راجل ...)
+                const femaleStartRx = /^(?:(?:ب)?صوت\s+)?(?:ال)?(?:بنت|سلمي|سلمى|انثى|أنثى|ست|بنوته|بنوتة)\s+/i;
+                const femaleInlineRx = /(?:^|\s)(?:ب)?صوت\s+(?:ال)?(?:بنت|سلمي|سلمى|انثى|أنثى|ست|بنوته|بنوتة|واحد[هة])(?=$|\s)/i;
+                const maleStartRx = /^(?:(?:ب)?صوت\s+)?(?:ال)?(?:ولد|شاب|راجل|رجل|شاكر|ذكر)\s+/i;
+                const maleInlineRx = /(?:^|\s)(?:ب)?صوت\s+(?:ال)?(?:ولد|شاب|راجل|رجل|شاكر|ذكر)(?=$|\s)/i;
+
+                if (femaleStartRx.test(textToSpeak)) {
                     selectedVoice = 'ar-EG-SalmaNeural';
-                    textToSpeak = textToSpeak.replace(/^(بنت|سلمي|سلمى|انثى|أنثى)\s+/i, '').trim();
-                } else if (/^(ولد|شاب|راجل|شاكر|ذكر)\s+/i.test(textToSpeak)) {
+                    textToSpeak = textToSpeak.replace(femaleStartRx, '').trim();
+                } else if (femaleInlineRx.test(textToSpeak)) {
+                    selectedVoice = 'ar-EG-SalmaNeural';
+                    textToSpeak = textToSpeak.replace(femaleInlineRx, ' ').replace(/\s+/g, ' ').trim();
+                } else if (maleStartRx.test(textToSpeak)) {
                     selectedVoice = 'ar-EG-ShakirNeural';
-                    textToSpeak = textToSpeak.replace(/^(ولد|شاب|راجل|شاكر|ذكر)\s+/i, '').trim();
+                    textToSpeak = textToSpeak.replace(maleStartRx, '').trim();
+                } else if (maleInlineRx.test(textToSpeak)) {
+                    selectedVoice = 'ar-EG-ShakirNeural';
+                    textToSpeak = textToSpeak.replace(maleInlineRx, ' ').replace(/\s+/g, ' ').trim();
                 }
 
                 if (!textToSpeak) {

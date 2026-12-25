@@ -2279,11 +2279,10 @@ export async function handleAllMessages(mek, currentConn) {
                     const rawPrefixMatch = body.trim().match(new RegExp(`^(?:يا\\s+)?(?:${rawEscaped})(?:[\\s,،:؛!؟]+)+([\\s\\S]+)$`, 'i'));
                     const restRaw = (rawPrefixMatch?.[1] || restNorm).trim();
 
-                    // تجاهل النداءات القصيرة جداً أو الشتائم (عشان البوت قليل الأدب يرد عليها بالنظام الخاص بيها)
+                    // تجاهل الشتائم فقط هنا (عشان البوت قليل الأدب يرد عليها بالنظام الخاص بيها)، أما التحيات زي "شادو عامل اي" فيرد عليها الـ AI بودّ!
                     const isRestCurse = PRECOMPILED_CURSE_SET.has(normalizeArabic(_collapseCurseText(restNorm))) || PRECOMPILED_CURSE_REGEX.test(restNorm);
-                    const isShortGreetingOnly = /^(?:ازيك|عامل\s*اي|عامله\s*اي|اخبارك|فينك|تعالي|تعال|رد|يا\s*عم|حبيبي|قلبي)$/i.test(restNorm);
 
-                    if (!isRestCurse && !isShortGreetingOnly && restRaw.length >= 2) {
+                    if (!isRestCurse && restRaw.length >= 2) {
                         const isAskingHowOrWhat = /(?:استخدمو?\s*ازاي|ازاي\s*(?:استخدم|اعمل|اشغل|انصب)|شرح\s*امر|يعني\s*اي|بتعمل\s*اي|بتعرف\s*تعمل|ايه\s*اوامر|اوامرك|وظيفتك|مهامك)/i.test(restNorm);
 
                         const resolveNaturalBotCommand = (rawText, normText) => {
@@ -2364,7 +2363,7 @@ export async function handleAllMessages(mek, currentConn) {
                             const quranM = rawText.match(/(?:هات|هاتلي|ابعت|ابعتلي|شغل|شغلي|عايز|اقرا|اقرأ)\s+(?:سور[هة]|سورة|قران|قرآن)\s+(.+)$/i);
                             if (quranM?.[1]) return `قران ${quranM[1].trim()}`;
 
-                            const ttsM = rawText.match(/(?:قول\s*بصوت|انطق|انطقلي|اقرا\s*بصوت)\s+(.+)$/i);
+                            const ttsM = rawText.match(/(?:انطق|انطقلي|انطقهولي|قول\s*بصوت|اقرا\s*بصوت|اقرأ\s*بصوت)\s+([\s\S]+)$/i);
                             if (ttsM?.[1]) return `انطق ${ttsM[1].trim()}`;
 
                             const trM = rawText.match(/(?:ترجم|ترجملي)\s*(.*)$/i);
@@ -2380,9 +2379,9 @@ export async function handleAllMessages(mek, currentConn) {
 
                             if (/(?:هاتلي|وريني|ايه\s*اللي|مين\s*مسح|الرساله\s*اللي).*(?:محذوف|محزوف|اتمسح|مسح)/i.test(normText)) return 'محذوف';
                             if (/(?:مواقيت|مواعيد)\s*(?:الصلاه|الاذان)|(?:الاذان|الفجر|المغرب|العشاء|الظهر|العصر)\s*امتي/i.test(normText)) return 'مواقيت الصلاة';
-                            if (/^(?:اقفل|قفل)\s*(?:ال)?(?:جروب|روم|شات)$/i.test(normText)) return 'قفل الجروب';
-                            if (/^(?:افتح|فتح)\s*(?:ال)?(?:جروب|روم|شات)$/i.test(normText)) return 'فتح الجروب';
-                            if (/^(?:نضف|نظف|تنضيف|تنظيف)\s*(?:ال)?(?:جروب|روم|شات)$/i.test(normText)) return 'تنضيف الروم';
+                            if (/^(?:اقفل|اقفلي|اقفلهولي|قفل|قفلي)\s*(?:ال)?(?:جروب|قروب|روم|شات)(?:\s|$)/i.test(normText)) return 'قفل الجروب';
+                            if (/^(?:افتح|افتحلي|افتحهولي|فتح|فتحي)\s*(?:ال)?(?:جروب|قروب|روم|شات)(?:\s|$)/i.test(normText)) return 'فتح الجروب';
+                            if (/^(?:نضف|نضفلي|نظف|نظفلي|تنضيف|تنظيف)\s*(?:ال)?(?:جروب|قروب|روم|شات)(?:\s|$)/i.test(normText)) return 'تنضيف الروم';
                             if (/(?:العب|نلعب|عايز\s*العب)\s*(?:اكس\s*او|xo)/i.test(normText)) return 'اكس او';
                             if (/(?:العب|نلعب|عايز\s*العب)\s*بكاسه/i.test(normText)) return 'بكاسة';
                             if (/(?:العب|نلعب|عايز\s*العب)\s*كوره/i.test(normText)) return 'كورة';
