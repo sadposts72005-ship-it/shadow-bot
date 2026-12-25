@@ -201,12 +201,14 @@ function runFfmpegVideoToWebp(tmpInput, tmpOutput, { size, fps, quality, maxSeco
             }
             args.push(
                 '-i', tmpInput,
-                // تطبيق fps أولاً قبل scale/pad يقلل عمل المعالج 4-5 أضعاف، وبدون -vsync 0 لضمان توقيت إطارات ثابت وسلس في واتساب
-                '-vf', `fps=${fps},scale=${size}:${size}:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad=${size}:${size}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`,
+                // تطبيق fps أولاً قبل scale/pad + -vsync cfr لضمان توقيت إطارات ثابت وسلس تماماً في واتساب بدون تقطيع حتى 40 ثانية
+                '-vf', `fps=${fps},scale=${size}:${size}:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad=${size}:${size}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,setsar=1,format=rgba`,
+                '-vsync', 'cfr',
                 '-c:v', 'libwebp',
                 '-lossless', '0',
-                '-compression_level', '1',
+                '-compression_level', '3',
                 '-q:v', String(quality),
+                '-preset', 'picture',
                 '-loop', '0',
                 '-an',
                 tmpOutput
@@ -269,13 +271,13 @@ export async function convertVideoToWebp(vidBuffer, options = {}) {
         }
         const effectiveDur = dur > 0 ? Math.min(dur, MAX_STICKER_SECONDS) : MAX_STICKER_SECONDS;
 
-        // تدرّج ذكي من خطوة واحدة (1-pass) حسب مدة الفيديو ليصل دائماً لحجم سلس (< 750 KB) بدون تجميد أو إعادة ترميز طويلة
+        // تدرّج سلس مضبوط لحد واتساب (< 460 KB لاستيكر الصوت) حتى لا يهنج أو يقطّع أبداً حتى لو عدى 30-40 ثانية
         const tiers = [
-            { size: 384, fps: 12, quality: 36 },
-            { size: 320, fps: 10, quality: 28 },
-            { size: 256, fps: 8, quality: 22 },
-            { size: 224, fps: 7, quality: 18 },
-            { size: 192, fps: 6, quality: 16 },
+            { size: 320, fps: 12, quality: 34 },
+            { size: 256, fps: 10, quality: 28 },
+            { size: 224, fps: 8, quality: 24 },
+            { size: 192, fps: 7, quality: 20 },
+            { size: 176, fps: 6, quality: 18 },
             { size: 160, fps: 5, quality: 14 }
         ];
 
@@ -283,13 +285,13 @@ export async function convertVideoToWebp(vidBuffer, options = {}) {
         if (effectiveDur <= 8) startIdx = 0;
         else if (effectiveDur <= 15) startIdx = 1;
         else if (effectiveDur <= 22) startIdx = 2;
-        else if (effectiveDur <= 30) startIdx = 3;
+        else if (effectiveDur <= 29) startIdx = 3;
         else startIdx = 4;
 
-        const maxAllowedBytes = 780 * 1024;
+        const maxAllowedBytes = options.isSoundSticker ? (460 * 1024) : (520 * 1024);
         let bestBuf = null;
         let attempts = 0;
-        for (let i = startIdx; i < tiers.length && attempts < 2; i++, attempts++) {
+        for (let i = startIdx; i < tiers.length && attempts < 3; i++, attempts++) {
             try { if (fs.existsSync(tmpOutput)) fs.unlinkSync(tmpOutput); } catch (_) {}
             const outBuf = await runFfmpegVideoToWebp(tmpInput, tmpOutput, {
                 ...tiers[i],
@@ -833,7 +835,7 @@ export async function handleStickerCommand(mek, currentConn, rawBody) {
                 webpBuf = mediaObj.buffer;
                 isAnimated = Boolean(mediaObj.isAnimated);
             } else if (mediaObj.type === 'video') {
-                webpBuf = await convertVideoToWebp(mediaObj.buffer, { fullDuration: true, durationSec: Number(mediaObj.seconds || 0), maxSecondsCap: 40 });
+                webpBuf = await convertVideoToWebp(mediaObj.buffer, { fullDuration: true, durationSec: Number(mediaObj.seconds || 0), maxSecondsCap: 40, isSoundSticker: true });
                 isAnimated = true;
             } else if (mediaObj.type === 'image') {
                 webpBuf = await convertImageToWebp(mediaObj.buffer);
@@ -931,7 +933,7 @@ export async function handleStickerCommand(mek, currentConn, rawBody) {
 
             // تحويل الفيديو بالتسلسل (الفيديو ثم الصوت) لتخفيف الـ CPU والرام على سيرفرات 256 MB ومنع التعليق
             const videoDurSec = Math.min(40, Number(mediaObj.seconds || 0) || 0);
-            const webpBuf = await convertVideoToWebp(mediaObj.buffer, { fullDuration: true, durationSec: Number(mediaObj.seconds || 0), maxSecondsCap: 40 });
+            const webpBuf = await convertVideoToWebp(mediaObj.buffer, { fullDuration: true, durationSec: Number(mediaObj.seconds || 0), maxSecondsCap: 40, isSoundSticker: isSoundStickerCmd });
             const audioBuf = (webpBuf && isSoundStickerCmd)
                 ? await convertVideoToAudio(mediaObj.buffer, { maxSeconds: 40 })
                 : null;

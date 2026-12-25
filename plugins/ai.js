@@ -2,6 +2,23 @@ import axios from 'axios';
 import { downloadContentFromMessage, downloadMediaMessage } from '@whiskeysockets/baileys';
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { loadLocalDB } from '../core/database.js';
+import { MENU_COMMAND_GUIDE } from './menu.js';
+
+// 📚 بناء مرجع مختصر وشامل لكل أوامر البوت مرة واحدة عند التشغيل ليكون الـ AI عارف كل تفاصيل البوت
+const BOT_COMMANDS_COMPACT_GUIDE = (() => {
+    try {
+        const lines = [];
+        for (const [cmd, info] of Object.entries(MENU_COMMAND_GUIDE || {})) {
+            if (!info) continue;
+            const does = String(info.does || '').replace(/\s+/g, ' ').trim();
+            const usage = String(info.usage || '').replace(/\n+/g, ' | ').replace(/\s+/g, ' ').trim();
+            lines.push(`- ${cmd}: ${does} (${usage})`);
+        }
+        return lines.join('\n');
+    } catch (_) {
+        return '';
+    }
+})();
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -293,15 +310,29 @@ function getConfiguredKeys() {
     };
 }
 
-function buildSystemPrompt(botName = 'شادو') {
+function isAskingAboutBotOrCommands(q = '') {
+    const n = normalizeArabic(q);
+    return /(?:بتعمل\s*اي|بتعرف\s*تعمل|ايه\s*اوامر|اوامرك|الاوامر|مهامك|وظيفتك|استخدمو?\s*ازاي|استخدام|شرح\s*امر|امر\s+|ازاي\s*(?:اعمل|استخدم|اشغل|انصب)|انت\s*مين|مين\s*صنعك|مين\s*عملك|الموقع|التنصيب|استيكر|اغنيه|تحويل|محذوف|محزوف|مراقب|راقب|حمايه|تنضيف|بكاسه|اكس\s*او|اسكت|اتكلم|تركيب\s*صوت)/i.test(n);
+}
+
+function buildSystemPrompt(botName = 'شادو', { includeBotDocs = false, botCallName = '' } = {}) {
     const { isoDate, arDate, year } = getCurrentCairoDateInfo();
+    const callHint = botCallName && botCallName !== botName ? ` (واسم النداء: "${botCallName}")` : '';
+    const botDocsBlock = includeBotDocs && BOT_COMMANDS_COMPACT_GUIDE
+        ? `\n\n📚 *دليل أوامر البوت الكامل (تعرّف عليه جيداً واشرح أي أمر يسأل عنه المستخدم بدقة وطريقة استخدامه الحقيقية):*\n${BOT_COMMANDS_COMPACT_GUIDE}\n` +
+          `- موقع التنصيب الرسمي: https://shadow-bott.web.app/\n` +
+          `- المطور والمالك الأساسي للنظام: الحج شادو (@Shadwwmy)\n` +
+          `- إذا سألك المستخدم "انت بتعمل ايه" أو "ايه اوامرك": اذكر له أبرز أقسامك وأوامرك بشكل منظم وجذاب وأخبره إنه يقدر يكتب *منيو* لعرض القائمة التفاعلية أو يطلب منك أي أمر مباشرة باسمك (مثل: "${botName} هاتلي أغنية كذا" أو "${botName} اعملي ده استيكر صوت").`
+        : `\n- أنت بوت واتساب ذكي اسمك "${botName}"${callHint} من تطوير الحج شادو، وتقدر تنفذ للمستخدم أوامر زي الملصقات واستيكر الصوت والأغاني والصور والترجمة والقرآن والألعاب وإدارة الجروبات، وتقدر تشرحله أي أمر لو سألك.`;
+
     return (
-        `أنت مساعد ذكاء اصطناعي فائق الذكاء والدقة اسمك "${botName} AI" مدمج داخل بوت واتساب.\n` +
+        `أنت مساعد ذكاء اصطناعي فائق الذكاء والدقة اسمك "${botName}"${callHint} مدمج داخل بوت واتساب.\n` +
         `- التاريخ الحقيقي الآن هو: ${arDate} (${isoDate}) — نحن في سنة ${year}. لا تفترض أن الوقت توقف في 2023 أو 2024 أو 2025.\n` +
-        `- أجب على أي سؤال (أحداث ${year} الحالية، رياضة، أخبار، أسعار، دراسة، برمجة، رياضيات، علوم، ثقافة عامة، حلول مسائل) بدقة ووضوح.\n` +
+        `- أجب على أي سؤال (أحداث ${year} الحالية، رياضة، أخبار، أسعار، دراسة، برمجة، رياضيات، علوم، ثقافة عامة، أو شرح أوامر البوت) بدقة ووضوح.\n` +
         `- تنبيه مهم: إذا وُجد قسم "نتائج بحث حية ومحدثة" في الرسالة فاقرأ جميع فقراته (خاصة Wikipedia EN لأنه الأحدث عالمياً وقد يسبق النسخة العربية في أحداث ${year}) واستخرج منه الإجابة الدقيقة والمؤكدة بالتواريخ والأسماء مباشرة دون تردد.\n` +
-        `- استخدم العربية الفصحى المبسطة أو المصرية المهذبة الواضحة حسب لغة السؤال، وإذا كان السؤال بالإنجليزية أجب بالإنجليزية (أو حسب طلب المستخدم).\n` +
-        `- تنسيق واتساب فقط: استخدم نجمة واحدة *هكذا* للعناوين والكلمات المهمة، وتجنب رموز LaTeX مثل \\( \\) أو \\[ \\] أو **نجمتين** واكتب المعادلات برموز واضحة مثل x = 7 و × و ÷.`
+        `- استخدم العربية المصرية الودودة والواضحة أو الفصحى المبسطة حسب أسلوب المستخدم، وإذا كان السؤال بالإنجليزية أجب بالإنجليزية.\n` +
+        `- تنسيق واتساب فقط: استخدم نجمة واحدة *هكذا* للعناوين والكلمات المهمة، وتجنب رموز LaTeX مثل \\( \\) أو \\[ \\] أو **نجمتين** واكتب المعادلات برموز واضحة مثل x = 7 و × و ÷.` +
+        botDocsBlock
     );
 }
 
@@ -726,12 +757,13 @@ async function extractOcrTextFree(image) {
     return '';
 }
 
-export async function askTextAI(question, { history = [], botName = 'شادو', useWebSearch = false, rawQuestionForSearch = '' } = {}) {
+export async function askTextAI(question, { history = [], botName = 'شادو', botCallName = '', useWebSearch = false, rawQuestionForSearch = '' } = {}) {
     const keys = getConfiguredKeys();
-    const systemPrompt = buildSystemPrompt(botName);
+    const includeBotDocs = isAskingAboutBotOrCommands(rawQuestionForSearch || question);
+    const systemPrompt = buildSystemPrompt(botName, { includeBotDocs, botCallName });
 
     let enrichedQuestion = question;
-    if (useWebSearch) {
+    if (useWebSearch && !includeBotDocs) {
         try {
             const webCtx = await fetchLiveWebContext(rawQuestionForSearch || question);
             if (webCtx) {
@@ -1039,24 +1071,31 @@ export async function fetchRealWebImageSmart(rawQuery) {
 export async function handleAiCommand(mek, currentConn, rawBody, meta = {}) {
     try {
         const body = (rawBody || '').trim();
-        if (!body) return false;
+        const forcedQuestion = typeof meta.forcedQuestion === 'string' ? meta.forcedQuestion.trim() : null;
+        if (!body && !forcedQuestion) return false;
 
-        let cleanCmd = body.replace(/^[./#!]+/, '').trim();
-        const normalized = normalizeArabic(cleanCmd);
+        let userQuestion = '';
+        if (forcedQuestion !== null) {
+            userQuestion = forcedQuestion;
+        } else {
+            let cleanCmd = body.replace(/^[./#!]+/, '').trim();
+            const normalized = normalizeArabic(cleanCmd);
 
-        const aiPrefixRegex = /^(?:سؤال|سوال|السؤال|ai|ذكاء)(?:\s+([\s\S]+))?$/i;
-        const matchNorm = normalized.match(aiPrefixRegex);
-        if (!matchNorm) return false;
+            const aiPrefixRegex = /^(?:سؤال|سوال|السؤال|ai|ذكاء)(?:\s+([\s\S]+))?$/i;
+            const matchNorm = normalized.match(aiPrefixRegex);
+            if (!matchNorm) return false;
 
-        // استخراج النص الأصلي بعد كلمة الأمر للحفاظ على حالة الأحرف الإنجليزية والأكواد والرموز
-        const rawMatch = cleanCmd.match(/^(?:سؤال|سوال|السؤال|ai|ذكاء)(?:\s+([\s\S]+))?$/i);
-        const userQuestion = (rawMatch?.[1] || '').trim();
+            // استخراج النص الأصلي بعد كلمة الأمر للحفاظ على حالة الأحرف الإنجليزية والأكواد والرموز
+            const rawMatch = cleanCmd.match(/^(?:سؤال|سوال|السؤال|ai|ذكاء)(?:\s+([\s\S]+))?$/i);
+            userQuestion = (rawMatch?.[1] || '').trim();
+        }
 
         const from = mek.key?.remoteJid || mek.chat;
         if (!from) return false;
 
         const sender = meta.sender || mek.key?.participant || from;
         const botName = meta.botName || currentConn?.botName || currentConn?.subBotConfig?.botName || 'شادو';
+        const botCallName = meta.botCallName || currentConn?.callName || currentConn?.subBotConfig?.callName || '';
         const convKey = getConversationKey(currentConn, from, sender);
 
         // أمر مسح ذاكرة المحادثة الحالية
@@ -1220,6 +1259,7 @@ export async function handleAiCommand(mek, currentConn, rawBody, meta = {}) {
             finalAnswer = await askTextAI(combinedQuestion, {
                 history,
                 botName,
+                botCallName,
                 useWebSearch: needWeb,
                 rawQuestionForSearch: searchQuery
             });

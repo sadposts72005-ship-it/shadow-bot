@@ -1522,7 +1522,7 @@ export async function handleAllMessages(mek, currentConn) {
         }
 
         // 🔓 جلب النص بأعلى مرونة لفك تشفير كافة أنواع الرسائل
-        const body = extractMessageBody(mek);
+        let body = extractMessageBody(mek);
         let textLower = body.toLowerCase().trim();
 
         // 🎛️ استكمال الخطوة الثانية لأمر (تركيب صوت) عند إرسال فويس/ملف صوت (بدون نص) أو الإلغاء
@@ -2254,6 +2254,123 @@ export async function handleAllMessages(mek, currentConn) {
 
         // 🚫 فحص حظر المستخدم
         if (isUserBanned([sender, mek.key?.participantAlt, mek.key?.remoteJidAlt, mek._pollVoterJid].filter(Boolean), localDB, currentConn) && !isAbsoluteOwner) return;
+
+        // 🧠⚡ [توجيه الطلبات الطبيعية والذكاء الاصطناعي باسم البوت مباشرة: "شادو انت بتعمل اي" / "ايس اعملي ده استيكر صوت" / "شادو هاتلي اغنية كذا"]
+        let pendingBotNameAiQuestion = null;
+        try {
+            const botTriggerNames = [];
+            if (botName && botName.trim().length >= 2) botTriggerNames.push(botName.trim());
+            if (botCallName && botCallName.trim().length >= 2) botTriggerNames.push(botCallName.trim());
+            if (!currentConn.isSubBot) botTriggerNames.push('شادو');
+            const uniqueBotTriggerNames = Array.from(new Set(botTriggerNames.map(n => normalizeArabic(n.toLowerCase()).trim()).filter(n => n.length >= 2)));
+
+            if (uniqueBotTriggerNames.length > 0 && normalizedBody.length > 2) {
+                const escapedBotNames = uniqueBotTriggerNames
+                    .sort((a, b) => b.length - a.length)
+                    .map(n => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+                    .join('|');
+                const botPrefixRx = new RegExp(`^(?:يا\\s+)?(?:${escapedBotNames})(?:[\\s,،:؛!؟]+)+([\\s\\S]+)$`, 'i');
+                const normPrefixMatch = normalizedBody.match(botPrefixRx);
+
+                if (normPrefixMatch && normPrefixMatch[1]) {
+                    const restNorm = normPrefixMatch[1].trim();
+                    // استخراج النص الأصلي (بالروابط والإنجليزي بدون تعديل) بعد اسم البوت
+                    const rawEscaped = Array.from(new Set(botTriggerNames.map(n => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))).join('|');
+                    const rawPrefixMatch = body.trim().match(new RegExp(`^(?:يا\\s+)?(?:${rawEscaped})(?:[\\s,،:؛!؟]+)+([\\s\\S]+)$`, 'i'));
+                    const restRaw = (rawPrefixMatch?.[1] || restNorm).trim();
+
+                    // تجاهل النداءات القصيرة جداً أو الشتائم (عشان البوت قليل الأدب يرد عليها بالنظام الخاص بيها)
+                    const isRestCurse = PRECOMPILED_CURSE_SET.has(normalizeArabic(_collapseCurseText(restNorm))) || PRECOMPILED_CURSE_REGEX.test(restNorm);
+                    const isShortGreetingOnly = /^(?:ازيك|عامل\s*اي|عامله\s*اي|اخبارك|فينك|تعالي|تعال|رد|يا\s*عم|حبيبي|قلبي)$/i.test(restNorm);
+
+                    if (!isRestCurse && !isShortGreetingOnly && restRaw.length >= 2) {
+                        const isAskingHowOrWhat = /(?:استخدمو?\s*ازاي|ازاي\s*(?:استخدم|اعمل|اشغل|انصب)|شرح\s*امر|يعني\s*اي|بتعمل\s*اي|بتعرف\s*تعمل|ايه\s*اوامر|اوامرك|وظيفتك|مهامك)/i.test(restNorm);
+
+                        const resolveNaturalBotCommand = (rawText, normText) => {
+                            if (isAskingHowOrWhat) return null;
+
+                            // 1. أوامر مباشرة مكتوبة بعد اسم البوت (مثل: شادو اغنية كذا / ايس استيكر صوت / شادو منيو)
+                            const directCmdRx = /^(?:استيكر|ستيكر|ملصق|تركيب\s*صوت|ركب\s*صوت|دمج\s*صوت|اغنيه|شغل|انطق|صوره|بروف|بروفايل|بطاقتي|سجل|خط|تحويل|ترجمه|قران|مواقيت\s*الصلاه|صوت\s*الاذان|محذوف|محزوف|تغيير\s*خلفيه|تغيير\s*بروفايل|منيو|اوامر|اكس\s*او|بكاسه|كوره|احزر|رتب|بازل|افلام|صراحه|زواج|قفل|فتح|طرد|كتم|فك\s*كتم|حذف|احذف|منشن|مخفي|راقب|فك\s*راقب|تنضيف\s*الروم|تنظيف\s*الروم|حمايه\s*الجروب|تنبيه|لينك|رابط|عدد\s*الناس|معلومات\s*الروم|اقبل\s*طلبات|وقف\s*طلبات)(\s|$)/i;
+                            if (directCmdRx.test(normText)) return rawText;
+
+                            // 2. طلبات طبيعية بالعامية المصرية -> تحويلها للأمر الفعلي
+                            if (/(?:استيكر|ستيكر|ملصق)\s*(?:ب)?صوت|صوت\s*(?:استيكر|ستيكر)/i.test(normText)) {
+                                if (/(?:ركب|تركيب|دمج)/.test(normText)) return 'تركيب صوت';
+                                return 'استيكر صوت';
+                            }
+                            if (/(?:ركب|تركيب|دمج)\s*(?:عليه\s*)?صوت/i.test(normText)) return 'تركيب صوت';
+                            if (/(?:استيكر|ستيكر|ملصق)\s*فيديو/i.test(normText)) return 'استيكر فيديو';
+                            if (/(?:اعمل|اعملي|اعمله|حول|حولي|حولو|خلي|خليه|سوي)\s*(?:ده|دي|الصوره|الفيديو|لي)?\s*(?:استيكر|ستيكر|ملصق)/i.test(normText)) {
+                                const rightsM = rawText.match(/(?:حقوق|باسم)\s+(.+)$/i);
+                                return rightsM?.[1] ? `استيكر حقوق ${rightsM[1].trim()}` : 'استيكر';
+                            }
+
+                            const songM = rawText.match(/(?:هات|هاتلي|ابعت|ابعتلي|شغل|شغلي|عايز|عاوز|جيب|جيبلي)\s+(?:اغني[هة]|أغني[هة]|مهرجان|تراك|موسيقي|موسيقى)\s+(.+)$/i);
+                            if (songM?.[1]) return `اغنية ${songM[1].trim()}`;
+
+                            const aiImgM = rawText.match(/(?:ارسم|ارسملي|اعمل|اعملي|ولد|ولدلي)\s+(?:صور[هة]|صورة)?\s*(.+)$/i);
+                            if (aiImgM?.[1] && !/استيكر|ستيكر|ملصق/.test(normalizeArabic(aiImgM[1]))) {
+                                return `صوره ai ${aiImgM[1].trim()}`;
+                            }
+
+                            const webImgM = rawText.match(/(?:هات|هاتلي|ابعت|ابعتلي|وريني|جيب|جيبلي|عايز|عاوز)\s+(?:صور[هة]|صورة)\s+(.+)$/i);
+                            if (webImgM?.[1]) return `صوره ${webImgM[1].trim()}`;
+
+                            const quranM = rawText.match(/(?:هات|هاتلي|ابعت|ابعتلي|شغل|شغلي|عايز|اقرا|اقرأ)\s+(?:سور[هة]|سورة|قران|قرآن)\s+(.+)$/i);
+                            if (quranM?.[1]) return `قران ${quranM[1].trim()}`;
+
+                            const ttsM = rawText.match(/(?:قول\s*بصوت|انطق|انطقلي|اقرا\s*بصوت)\s+(.+)$/i);
+                            if (ttsM?.[1]) return `انطق ${ttsM[1].trim()}`;
+
+                            const trM = rawText.match(/(?:ترجم|ترجملي)\s*(.*)$/i);
+                            if (trM) return trM[1]?.trim() ? `ترجمه ${trM[1].trim()}` : 'ترجمه';
+
+                            const urlInRest = rawText.match(/https?:\/\/\S+/i);
+                            if (urlInRest && /(?:حول|نزل|نزلي|حمل|حملي|هات|ابعت)/.test(normText)) {
+                                return `تحويل ${urlInRest[0]}`;
+                            }
+
+                            const fontM = rawText.match(/(?:زخرف|زخرفلي|اكتب\s*بخطوط)\s+(.+)$/i);
+                            if (fontM?.[1]) return `خط ${fontM[1].trim()}`;
+
+                            if (/(?:هاتلي|وريني|ايه\s*اللي|مين\s*مسح|الرساله\s*اللي).*(?:محذوف|محزوف|اتمسح|مسح)/i.test(normText)) return 'محذوف';
+                            if (/(?:مواقيت|مواعيد)\s*(?:الصلاه|الاذان)|(?:الاذان|الفجر|المغرب|العشاء|الظهر|العصر)\s*امتي/i.test(normText)) return 'مواقيت الصلاة';
+                            if (/^(?:اقفل|قفل)\s*(?:ال)?(?:جروب|روم|شات)$/i.test(normText)) return 'قفل الجروب';
+                            if (/^(?:افتح|فتح)\s*(?:ال)?(?:جروب|روم|شات)$/i.test(normText)) return 'فتح الجروب';
+                            if (/^(?:نضف|نظف|تنضيف|تنظيف)\s*(?:ال)?(?:جروب|روم|شات)$/i.test(normText)) return 'تنضيف الروم';
+                            if (/(?:العب|نلعب|عايز\s*العب)\s*(?:اكس\s*او|xo)/i.test(normText)) return 'اكس او';
+                            if (/(?:العب|نلعب|عايز\s*العب)\s*بكاسه/i.test(normText)) return 'بكاسة';
+                            if (/(?:العب|نلعب|عايز\s*العب)\s*كوره/i.test(normText)) return 'كورة';
+                            if (/(?:العب|نلعب|عايز\s*العب)\s*بازل/i.test(normText)) return 'بازل';
+                            if (/(?:العب|نلعب|عايز\s*العب)\s*افلام/i.test(normText)) return 'افلام';
+                            if (/(?:العب|نلعب|عايز\s*العب)\s*صراحه/i.test(normText)) return 'صراحة';
+                            if (/(?:العب|نلعب|عايز\s*العب)\s*احزر/i.test(normText)) return 'احزر';
+                            if (/^(?:هات|افتح|وريني)\s*(?:ال)?(?:منيو|اوامر|قائمه)$/i.test(normText)) return 'منيو';
+
+                            return null;
+                        };
+
+                        const mappedCommand = resolveNaturalBotCommand(restRaw, restNorm);
+                        if (mappedCommand) {
+                            body = mappedCommand;
+                            textLower = mappedCommand.toLowerCase().trim();
+                            normalizedBody = normalizeArabic(textLower);
+                            if (mek.message?.imageMessage) {
+                                mek = { ...mek, message: { ...mek.message, imageMessage: { ...mek.message.imageMessage, caption: mappedCommand } }, text: mappedCommand };
+                            } else if (mek.message?.videoMessage) {
+                                mek = { ...mek, message: { ...mek.message, videoMessage: { ...mek.message.videoMessage, caption: mappedCommand } }, text: mappedCommand };
+                            } else if (mek.message?.extendedTextMessage) {
+                                mek = { ...mek, message: { ...mek.message, extendedTextMessage: { ...mek.message.extendedTextMessage, text: mappedCommand } }, text: mappedCommand };
+                            } else {
+                                mek = { ...mek, message: { ...mek.message, conversation: mappedCommand }, text: mappedCommand };
+                            }
+                        } else {
+                            pendingBotNameAiQuestion = restRaw;
+                        }
+                    }
+                }
+            }
+        } catch (_) {}
 
         // 🖼️🕵️‍♂️ أوامر (محذوف / تغيير خلفية / تغيير بروفايل)
         if (await handleMediaToolsCommands({
@@ -3042,8 +3159,15 @@ export async function handleAllMessages(mek, currentConn) {
         }
         if (handledByAdmin) return;
 
-        // 🤖 [أمر الذكاء الاصطناعي الشامل: سؤال <السؤال> / ai <السؤال> + تحليل الصور]
-        if (await handleAiCommand(mek, currentConn, body, { sender, isRealGroup, normalizedBody, botName })) return;
+        // 🤖 [أمر الذكاء الاصطناعي الشامل: سؤال <السؤال> / ai <السؤال> أو مناداة البوت باسمه مباشرة مثل "شادو انت بتعمل اي"]
+        if (await handleAiCommand(mek, currentConn, body, {
+            sender,
+            isRealGroup,
+            normalizedBody,
+            botName,
+            botCallName,
+            ...(pendingBotNameAiQuestion ? { forcedQuestion: pendingBotNameAiQuestion } : {})
+        })) return;
         
         const now = Date.now();
 
