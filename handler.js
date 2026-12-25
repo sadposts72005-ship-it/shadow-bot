@@ -2258,7 +2258,7 @@ export async function handleAllMessages(mek, currentConn) {
 
         // 🌍 إذا كانت لغة البوت مضبوطة على لغة غير العربية والمستخدم كتب أمر بتلك اللغة -> نحوله لأمر البوت الحقيقي تلقائياً
         const activeBotLang = getBotLanguage(currentConn);
-        if (activeBotLang.code !== 'ar' && activeBotLang.code !== 'ar-MA' && !/^(?:language|lang|اوامر|منيو|لغة|لغه)(\s|$)/i.test(normalizedBody)) {
+        if (!activeBotLang.code.startsWith('ar') && !/^(?:language|lang|اوامر|منيو|لغة|لغه)(\s|$)/i.test(normalizedBody)) {
             const mappedForeignCmd = await translateIncomingForeignCommand(body, activeBotLang.code);
             if (mappedForeignCmd) {
                 body = mappedForeignCmd;

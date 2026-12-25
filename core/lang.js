@@ -8,8 +8,25 @@ const MAX_TRANSLATION_CACHE = 250;
 
 // 🌍 خريطة شاملة لأغلب لغات العالم (بالعربي والإنجليزي وكود ISO)
 const WORLD_LANGUAGES = [
-    { code: 'ar', label: 'العربية 🇪🇬', aliases: ['عربي', 'عربيه', 'العربيه', 'العربية', 'مصري', 'مصريه', 'arabic', 'ar'] },
-    { code: 'ar-MA', label: 'الدارجة المغربية 🇲🇦', aliases: ['مغربي', 'مغربيه', 'المغربي', 'المغربيه', 'دارجه', 'الدارجه', 'moroccan', 'darija', 'ar-ma', 'ma'] },
+    { code: 'ar', label: 'العربية المصرية 🇪🇬', aliases: ['عربي', 'عربيه', 'العربيه', 'العربية', 'مصري', 'مصريه', 'المصري', 'المصريه', 'arabic', 'ar'] },
+    // 🌍 جميع اللهجات العربية (تحويل أصيل وطبيعي باللهجة الكاملة)
+    { code: 'ar-MA', label: 'الدارجة المغربية 🇲🇦', aliases: ['مغربي', 'مغربيه', 'المغربي', 'المغربيه', 'المغرب', 'دارجه', 'الدارجه', 'moroccan', 'darija', 'ar-ma'] },
+    { code: 'ar-DZ', label: 'الدارجة الجزائرية 🇩🇿', aliases: ['جزائري', 'جزائريه', 'الجزائري', 'الجزائريه', 'الجزائر', 'algerian', 'ar-dz'] },
+    { code: 'ar-TN', label: 'التونسية 🇹🇳', aliases: ['تونسي', 'تونسيه', 'التونسي', 'التونسيه', 'تونس', 'tunisian', 'ar-tn'] },
+    { code: 'ar-SA', label: 'السعودية / الخليجية 🇸🇦', aliases: ['سعودي', 'سعوديه', 'السعودي', 'السعوديه', 'خليجي', 'خليجيه', 'الخليجي', 'saudi', 'gulf', 'ar-sa'] },
+    { code: 'ar-AE', label: 'الإماراتية 🇦🇪', aliases: ['اماراتي', 'اماراتيه', 'الاماراتي', 'الاماراتيه', 'الامارات', 'emirati', 'ar-ae'] },
+    { code: 'ar-KW', label: 'الكويتية 🇰🇼', aliases: ['كويتي', 'كويتيه', 'الكويتي', 'الكويتيه', 'الكويت', 'kuwaiti', 'ar-kw'] },
+    { code: 'ar-QA', label: 'القطرية 🇶🇦', aliases: ['قطري', 'قطريه', 'القطري', 'قطر', 'qatari', 'ar-qa'] },
+    { code: 'ar-BH', label: 'البحرينية 🇧🇭', aliases: ['بحريني', 'بحرينيه', 'البحريني', 'البحرين', 'bahraini', 'ar-bh'] },
+    { code: 'ar-OM', label: 'العمانية 🇴🇲', aliases: ['عماني', 'عمانيه', 'العماني', 'عمان', 'omani', 'ar-om'] },
+    { code: 'ar-IQ', label: 'العراقية 🇮🇶', aliases: ['عراقي', 'عراقيه', 'العراقي', 'العراقيه', 'العراق', 'iraqi', 'ar-iq'] },
+    { code: 'ar-SY', label: 'السورية / الشامية 🇸🇾', aliases: ['سوري', 'سوريه', 'السوري', 'السوريه', 'شامي', 'شاميه', 'الشامي', 'سوريا', 'syrian', 'levantine', 'ar-sy'] },
+    { code: 'ar-LB', label: 'اللبنانية 🇱🇧', aliases: ['لبناني', 'لبنانيه', 'اللبناني', 'اللبنانيه', 'لبنان', 'lebanese', 'ar-lb'] },
+    { code: 'ar-JO', label: 'الأردنية 🇯🇴', aliases: ['اردني', 'اردنيه', 'الاردني', 'الاردنيه', 'الاردن', 'jordanian', 'ar-jo'] },
+    { code: 'ar-PS', label: 'الفلسطينية 🇵🇸', aliases: ['فلسطيني', 'فلسطينيه', 'الفلسطيني', 'الفلسطينيه', 'فلسطين', 'palestinian', 'ar-ps'] },
+    { code: 'ar-SD', label: 'السودانية 🇸🇩', aliases: ['سوداني', 'سودانيه', 'السوداني', 'السودانيه', 'السودان', 'sudanese', 'ar-sd'] },
+    { code: 'ar-LY', label: 'الليبية 🇱🇾', aliases: ['ليبي', 'ليبيه', 'الليبي', 'الليبيه', 'ليبيا', 'libyan', 'ar-ly'] },
+    { code: 'ar-YE', label: 'اليمنية 🇾🇪', aliases: ['يمني', 'يمنيه', 'اليمني', 'اليمنيه', 'اليمن', 'yemeni', 'ar-ye'] },
     { code: 'en', label: 'English 🇬🇧', aliases: ['انجليزي', 'انجليزيه', 'الانجليزي', 'الانجليزيه', 'انجلش', 'english', 'eng', 'en'] },
     { code: 'fr', label: 'Français 🇫🇷', aliases: ['فرنسي', 'فرنساوي', 'فرنسيه', 'الفرنسي', 'الفرنساوي', 'الفرنسيه', 'french', 'fr'] },
     { code: 'es', label: 'Español 🇪🇸', aliases: ['اسباني', 'اسبانيه', 'الاسباني', 'الاسبانيه', 'spanish', 'es'] },
@@ -196,28 +213,45 @@ async function translateChunkReliable(chunk, targetLangCode) {
     return null;
 }
 
+function getDialectLabelByCode(code) {
+    const found = WORLD_LANGUAGES.find(l => l.code === code);
+    return found ? found.label : code;
+}
+
+async function rewriteToArabDialect(safeText, dialectCode) {
+    const dialectName = getDialectLabelByCode(dialectCode);
+    try {
+        const res = await fetch('https://api.a0.dev/ai/llm', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: AbortSignal.timeout(6500),
+            body: JSON.stringify({
+                messages: [
+                    {
+                        role: 'system',
+                        content: `أنت مترجم لهجات عربية محترف. أعد صياغة الرسالة التالية بالكامل بلهجة (${dialectName}) الأصيلة والطبيعية جداً.
+- أرجع النص المحوّل فقط بدون أي مقدمات أو شرح.
+- حافظ تماماً على الإيموجي وتنسيق واتساب (*نجمة*) وعلامات الأوامر ورموز [[P0]] [[P1]] كما هي بدون تغيير.`
+                    },
+                    { role: 'user', content: safeText.slice(0, 1800) }
+                ]
+            })
+        });
+        if (res.ok) {
+            const data = await res.json().catch(() => null);
+            const out = (data?.completion || data?.response || data?.text || data?.choices?.[0]?.message?.content || '').trim();
+            if (out && out.length >= 2) return out;
+        }
+    } catch (_) {}
+    return null;
+}
+
 /**
- * ترجمة تلقائية سريعة وموثوقة للرسائل الخارجة من البوت عند تفعيل لغة غير العربية
- * تحافظ على الروابط والمنشن وتنسيق واتساب مع 3 محركات بديلة وكاش مدمج
+ * ترجمة تلقائية سريعة وموثوقة للرسائل الخارجة من البوت عند تفعيل لغة غير العربية أو أي لهجة عربية
+ * تحافظ على الروابط والمنشن وتنسيق واتساب مع 3 محركات بديلة + محول لهجات عربية وكاش مدمج
  */
 export async function translateBotOutputText(text, targetLangCode) {
     if (!text || typeof text !== 'string' || !targetLangCode || targetLangCode === 'ar') return text;
-    if (targetLangCode === 'ar-MA') {
-        // تكييف سريع وخفيف للدارجة المغربية (والذكاء الاصطناعي يتحدث دارجة مغربية كاملة تلقائياً)
-        return text
-            .replace(/أهلاً بيك|اهلا بيك/g, 'مرحبا بيك')
-            .replace(/يا فنان|يا برنس|يا باشا|يا غالي/g, 'أ خويا')
-            .replace(/يا صاحب البوت/g, 'أ مول البوت')
-            .replace(/الجروب/g, 'الكروب')
-            .replace(/جروب/g, 'كروب')
-            .replace(/ازيك|عامل ايه|عامل اي/g, 'لاباس عليك')
-            .replace(/بنجاح/g, 'مزيان')
-            .replace(/دلوقتي/g, 'دابا')
-            .replace(/عشان/g, 'باش')
-            .replace(/مفيش/g, 'ماكاينش')
-            .replace(/عايز/g, 'باغي')
-            .replace(/ازاي/g, 'كيفاش');
-    }
     const trimmed = text.trim();
     if (!trimmed || trimmed.length < 2) return text;
     // لا نترجم النصوص التي لا تحتوي على أحرف عربية أصلاً
@@ -237,7 +271,10 @@ export async function translateBotOutputText(text, targetLangCode) {
     });
 
     try {
-        let translated = await translateChunkReliable(safeText.slice(0, 2600), targetLangCode);
+        let translated = targetLangCode.startsWith('ar-')
+            ? await rewriteToArabDialect(safeText, targetLangCode)
+            : await translateChunkReliable(safeText.slice(0, 2600), targetLangCode);
+
         if (translated) {
             for (let i = 0; i < placeholders.length; i++) {
                 translated = translated.replace(new RegExp(`\\[\\[\\s*P${i}\\s*\\]\\]`, 'gi'), placeholders[i]);
@@ -259,9 +296,6 @@ export async function translateBotOutputText(text, targetLangCode) {
  */
 export async function translateTextArray(items, targetLangCode) {
     if (!Array.isArray(items) || items.length === 0 || !targetLangCode || targetLangCode === 'ar') return items;
-    if (targetLangCode === 'ar-MA') {
-        return Promise.all(items.map(s => translateBotOutputText(s, 'ar-MA')));
-    }
     const SEP = '\n⟦SEP⟧\n';
     const joined = items.map(x => String(x || '')).join(SEP);
     if (!/[\u0600-\u06FF]/.test(joined)) return items;
@@ -281,7 +315,7 @@ const MAX_INCOMING_CMD_CACHE = 150;
  * مع بقاء (اوامر / منيو / لغة / lang) شغالة دائماً بكل اللغات
  */
 export async function translateIncomingForeignCommand(rawBody, botLangCode) {
-    if (!rawBody || typeof rawBody !== 'string' || !botLangCode || botLangCode === 'ar' || botLangCode === 'ar-MA') {
+    if (!rawBody || typeof rawBody !== 'string' || !botLangCode || botLangCode.startsWith('ar')) {
         return null;
     }
     const trimmed = rawBody.trim();
