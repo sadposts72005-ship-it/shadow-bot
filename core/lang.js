@@ -8,7 +8,8 @@ const MAX_TRANSLATION_CACHE = 250;
 
 // 🌍 خريطة شاملة لأغلب لغات العالم (بالعربي والإنجليزي وكود ISO)
 const WORLD_LANGUAGES = [
-    { code: 'ar', label: 'العربية 🇪🇬', aliases: ['عربي', 'عربيه', 'العربيه', 'العربية', 'arabic', 'ar'] },
+    { code: 'ar', label: 'العربية 🇪🇬', aliases: ['عربي', 'عربيه', 'العربيه', 'العربية', 'مصري', 'مصريه', 'arabic', 'ar'] },
+    { code: 'ar-MA', label: 'الدارجة المغربية 🇲🇦', aliases: ['مغربي', 'مغربيه', 'المغربي', 'المغربيه', 'دارجه', 'الدارجه', 'moroccan', 'darija', 'ar-ma', 'ma'] },
     { code: 'en', label: 'English 🇬🇧', aliases: ['انجليزي', 'انجليزيه', 'الانجليزي', 'الانجليزيه', 'انجلش', 'english', 'eng', 'en'] },
     { code: 'fr', label: 'Français 🇫🇷', aliases: ['فرنسي', 'فرنساوي', 'فرنسيه', 'الفرنسي', 'الفرنساوي', 'الفرنسيه', 'french', 'fr'] },
     { code: 'es', label: 'Español 🇪🇸', aliases: ['اسباني', 'اسبانيه', 'الاسباني', 'الاسبانيه', 'spanish', 'es'] },
@@ -145,6 +146,22 @@ export function resolveLanguageInput(rawInput) {
  */
 export async function translateBotOutputText(text, targetLangCode) {
     if (!text || typeof text !== 'string' || !targetLangCode || targetLangCode === 'ar') return text;
+    if (targetLangCode === 'ar-MA') {
+        // تكييف سريع وخفيف للدارجة المغربية (والذكاء الاصطناعي يتحدث دارجة مغربية كاملة تلقائياً)
+        return text
+            .replace(/أهلاً بيك|اهلا بيك/g, 'مرحبا بيك')
+            .replace(/يا فنان|يا برنس|يا باشا|يا غالي/g, 'أ خويا')
+            .replace(/يا صاحب البوت/g, 'أ مول البوت')
+            .replace(/الجروب/g, 'الكروب')
+            .replace(/جروب/g, 'كروب')
+            .replace(/ازيك|عامل ايه|عامل اي/g, 'لاباس عليك')
+            .replace(/بنجاح/g, 'مزيان')
+            .replace(/دلوقتي/g, 'دابا')
+            .replace(/عشان/g, 'باش')
+            .replace(/مفيش/g, 'ماكاينش')
+            .replace(/عايز/g, 'باغي')
+            .replace(/ازاي/g, 'كيفاش');
+    }
     const trimmed = text.trim();
     if (!trimmed || trimmed.length < 2) return text;
     // لا نترجم النصوص التي لا تحتوي على أحرف عربية أصلاً (مثل الأكواد أو الأرقام أو الإنجليزية الجاهزة)
