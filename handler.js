@@ -17,6 +17,7 @@ import downloaderModule, { handleConvertCommand, checkConvertSession } from './p
 import datelsHandler, { extractMessageBody, extractTarget } from './plugins/datels.js';
 import { checkPendingSoundStickerAudio } from './plugins/sticker.js';
 import { recordMessageForAntiDelete, handleMediaToolsCommands } from './plugins/media-tools.js';
+import { getBotLanguage, setBotLanguage, resolveLanguageInput } from './core/lang.js';
 import { handleAiCommand } from './plugins/ai.js';
 import { decryptIncomingPollVote, getConnBotIdKey } from './core/polls.js';
 import { dispatchBalancedSubBotPairing, dispatchClusterGroupBroadcast } from './core/bridge_worker.js';
@@ -2288,11 +2289,14 @@ export async function handleAllMessages(mek, currentConn) {
                         const resolveNaturalBotCommand = (rawText, normText) => {
                             if (isAskingHowOrWhat) return null;
 
-                            // 1. أوامر مباشرة مكتوبة بعد اسم البوت (مثل: شادو سجل رد كذا / ايس اغنية كذا / شادو منيو)
-                            const directCmdRx = /^(?:سجل\s*رد|تسجيل\s*رد|الغاء\s*سجل\s*رد|مسح\s*سجل\s*رد|حذف\s*سجل\s*رد|استيكر|ستيكر|ملصق|تركيب\s*صوت|ركب\s*صوت|دمج\s*صوت|اغنيه|شغل|انطق|صوره|بروف|بروفايل|بطاقتي|سجل|خط|تحويل|ترجمه|قران|مواقيت\s*الصلاه|صوت\s*الاذان|محذوف|محزوف|تغيير\s*خلفيه|تغيير\s*بروفايل|منيو|اوامر|اكس\s*او|بكاسه|كوره|احزر|رتب|بازل|افلام|صراحه|زواج|قفل|فتح|طرد|كتم|فك\s*كتم|المكتومين|حذف|احذف|منشن|مخفي|راقب|فك\s*راقب|المراقبين|تنضيف\s*الروم|تنظيف\s*الروم|حمايه\s*الجروب|تنبيه|الغي\s*التنبيهات|صفر\s*التنبيهات|رفع\s*تنبيه|نزل\s*تنبيه|رفع\s*ادمن|نزل\s*ادمن|ترقيه|تنزيل|رفع\s*حج|نزل\s*حج|حظر\s*مستخدم|فك\s*حظر\s*مستخدم|تعديل|تفعيل\s*الترحيب|الغاء\s*الترحيب|وقف\s*مسلم|تشغيل\s*مسلم|لينك|رابط|عدد\s*الناس|معلومات\s*الروم|اقبل\s*طلبات|وقف\s*طلبات|لاست\s*ركوست|قول|ادخل|غادر|الغاء\s*تنصيب|اذاعه|ازاعه)(\s|$)/i;
+                            // 1. أوامر مباشرة مكتوبة بعد اسم البوت (مثل: شادو سجل رد كذا / ايس اغنية كذا / شادو لغة انجليزي)
+                            const directCmdRx = /^(?:لغه|لغة|تغيير\s*اللغه|تغيير\s*اللغة|language|lang|سجل\s*رد|تسجيل\s*رد|الغاء\s*سجل\s*رد|مسح\s*سجل\s*رد|حذف\s*سجل\s*رد|استيكر|ستيكر|ملصق|تركيب\s*صوت|ركب\s*صوت|دمج\s*صوت|اغنيه|شغل|انطق|صوره|بروف|بروفايل|بطاقتي|سجل|خط|تحويل|ترجمه|قران|مواقيت\s*الصلاه|صوت\s*الاذان|محذوف|محزوف|تغيير\s*خلفيه|تغيير\s*بروفايل|منيو|اوامر|اكس\s*او|بكاسه|كوره|احزر|رتب|بازل|افلام|صراحه|زواج|قفل|فتح|طرد|كتم|فك\s*كتم|المكتومين|حذف|احذف|منشن|مخفي|راقب|فك\s*راقب|المراقبين|تنضيف\s*الروم|تنظيف\s*الروم|حمايه\s*الجروب|تنبيه|الغي\s*التنبيهات|صفر\s*التنبيهات|رفع\s*تنبيه|نزل\s*تنبيه|رفع\s*ادمن|نزل\s*ادمن|ترقيه|تنزيل|رفع\s*حج|نزل\s*حج|حظر\s*مستخدم|فك\s*حظر\s*مستخدم|تعديل|تفعيل\s*الترحيب|الغاء\s*الترحيب|وقف\s*مسلم|تشغيل\s*مسلم|لينك|رابط|عدد\s*الناس|معلومات\s*الروم|اقبل\s*طلبات|وقف\s*طلبات|لاست\s*ركوست|قول|ادخل|غادر|الغاء\s*تنصيب|اذاعه|ازاعه)(\s|$)/i;
                             if (directCmdRx.test(normText)) return rawText;
 
                             // 2. طلبات طبيعية بالعامية المصرية -> تحويلها للأمر الفعلي فوراً
+                            const langChangeM = rawText.match(/(?:غير|غيّر|غيرلي|غيّرلي|خلي|خلّي|حول|حوّل|بدل|رجع|رجّع|اتكلم|تكلم)\s*(?:لي\s*)?(?:لغ[هة]\s*)?(?:ال)?بوت(?:\s*(?:الي|إلى|لـ|ل|ب|باللغ[هة]|للغ[هة]|بلغة|لغه|لغة))?\s+(.+)$/i)
+                                || rawText.match(/(?:غير|غيّر|غيرلي|غيّرلي|خلي|حول)\s*(?:ال)?لغ[هة]\s*(?:ال)?(?:بوت\s*)?(?:الي|إلى|لـ|ل|ب)?\s+(.+)$/i);
+                            if (langChangeM?.[1]) return `لغة ${langChangeM[1].trim()}`;
                             const saveReplyM = rawText.match(/(?:سجل|سجلي|سجلهولي|اعمل|اعملي|حط|حطلي)\s*(?:لي\s*)?(?:ال)?رد(?:\s*التلقائي|\s*في\s*الخاص|\s*خاص)?\s*[:\-]?\s*([\s\S]+)$/i);
                             if (saveReplyM?.[1]) return `سجل رد ${saveReplyM[1].trim()}`;
                             if (/(?:امسح|احذف|الغي|إلغاء|الغاء|شيل)\s*(?:سجل\s*)?(?:ال)?رد(?:\s*التلقائي)?/i.test(normText)) return 'الغاء سجل رد';
@@ -2415,6 +2419,53 @@ export async function handleAllMessages(mek, currentConn) {
                 }
             }
         } catch (_) {}
+
+        // 🌍 [أمر تغيير لغة البوت لأي لغة في العالم: لغة <اسم اللغة> / language <name>]
+        const langCmdMatch = normalizedBody.match(/^(?:لغه|لغة|تغيير\s*اللغه|تغيير\s*اللغة|تغير\s*اللغه|language|lang)(?:\s+(.+))?$/i);
+        if (langCmdMatch) {
+            if (!isSleepOwner && !isAbsoluteOwner && !isHajj && !mek.key?.fromMe) {
+                await respondWithStrictTiming('❌', async () => {
+                    await currentConn.sendMessage(from, { text: '❌ أمر تغيير لغة البوت مخصص لصاحب البوت والحجوج فقط! 👑' }, { quoted: mek });
+                });
+                return;
+            }
+
+            const langArg = (langCmdMatch[1] || '').trim();
+            const currentLang = getBotLanguage(currentConn);
+            if (!langArg) {
+                await respondWithStrictTiming('🌍', async () => {
+                    await currentConn.sendMessage(from, {
+                        text: `🌍 *لغة بوت (${botName}) الحالية:* ${currentLang.label}\n\n` +
+                              `✨ *لتغيير لغة البوت لأي لغة في العالم اكتب:*\n` +
+                              `• *لغة انجليزي* (أو *lang en*)\n` +
+                              `• *لغة فرنسي* | *لغة اسباني* | *لغة الماني*\n` +
+                              `• *لغة تركي* | *لغة ايطالي* | *لغة روسي*\n` +
+                              `• *لغة ياباني* | *لغة كوري* | *لغة صيني* | *لغة هندي*\n` +
+                              `• أو أي لغة أخرى بالاسم أو الكود الدولي (مثل *lang pt*)\n` +
+                              `• وللرجوع للعربي: *لغة عربي* (أو *lang ar*)`
+                    }, { quoted: mek });
+                });
+                return;
+            }
+
+            const resolvedLang = resolveLanguageInput(langArg);
+            if (!resolvedLang) {
+                await respondWithStrictTiming('⚠️', async () => {
+                    await currentConn.sendMessage(from, {
+                        text: `⚠️ لم أتعرف على اللغة « ${langArg} ».\n💡 اكتب اسم اللغة بالعربي أو الإنجليزي (مثل: *لغة انجليزي* / *لغة فرنسي* / *لغة تركي* / *لغة عربي*) أو كودها الدولي المكون من حرفين (مثل *lang de*).`
+                    }, { quoted: mek });
+                });
+                return;
+            }
+
+            setBotLanguage(currentConn, resolvedLang);
+            await respondWithStrictTiming('🌍', async () => {
+                await currentConn.sendMessage(from, {
+                    text: `✅ *تم تغيير لغة بوت (${botName}) بنجاح إلى:* ${resolvedLang.label} 🌍✨\nمن الآن سيتحدث البوت معكم بهذه اللغة.\n💡 للرجوع للعربية في أي وقت اكتب: *لغة عربي* أو *lang ar*`
+                }, { quoted: mek });
+            });
+            return;
+        }
 
         // 🖼️🕵️‍♂️ أوامر (محذوف / تغيير خلفية / تغيير بروفايل)
         if (await handleMediaToolsCommands({

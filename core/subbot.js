@@ -6,6 +6,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { handleAllMessages } from '../handler.js';
 import { recordMessageForAntiDelete, recordRevokeFromUpdate, recordRevokeFromDelete, recordOutgoingMessageForAntiDelete } from '../plugins/media-tools.js';
+import { getBotLanguage, translateBotOutputText } from './lang.js';
 import { getMsgTimestamp } from './points.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -859,6 +860,19 @@ async function createSubBotSocket(phone, sessionDir) {
                     }
                 }
             }
+            // 🌍 ترجمة تلقائية لردود البوت الفرعي إذا قام مالكه بتغيير لغة البوت لغير العربية
+            const subLang = getBotLanguage(sock);
+            if (subLang.code !== 'ar' && args[1] && typeof args[1] === 'object' && !args[1].react && !args[1].delete) {
+                if (typeof args[1].text === 'string' && args[1].text.trim()) {
+                    args[1] = { ...args[1], text: await translateBotOutputText(args[1].text, subLang.code) };
+                } else if (typeof args[1].caption === 'string' && args[1].caption.trim()) {
+                    args[1] = { ...args[1], caption: await translateBotOutputText(args[1].caption, subLang.code) };
+                } else if (args[1].poll?.name) {
+                    const trName = await translateBotOutputText(args[1].poll.name, subLang.code);
+                    args[1] = { ...args[1], poll: { ...args[1].poll, name: trName } };
+                }
+            }
+
             // 🛡️ تشديد أمان واتساب للبوت الفرعي: محاكاة الكتابة البشرية مع مهلة قصيرة لمنع تعليق الردود
             const targetJid = args[0];
             if (targetJid && typeof targetJid === 'string' && !targetJid.includes('status@broadcast')) {

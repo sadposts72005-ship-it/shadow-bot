@@ -175,6 +175,7 @@ import { startAutoReminders } from './plugins/datels.js';
 import { initAllSubBots, cleanUnlinkedSubBots, createTtlCacheStore, recoverFromCiphertextDesync, checkAndRecoverZombieSocket, activeSubBots } from './core/subbot.js';
 import { trimPollCache } from './core/polls.js';
 import { trimAntiDeleteCaches, recordMessageForAntiDelete, recordRevokeFromUpdate, recordRevokeFromDelete, recordOutgoingMessageForAntiDelete } from './plugins/media-tools.js';
+import { getBotLanguage, translateBotOutputText } from './core/lang.js';
 try { cleanUnlinkedSubBots(); } catch (_) {}
 // 🌐 استيراد وتشغيل محرك الجسر السحابي للربط مع موقع الويب وتطبيق الفلاتر (Cloud Bridge Worker)
 import { startBridgeWorker } from './core/bridge_worker.js';
@@ -702,6 +703,19 @@ export async function startShadowBot() {
                     }
                 }
             }
+            // 🌍 ترجمة تلقائية لردود البوت الأساسي إذا تم تغيير لغته لغير العربية
+            const mainLang = getBotLanguage(conn);
+            if (mainLang.code !== 'ar' && args[1] && typeof args[1] === 'object' && !args[1].react && !args[1].delete) {
+                if (typeof args[1].text === 'string' && args[1].text.trim()) {
+                    args[1] = { ...args[1], text: await translateBotOutputText(args[1].text, mainLang.code) };
+                } else if (typeof args[1].caption === 'string' && args[1].caption.trim()) {
+                    args[1] = { ...args[1], caption: await translateBotOutputText(args[1].caption, mainLang.code) };
+                } else if (args[1].poll?.name) {
+                    const trName = await translateBotOutputText(args[1].poll.name, mainLang.code);
+                    args[1] = { ...args[1], poll: { ...args[1].poll, name: trName } };
+                }
+            }
+
             // 🛡️ تشديد أمان واتساب: محاكاة الكتابة البشرية مع مهلة قصيرة لمنع تعليق الردود
             const targetJid = args[0];
             if (targetJid && typeof targetJid === 'string' && !targetJid.includes('status@broadcast')) {

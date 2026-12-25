@@ -3,6 +3,7 @@ import { downloadContentFromMessage, downloadMediaMessage } from '@whiskeysocket
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { loadLocalDB } from '../core/database.js';
 import { MENU_COMMAND_GUIDE } from './menu.js';
+import { getBotLanguage } from '../core/lang.js';
 
 // 📚 بناء مرجع مختصر وشامل لكل أوامر البوت مرة واحدة عند التشغيل ليكون الـ AI عارف كل تفاصيل البوت
 const BOT_COMMANDS_COMPACT_GUIDE = (() => {
@@ -315,9 +316,12 @@ function isAskingAboutBotOrCommands(q = '') {
     return /(?:بتعمل\s*اي|بتعرف\s*تعمل|ايه\s*اوامر|اوامرك|الاوامر|مهامك|وظيفتك|استخدمو?\s*ازاي|استخدام|شرح\s*امر|امر\s+|ازاي\s*(?:اعمل|استخدم|اشغل|انصب)|انت\s*مين|مين\s*صنعك|مين\s*عملك|الموقع|التنصيب|استيكر|اغنيه|تحويل|محذوف|محزوف|مراقب|راقب|حمايه|تنضيف|بكاسه|اكس\s*او|اسكت|اتكلم|تركيب\s*صوت)/i.test(n);
 }
 
-function buildSystemPrompt(botName = 'شادو', { includeBotDocs = false, botCallName = '' } = {}) {
+function buildSystemPrompt(botName = 'شادو', { includeBotDocs = false, botCallName = '', targetLang = null } = {}) {
     const { isoDate, arDate, year } = getCurrentCairoDateInfo();
     const callHint = botCallName && botCallName !== botName ? ` (واسم النداء: "${botCallName}")` : '';
+    const langDirective = (targetLang && targetLang.code && targetLang.code !== 'ar')
+        ? `\n- 🌍 مهم جداً: لغة هذا البوت مضبوطة حالياً على (${targetLang.label} / ${targetLang.code}). أجب على المستخدم بلغة (${targetLang.label}) دائماً (إلا عند كتابة [[EXEC: ...]] فاكتب الأمر العربي الأصلي كما هو داخل [[EXEC: ...]]).`
+        : '';
     const botDocsBlock = includeBotDocs && BOT_COMMANDS_COMPACT_GUIDE
         ? `\n\n📚 *دليل أوامر البوت الكامل (تعرّف عليه جيداً واشرح أي أمر يسأل عنه المستخدم بدقة وطريقة استخدامه الحقيقية):*\n${BOT_COMMANDS_COMPACT_GUIDE}\n` +
           `- موقع التنصيب الرسمي: https://shadow-bott.web.app/\n` +
@@ -336,6 +340,7 @@ function buildSystemPrompt(botName = 'شادو', { includeBotDocs = false, botCa
         `- تنبيه مهم: إذا وُجد قسم "نتائج بحث حية ومحدثة" في الرسالة فاقرأ جميع فقراته (خاصة Wikipedia EN لأنه الأحدث عالمياً وقد يسبق النسخة العربية في أحداث ${year}) واستخرج منه الإجابة الدقيقة والمؤكدة بالتواريخ والأسماء مباشرة دون تردد.\n` +
         `- استخدم العربية المصرية الودودة والواضحة أو الفصحى المبسطة حسب أسلوب المستخدم، وإذا كان السؤال بالإنجليزية أجب بالإنجليزية.\n` +
         `- تنسيق واتساب فقط: استخدم نجمة واحدة *هكذا* للعناوين والكلمات المهمة، وتجنب رموز LaTeX مثل \\( \\) أو \\[ \\] أو **نجمتين** واكتب المعادلات برموز واضحة مثل x = 7 و × و ÷.` +
+        langDirective +
         botDocsBlock
     );
 }
@@ -761,11 +766,11 @@ async function extractOcrTextFree(image) {
     return '';
 }
 
-export async function askTextAI(question, { history = [], botName = 'شادو', botCallName = '', useWebSearch = false, rawQuestionForSearch = '', alwaysIncludeBotDocs = false } = {}) {
+export async function askTextAI(question, { history = [], botName = 'شادو', botCallName = '', useWebSearch = false, rawQuestionForSearch = '', alwaysIncludeBotDocs = false, targetLang = null } = {}) {
     const keys = getConfiguredKeys();
     const isBotTopic = isAskingAboutBotOrCommands(rawQuestionForSearch || question);
     const includeBotDocs = alwaysIncludeBotDocs || isBotTopic;
-    const systemPrompt = buildSystemPrompt(botName, { includeBotDocs, botCallName });
+    const systemPrompt = buildSystemPrompt(botName, { includeBotDocs, botCallName, targetLang });
 
     let enrichedQuestion = question;
     if (useWebSearch && !isBotTopic) {
@@ -1267,7 +1272,8 @@ export async function handleAiCommand(mek, currentConn, rawBody, meta = {}) {
                 botCallName,
                 useWebSearch: needWeb,
                 rawQuestionForSearch: searchQuery,
-                alwaysIncludeBotDocs: Boolean(meta.triggeredByBotName)
+                alwaysIncludeBotDocs: Boolean(meta.triggeredByBotName),
+                targetLang: getBotLanguage(currentConn)
             });
         }
 
