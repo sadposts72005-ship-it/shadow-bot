@@ -2323,7 +2323,18 @@ export async function handleAllMessages(mek, currentConn) {
                             if (/^(?:هات|ابعت|وريني)\s*(?:بروف|صوره\s*بروفايل)/i.test(normText)) return 'بروف';
                             if (/^(?:هات|وريني)\s*(?:بطاقتي|بروفايلي)$/i.test(normText)) return 'بروفايل';
                             if (/^(?:هات|ابعت)\s*(?:لينك|رابط)\s*(?:ال)?(?:جروب|روم)?$/i.test(normText)) return 'لينك';
+                            if (/(?:معلومات|تفاصيل|بيانات|احصائيات)\s*(?:ال)?(?:جروب|قروب|روم|مجموعه)|(?:اي|ايه)\s*معلومات\s*(?:ال)?(?:جروب|روم)|كام\s*ادمن\s*(?:في|بال)?(?:جروب|روم)?/i.test(normText)) return 'معلومات الروم';
                             if (/^(?:كام\s*واحد|عدد\s*الاعضاء|عدد\s*الناس)/i.test(normText)) return 'عدد الناس';
+                            if (/(?:مين\s*المكتومين|قايمه\s*المكتومين|قائمه\s*المكتومين|المكتومين)/i.test(normText)) return 'المكتومين';
+                            if (/(?:مين\s*المراقبين|قايمه\s*المراقبين|قائمه\s*المراقبين|المراقبين)/i.test(normText)) return 'المراقبين';
+                            if (/(?:منشن\s*مخفي|تاغ\s*مخفي|نداء\s*مخفي)/i.test(normText)) {
+                                const msgAfter = rawText.replace(/^.*?(?:مخفي)\s*/i, '').trim();
+                                return msgAfter ? `مخفي ${msgAfter}` : 'مخفي';
+                            }
+                            if (/(?:اعمل\s*منشن|منشن\s*للكل|منشن\s*الكل|نادي\s*الكل)/i.test(normText)) {
+                                const msgAfter = rawText.replace(/^.*?(?:للكل|الكل|منشن)\s*/i, '').trim();
+                                return msgAfter ? `منشن ${msgAfter}` : 'منشن';
+                            }
                             if (/^(?:اطلع|اخرج|غادر)\s*(?:من\s*)?(?:ال)?(?:جروب|روم)$/i.test(normText)) return 'غادر الجروب';
                             const joinM = rawText.match(/(?:ادخل|خش)\s*(?:ال)?(?:جروب|روم)?\s*(https?:\/\/chat\.whatsapp\.com\/\S+)/i);
                             if (joinM?.[1]) return `ادخل ${joinM[1]}`;
@@ -3200,6 +3211,7 @@ export async function handleAllMessages(mek, currentConn) {
             normalizedBody,
             botName,
             botCallName,
+            triggeredByBotName: Boolean(pendingBotNameAiQuestion),
             ...(pendingBotNameAiQuestion ? { forcedQuestion: pendingBotNameAiQuestion } : {})
         });
         if (aiResult && typeof aiResult === 'object' && aiResult.execCommand && !mek._fromAiExec) {

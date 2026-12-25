@@ -761,13 +761,14 @@ async function extractOcrTextFree(image) {
     return '';
 }
 
-export async function askTextAI(question, { history = [], botName = 'شادو', botCallName = '', useWebSearch = false, rawQuestionForSearch = '' } = {}) {
+export async function askTextAI(question, { history = [], botName = 'شادو', botCallName = '', useWebSearch = false, rawQuestionForSearch = '', alwaysIncludeBotDocs = false } = {}) {
     const keys = getConfiguredKeys();
-    const includeBotDocs = isAskingAboutBotOrCommands(rawQuestionForSearch || question);
+    const isBotTopic = isAskingAboutBotOrCommands(rawQuestionForSearch || question);
+    const includeBotDocs = alwaysIncludeBotDocs || isBotTopic;
     const systemPrompt = buildSystemPrompt(botName, { includeBotDocs, botCallName });
 
     let enrichedQuestion = question;
-    if (useWebSearch && !includeBotDocs) {
+    if (useWebSearch && !isBotTopic) {
         try {
             const webCtx = await fetchLiveWebContext(rawQuestionForSearch || question);
             if (webCtx) {
@@ -1265,7 +1266,8 @@ export async function handleAiCommand(mek, currentConn, rawBody, meta = {}) {
                 botName,
                 botCallName,
                 useWebSearch: needWeb,
-                rawQuestionForSearch: searchQuery
+                rawQuestionForSearch: searchQuery,
+                alwaysIncludeBotDocs: Boolean(meta.triggeredByBotName)
             });
         }
 
