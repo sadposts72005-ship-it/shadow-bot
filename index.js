@@ -89,6 +89,7 @@ function trimAllRuntimeCaches(aggressive = false) {
 }
 
 function detectContainerRamLimitMb() {
+    const hostMb = Math.max(256, Math.round((os.totalmem() || (256 * 1024 * 1024)) / (1024 * 1024)));
     try {
         for (const p of ['/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes']) {
             if (!fs.existsSync(p)) continue;
@@ -96,12 +97,13 @@ function detectContainerRamLimitMb() {
             if (raw && raw !== 'max') {
                 const bytes = Number(raw);
                 if (Number.isFinite(bytes) && bytes > 64 * 1024 * 1024 && bytes < 64 * 1024 * 1024 * 1024) {
-                    return Math.round(bytes / (1024 * 1024));
+                    const cgMb = Math.round(bytes / (1024 * 1024));
+                    return Math.min(cgMb, hostMb);
                 }
             }
         }
     } catch (_) {}
-    return 256;
+    return hostMb;
 }
 const CONTAINER_RAM_MB = detectContainerRamLimitMb();
 const CACHE_TRIM_MB = CONTAINER_RAM_MB >= 400 ? Math.round(CONTAINER_RAM_MB * 0.62) : 165;

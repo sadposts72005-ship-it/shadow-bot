@@ -1,4 +1,5 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import zlib from 'zlib';
 import crypto from 'crypto';
@@ -349,6 +350,36 @@ async function resolveBridgeTask(task, success, data = null, error = null) {
     }
 }
 
+function detectWorkerRamMb() {
+    const hostMb = Math.max(256, Math.round((os.totalmem() || (256 * 1024 * 1024)) / (1024 * 1024)));
+    try {
+        for (const p of ['/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes']) {
+            if (!fs.existsSync(p)) continue;
+            const raw = fs.readFileSync(p, 'utf8').trim();
+            if (raw && raw !== 'max') {
+                const bytes = Number(raw);
+                if (Number.isFinite(bytes) && bytes > 64 * 1024 * 1024 && bytes < 64 * 1024 * 1024 * 1024) {
+                    return Math.min(Math.round(bytes / (1024 * 1024)), hostMb);
+                }
+            }
+        }
+    } catch (_) {}
+    return hostMb;
+}
+
+function computeWorkerMaxSubBots(ramMb) {
+    const envMax = Number(process.env.MAX_SUB_BOTS);
+    if (Number.isFinite(envMax) && envMax >= 1) return Math.round(envMax);
+    if (ramMb >= 3500) return 55;
+    if (ramMb >= 1700) return 30; // سيرفرات 2GB RAM (مثل prized.dev Nano) تشيل لحد 30 بوت بسلاسة
+    if (ramMb >= 850) return 18;
+    if (ramMb >= 420) return 12;
+    return 9; // سيرفرات 256MB RAM (مثل Bot-Hosting) حدها الآمن 9 بوتات
+}
+
+const WORKER_RAM_MB = detectWorkerRamMb();
+const WORKER_MAX_SUB_BOTS = computeWorkerMaxSubBots(WORKER_RAM_MB);
+
 async function syncWorkerMetaNow() {
     try {
         const list = getSubBotsDataForBridge();
@@ -358,9 +389,11 @@ async function syncWorkerMetaNow() {
             workerId: WORKER_ID,
             lastHeartbeat: Date.now(),
             online: true,
+            ramMb: WORKER_RAM_MB,
+            maxSubBots: WORKER_MAX_SUB_BOTS,
             botsCount: workingCount,
             workingBotsCount: workingCount,
-            acceptingInstalls: true
+            acceptingInstalls: workingCount < WORKER_MAX_SUB_BOTS
         };
         const ok = await rtdbPut(`workers/${encodeURIComponent(WORKER_ID)}/meta`, payload, 8000);
         if (!ok) {
@@ -1088,6 +1121,9 @@ export async function getActiveClusterWorkers() {
                     active.push({
                         workerId: String(val.meta.workerId || key),
                         botsCount: Number(val.meta.botsCount) || 0,
+                        ramMb: Number(val.meta.ramMb) || 256,
+                        maxSubBots: Math.max(1, Number(val.meta.maxSubBots) || 9),
+                        acceptingInstalls: val.meta.acceptingInstalls !== false,
                         lastHeartbeat: lastHb
                     });
                 }
@@ -1105,8 +1141,14 @@ export async function selectBestWorkerForCluster(overrideWorkers = null) {
         const active = Array.isArray(overrideWorkers) ? overrideWorkers : await getActiveClusterWorkers();
         if (!active.length) return WORKER_ID;
 
-        const minLoad = Math.min(...active.map(w => Number(w.botsCount) || 0));
-        const candidates = active.filter(w => (Number(w.botsCount) || 0) === minLoad);
+        // تفضيل السيرفرات التي لم تصل لسعتها القصوى (مثلاً 9 للـ 256MB و 30 للـ 2GB)
+        const available = active.filter(w => w.acceptingInstalls !== false && (Number(w.botsCount) || 0) < (Number(w.maxSubBots) || 9));
+        const pool = available.length > 0 ? available : active;
+
+        // توزيع ذكي حسب نسبة الامتلاء (botsCount / maxSubBots) عشان سيرفر الـ 2GB يشيل ~3 أضعاف الـ 256MB تلقائياً
+        const getRatio = (w) => (Number(w.botsCount) || 0) / Math.max(1, Number(w.maxSubBots) || 9);
+        const minRatio = Math.min(...pool.map(getRatio));
+        const candidates = pool.filter(w => Math.abs(getRatio(w) - minRatio) < 0.0001);
 
         let rrIndex = 0;
         if (!Array.isArray(overrideWorkers)) {
@@ -1120,9 +1162,9 @@ export async function selectBestWorkerForCluster(overrideWorkers = null) {
         if (!Array.isArray(overrideWorkers)) {
             const nextIndex = (rrIndex + 1) % 1000000;
             rtdbPut('lb_state/rrIndex', nextIndex).catch(() => {});
-            // رفع عداد السيرفر المختار فقط عبر PATCH دون المساس بـ lastHeartbeat أو مسح الحقول الأخرى
+            // رفع عداد السيرفر المختار فقط عبر PATCH دون المساس بـ lastHeartbeat أو ramMb أو maxSubBots
             rtdbPatch(`workers/${encodeURIComponent(chosen.workerId)}/meta`, {
-                botsCount: minLoad + 1
+                botsCount: (Number(chosen.botsCount) || 0) + 1
             }).catch(() => {});
         }
         return chosen.workerId;
