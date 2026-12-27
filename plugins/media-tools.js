@@ -1,3 +1,5 @@
+import fs from 'fs';
+import path from 'path';
 import { downloadContentFromMessage, downloadMediaMessage } from '@whiskeysockets/baileys';
 import { sendCommandPoll, getConnBotIdKey } from '../core/polls.js';
 
@@ -8,12 +10,92 @@ import { sendCommandPoll, getConnBotIdKey } from '../core/polls.js';
 const recentChatMsgsCache = new Map(); // chatScope -> Map<msgId, entry>
 const recentMsgById = new Map();       // `${botKey}_${msgId}` -> { scope, entry }
 const deletedMsgsCache = new Map();    // chatScope -> Array<deletedEntry>
+const persistedViewOnceMap = new Map(); // msgId -> lightweight viewOnce metadata (survives restarts)
 
 const MAX_TRACKED_CHATS = 150;
 const MAX_MSGS_PER_CHAT = 40;
 const MAX_BY_ID_ENTRIES = 2500;
 const MAX_DELETED_CHATS = 100;
 const MAX_DELETED_PER_CHAT = 15;
+const MAX_PERSISTED_VIEWONCE = 40;
+const VIEWONCE_META_FILE = path.join(process.cwd(), 'sessions', 'viewonce_meta.json');
+
+function toBase64IfBuf(v) {
+    if (!v) return '';
+    if (Buffer.isBuffer(v)) return v.toString('base64');
+    if (v instanceof Uint8Array) return Buffer.from(v).toString('base64');
+    if (typeof v === 'string') return v;
+    return '';
+}
+
+function hydrateMediaObj(obj) {
+    if (!obj || typeof obj !== 'object') return null;
+    const mk = obj.mediaKeyB64
+        ? Buffer.from(obj.mediaKeyB64, 'base64')
+        : (Buffer.isBuffer(obj.mediaKey) ? obj.mediaKey : (obj.mediaKey instanceof Uint8Array ? Buffer.from(obj.mediaKey) : (typeof obj.mediaKey === 'string' ? Buffer.from(obj.mediaKey, 'base64') : null)));
+    if (!mk || (!obj.directPath && !obj.url)) return null;
+    return {
+        url: obj.url || '',
+        directPath: obj.directPath || '',
+        mediaKey: mk,
+        ...(obj.fileEncSha256B64 ? { fileEncSha256: Buffer.from(obj.fileEncSha256B64, 'base64') } : (obj.fileEncSha256 ? { fileEncSha256: obj.fileEncSha256 } : {})),
+        ...(obj.fileSha256B64 ? { fileSha256: Buffer.from(obj.fileSha256B64, 'base64') } : (obj.fileSha256 ? { fileSha256: obj.fileSha256 } : {})),
+        mimetype: obj.mimetype || '',
+        ptt: Boolean(obj.ptt),
+        seconds: Number(obj.seconds || 0)
+    };
+}
+
+// تحميل مفاتيح آخر 40 رسالة (عرض لمرة واحدة) عند التشغيل عشان أمر (كشف) يشتغل حتى بعد ريستارت السيرفر
+try {
+    if (fs.existsSync(VIEWONCE_META_FILE)) {
+        const parsed = JSON.parse(fs.readFileSync(VIEWONCE_META_FILE, 'utf8') || '[]');
+        if (Array.isArray(parsed)) {
+            for (const item of parsed.slice(-MAX_PERSISTED_VIEWONCE)) {
+                if (!item?.id) continue;
+                const hydrated = hydrateMediaObj(item.mediaObj);
+                if (hydrated) {
+                    persistedViewOnceMap.set(item.id, { ...item, mediaObj: hydrated });
+                }
+            }
+        }
+    }
+} catch (_) {}
+
+let _voSaveTimer = null;
+function schedulePersistViewOnceMeta() {
+    if (_voSaveTimer) return;
+    _voSaveTimer = setTimeout(() => {
+        _voSaveTimer = null;
+        try {
+            const dir = path.dirname(VIEWONCE_META_FILE);
+            if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+            const arr = Array.from(persistedViewOnceMap.values()).slice(-MAX_PERSISTED_VIEWONCE).map(item => ({
+                id: item.id,
+                chatJid: item.chatJid,
+                botKey: item.botKey,
+                msgKey: item.msgKey,
+                senderJid: item.senderJid,
+                senderAltJid: item.senderAltJid,
+                senderNum: item.senderNum,
+                text: item.text,
+                mediaType: item.mediaType,
+                sentAt: item.sentAt,
+                mediaObj: {
+                    url: item.mediaObj?.url || '',
+                    directPath: item.mediaObj?.directPath || '',
+                    mediaKeyB64: toBase64IfBuf(item.mediaObj?.mediaKey),
+                    fileEncSha256B64: toBase64IfBuf(item.mediaObj?.fileEncSha256),
+                    fileSha256B64: toBase64IfBuf(item.mediaObj?.fileSha256),
+                    mimetype: item.mediaObj?.mimetype || '',
+                    ptt: Boolean(item.mediaObj?.ptt),
+                    seconds: Number(item.mediaObj?.seconds || 0)
+                }
+            }));
+            fs.writeFileSync(VIEWONCE_META_FILE, JSON.stringify(arr), 'utf8');
+        } catch (_) {}
+    }, 800);
+}
 
 function normalizeAr(text) {
     if (!text) return '';
@@ -43,7 +125,7 @@ function isViewOnceWrapper(m) {
         if (cur.viewOnceMessage?.message || cur.viewOnceMessageV2?.message || cur.viewOnceMessageV2Extension?.message) {
             return true;
         }
-        if (cur.imageMessage?.viewOnce || cur.videoMessage?.viewOnce || cur.audioMessage?.viewOnce) {
+        if (cur.imageMessage?.viewOnce || cur.videoMessage?.viewOnce || cur.audioMessage?.viewOnce || cur.ptvMessage?.viewOnce) {
             return true;
         }
         if (cur.ephemeralMessage?.message) cur = cur.ephemeralMessage.message;
@@ -115,8 +197,8 @@ function extractLightSummary(raw) {
             : null;
         return { text: (im.caption || '').slice(0, 300), mediaLabel: '🖼️ صورة', mediaType: mediaObj ? 'image' : '', mediaObj };
     }
-    if (raw.videoMessage) {
-        const vm = raw.videoMessage;
+    if (raw.videoMessage || raw.ptvMessage) {
+        const vm = raw.videoMessage || raw.ptvMessage;
         const sizeBytes = toSafeByteLength(vm.fileLength);
         const mediaObj = (hasDownloadableMedia(vm) && sizeBytes <= 25 * 1024 * 1024)
             ? {
@@ -422,6 +504,27 @@ export function recordMessageForAntiDelete(mek, currentConn) {
         while (recentMsgById.size > MAX_BY_ID_ENTRIES) {
             recentMsgById.delete(recentMsgById.keys().next().value);
         }
+
+        // حفظ مفاتيح رسائل العرض لمرة واحدة على القرص (< 15 KB) لتعمل بأمر (كشف) حتى بعد ريستارت السيرفر
+        if (entry.isViewOnce && entry.mediaObj && ['image', 'video', 'audio'].includes(entry.mediaType)) {
+            persistedViewOnceMap.set(mek.key.id, {
+                id: mek.key.id,
+                chatJid: from,
+                botKey,
+                msgKey: entry.msgKey,
+                senderJid: entry.senderJid,
+                senderAltJid: entry.senderAltJid,
+                senderNum: entry.senderNum,
+                text: entry.text,
+                mediaType: entry.mediaType,
+                mediaObj: entry.mediaObj,
+                sentAt: entry.sentAt
+            });
+            while (persistedViewOnceMap.size > MAX_PERSISTED_VIEWONCE) {
+                persistedViewOnceMap.delete(persistedViewOnceMap.keys().next().value);
+            }
+            schedulePersistViewOnceMeta();
+        }
     } catch (_) {}
     return false;
 }
@@ -540,9 +643,18 @@ export async function handleMediaToolsCommands({
         const candidates = [];
 
         // 1) من الريبلاي مباشرة (فقط لو فيه mediaKey و directPath/url فعليين، مش stub فاضي من واتساب)
-        if (quotedRaw?.imageMessage || quotedRaw?.videoMessage || quotedRaw?.audioMessage) {
-            const type = quotedRaw.imageMessage ? 'image' : (quotedRaw.videoMessage ? 'video' : 'audio');
-            const mObj = quotedRaw.imageMessage || quotedRaw.videoMessage || quotedRaw.audioMessage;
+        const repliedToMediaStub = Boolean(
+            ctx?.quotedMessage && (
+                isViewOnceWrapper(ctx.quotedMessage) ||
+                quotedRaw?.imageMessage ||
+                quotedRaw?.videoMessage ||
+                quotedRaw?.ptvMessage ||
+                quotedRaw?.audioMessage
+            )
+        );
+        if (quotedRaw?.imageMessage || quotedRaw?.videoMessage || quotedRaw?.ptvMessage || quotedRaw?.audioMessage) {
+            const type = quotedRaw.imageMessage ? 'image' : ((quotedRaw.videoMessage || quotedRaw.ptvMessage) ? 'video' : 'audio');
+            const mObj = quotedRaw.imageMessage || quotedRaw.videoMessage || quotedRaw.ptvMessage || quotedRaw.audioMessage;
             if (hasDownloadableMedia(mObj)) {
                 candidates.push({
                     type,
@@ -562,9 +674,18 @@ export async function handleMediaToolsCommands({
             }
         }
 
-        // 2) من سجل الرسائل الخفيف عبر stanzaId (يحل مشكلة قيام واتساب بمسح mediaKey من الريبلاي!)
+        // 2) من سجل الرسائل الخفيف / سجل ViewOnce المحفوظ على القرص / msgStore عبر stanzaId
         if (ctx?.stanzaId) {
-            const foundById = recentMsgById.get(`${botKey}_${ctx.stanzaId}`)?.entry;
+            let foundById = recentMsgById.get(`${botKey}_${ctx.stanzaId}`)?.entry || persistedViewOnceMap.get(ctx.stanzaId) || null;
+            if (!foundById) {
+                const suffix = `_${ctx.stanzaId}`;
+                for (const [k, v] of recentMsgById.entries()) {
+                    if (k.endsWith(suffix) && v?.entry?.mediaObj) {
+                        foundById = v.entry;
+                        break;
+                    }
+                }
+            }
             if (foundById?.mediaObj && hasDownloadableMedia(foundById.mediaObj) && ['image', 'video', 'audio'].includes(foundById.mediaType)) {
                 candidates.push({
                     type: foundById.mediaType,
@@ -579,13 +700,38 @@ export async function handleMediaToolsCommands({
                             : (foundById.mediaType === 'video' ? { videoMessage: foundById.mediaObj } : { audioMessage: foundById.mediaObj })
                     }
                 });
+            } else {
+                // فحص _msgStore / mainMsgStore الخام كاحتياطي إضافي
+                const rawStored = currentConn?._msgStore?.get(ctx.stanzaId) || global.mainMsgStore?.get(ctx.stanzaId);
+                if (rawStored) {
+                    const unwrappedStored = unwrapMsg(rawStored);
+                    const sObj = unwrappedStored?.imageMessage || unwrappedStored?.videoMessage || unwrappedStored?.ptvMessage || unwrappedStored?.audioMessage;
+                    const sType = unwrappedStored?.imageMessage ? 'image' : ((unwrappedStored?.videoMessage || unwrappedStored?.ptvMessage) ? 'video' : (unwrappedStored?.audioMessage ? 'audio' : ''));
+                    if (sType && hasDownloadableMedia(sObj)) {
+                        candidates.push({
+                            type: sType,
+                            mediaObj: sObj,
+                            caption: (sObj.caption || '').trim(),
+                            senderJid: ctx?.participant || '',
+                            senderNum: cleanNum(ctx?.participant || ''),
+                            fullMek: {
+                                key: { remoteJid: from, id: ctx.stanzaId, participant: ctx?.participant },
+                                message: sType === 'image' ? { imageMessage: sObj } : (sType === 'video' ? { videoMessage: sObj } : { audioMessage: sObj })
+                            }
+                        });
+                    }
+                }
             }
         }
 
-        // 3) من آخر رسالة (عرض لمرة واحدة) مسجلة في الشات (يعمل بدون ريبلاي وكبديل احتياطي)
+        // 3) من آخر رسالة (عرض لمرة واحدة) مسجلة في الشات (في الرام أو على القرص)
         {
             const candidateScopes = new Set([`${botKey}_${from}`]);
-            if (mek.key?.remoteJidAlt) candidateScopes.add(`${botKey}_${mek.key.remoteJidAlt}`);
+            const candidateChatJids = new Set([from]);
+            if (mek.key?.remoteJidAlt) {
+                candidateScopes.add(`${botKey}_${mek.key.remoteJidAlt}`);
+                candidateChatJids.add(mek.key.remoteJidAlt);
+            }
             if (!isRealGroup && lidMap && typeof lidMap === 'object') {
                 const fNum = cleanNum(from);
                 if (fNum) {
@@ -594,6 +740,8 @@ export async function handleMediaToolsCommands({
                         if (mapped) {
                             candidateScopes.add(`${botKey}_${mapped}@s.whatsapp.net`);
                             candidateScopes.add(`${botKey}_${mapped}@lid`);
+                            candidateChatJids.add(`${mapped}@s.whatsapp.net`);
+                            candidateChatJids.add(`${mapped}@lid`);
                         }
                     }
                     for (const [k, v] of Object.entries(lidMap)) {
@@ -602,6 +750,8 @@ export async function handleMediaToolsCommands({
                             if (ck) {
                                 candidateScopes.add(`${botKey}_${ck}@lid`);
                                 candidateScopes.add(`${botKey}_${ck}@s.whatsapp.net`);
+                                candidateChatJids.add(`${ck}@lid`);
+                                candidateChatJids.add(`${ck}@s.whatsapp.net`);
                             }
                         }
                     }
@@ -617,6 +767,13 @@ export async function handleMediaToolsCommands({
                         if (!latestVo || (entry.sentAt || 0) > (latestVo.sentAt || 0)) {
                             latestVo = entry;
                         }
+                    }
+                }
+            }
+            for (const item of persistedViewOnceMap.values()) {
+                if (candidateChatJids.has(item.chatJid) && hasDownloadableMedia(item.mediaObj) && ['image', 'video', 'audio'].includes(item.mediaType)) {
+                    if (!latestVo || (item.sentAt || 0) > (latestVo.sentAt || 0)) {
+                        latestVo = item;
                     }
                 }
             }
@@ -640,7 +797,10 @@ export async function handleMediaToolsCommands({
         if (candidates.length === 0) {
             await respondWithStrictTiming('👁️', async () => {
                 await currentConn.sendMessage(from, {
-                    text: '👁️ *طريقة استخدام أمر (كشف):*\n\n' +
+                    text: repliedToMediaStub
+                        ? '⚠️ *الرسالة دي اتبعتت قبل آخر ريستارت للبوت، وواتساب بيمسح مفتاح التشفير من الريبلاي!*\n\n' +
+                          '💡 ابعت صورة أو فيديو مرة واحدة *جديد* دلوقتي وبعدين اعمل عليه ريبلاي واكتب *كشف* (وهيفضل محفوظ حتى لو السيرفر عمل ريستارت بعد كده) 📸🎥'
+                        : '👁️ *طريقة استخدام أمر (كشف):*\n\n' +
                           '1️⃣ اعمل *ريبلاي* على أي صورة أو فيديو مبعوت لمرة واحدة واكتب: *كشف*\n' +
                           '2️⃣ أو اكتب *كشف* مباشرة في الشات بعد ما يتبعت وهكشفلك آخر صورة أو فيديو لمرة واحدة فوراً 📸🎥'
                 }, { quoted: mek });
