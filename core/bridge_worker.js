@@ -924,15 +924,56 @@ async function handleBridgeTask(task) {
                 return;
             }
             if (action === 'update' || action === 'git-pull' || type === 'update') {
-                await resolveBridgeTask(task, true, { success: true, message: `🚀 جاري تحديث الخادم (+${WORKER_ID}) وسحب أحدث كود...` });
-                try {
-                    const { exec } = await import('child_process');
-                    exec('git pull origin main', (err, stdout) => {
-                        console.log(`[Bridge Worker: ${WORKER_ID}] تم استلام أمر تحديث وسحب:`, stdout || err?.message);
-                        setTimeout(() => { process.exit(0); }, 1500);
+                const { exec } = await import('child_process');
+                const runCmd = (cmd, timeoutMs = 20000) => new Promise((resolve) => {
+                    exec(cmd, { cwd: BOT_ROOT, timeout: timeoutMs }, (err, stdout, stderr) => {
+                        resolve({
+                            ok: !err,
+                            stdout: String(stdout || '').trim(),
+                            stderr: String(stderr || err?.message || '').trim()
+                        });
                     });
-                } catch (_) {
-                    setTimeout(() => { process.exit(0); }, 1500);
+                });
+
+                const beforeRes = await runCmd('git rev-parse --short HEAD', 5000);
+                const beforeCommit = beforeRes.ok ? beforeRes.stdout : '';
+
+                let pullRes = await runCmd('git fetch origin main && git reset --hard origin/main', 22000);
+                if (!pullRes.ok) {
+                    pullRes = await runCmd('git pull origin main', 22000);
+                }
+
+                const afterRes = await runCmd('git rev-parse --short HEAD', 5000);
+                const afterCommit = afterRes.ok ? afterRes.stdout : '';
+                const changed = Boolean(beforeCommit && afterCommit && beforeCommit !== afterCommit);
+
+                // تثبيت الباكدجات فقط إذا تغير package.json فعلاً (لحماية رام 256MB من OOM)
+                if (changed) {
+                    const diffRes = await runCmd(`git diff --name-only ${beforeCommit} ${afterCommit}`, 5000);
+                    if (diffRes.ok && /(^|\r?\n)package\.json(\r?\n|$)/.test(diffRes.stdout)) {
+                        await runCmd('npm install --no-fund --no-audit --maxsockets=1 --no-package-lock', 45000);
+                    }
+                }
+
+                const summaryMsg = pullRes.ok
+                    ? (changed
+                        ? `✅ تم تحديث (${WORKER_ID}) من ${beforeCommit} ➔ ${afterCommit} وجاري إعادة التشغيل!`
+                        : `✅ (${WORKER_ID}) على أحدث إصدار (${afterCommit || 'main'}) — جاري إعادة التشغيل!`)
+                    : `⚠️ تعذر سحب التحديث على (${WORKER_ID}): ${pullRes.stderr.slice(0, 120)}`;
+
+                console.log(`🔄 [Self-Update: ${WORKER_ID}] ${summaryMsg}`);
+                await resolveBridgeTask(task, pullRes.ok, {
+                    success: pullRes.ok,
+                    workerId: WORKER_ID,
+                    beforeCommit,
+                    afterCommit,
+                    updated: changed,
+                    message: summaryMsg
+                }, pullRes.ok ? null : summaryMsg);
+
+                if (pullRes.ok) {
+                    const exitCode = process.env.pm_id !== undefined ? 0 : 1;
+                    setTimeout(() => { process.exit(exitCode); }, 900);
                 }
             } else {
                 await resolveBridgeTask(task, false, null, 'إجراء نظام غير مدعوم');
