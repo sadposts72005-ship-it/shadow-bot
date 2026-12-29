@@ -1,6 +1,7 @@
 // plugins/shadow-games.js
 // 🎮 ألعاب شادو بوت الإضافية: تحدي | عواصم | فكك | قنبلة | توب
-import { loadDB, modifyUserPoints, getCleanNumber } from '../core/points.js';
+import { loadDB, findUserKeyAndData, modifyUserPoints, getCleanNumber } from '../core/points.js';
+import { sendCommandPoll, closePollsByScope, getConnBotIdKey } from '../core/polls.js';
 
 function normalizeAr(text) {
     if (!text) return '';
@@ -191,9 +192,11 @@ export async function handleShadowGamesCommands({
     rawBody,
     isRealGroup,
     botName = 'شادو بوت',
-    respondWithStrictTiming
+    respondWithStrictTiming,
+    getGroupMetadata
 }) {
     const scope = getScopeKey(currentConn, from);
+    const botIdKey = getConnBotIdKey(currentConn);
     const norm = normalizeAr(normalizedBody || rawBody);
     const replyText = async (emoji, text, mentions = []) => {
         await respondWithStrictTiming(emoji, async () => {
@@ -205,7 +208,7 @@ export async function handleShadowGamesCommands({
     // A) التحقق من إجابات الألعاب الجارية (عواصم / فكك / قنبلة)
     // ═══════════════════════════════════════════════════
 
-    // 1. إجابة لعبة عواصم
+    // 1. إجابة لعبة عواصم (بالاستطلاع أو بالكتابة المباشرة)
     const capGame = activeCapitals.get(scope);
     if (capGame) {
         if (/^(?:تلميح\s*عواصم|تلميح)$/i.test(norm)) {
@@ -213,16 +216,22 @@ export async function handleShadowGamesCommands({
             await replyText('💡', `💡 *تلميح عواصم:* العاصمة تبدأ بحرف *(${firstAns[0]})* وتتكون من *${firstAns.length}* حروف!`);
             return true;
         }
-        if (/^(?:استسلام\s*عواصم|الغاء\s*عواصم|انسحاب\s*عواصم)$/i.test(norm)) {
+        if (/^(?:استسلام\s*عواصم|الغاء\s*عواصم|انسحاب\s*عواصم|عواصم\s*الغاء)$/i.test(norm)) {
             clearTimeout(capGame.timeout);
             activeCapitals.delete(scope);
+            await closePollsByScope(currentConn, `${scope}_capitals`, true).catch(() => {});
             await replyText('🏳️', `🏳️ *تم إنهاء جولة العواصم*\n✅ الإجابة الصحيحة لعاصمة *${capGame.item.country}* هي: *${capGame.item.answers[0]}*`);
             return true;
         }
-        const matched = capGame.item.answers.some(a => normalizeAr(a) === norm);
-        if (matched) {
+        const pollAnsMatch = norm.match(/^جواب_عواصم\s+(.+)$/i);
+        const candidateAns = pollAnsMatch ? normalizeAr(pollAnsMatch[1]) : norm;
+        const matchedCorrect = capGame.item.answers.some(a => normalizeAr(a) === candidateAns);
+        const matchedWrongChoice = pollAnsMatch || (Array.isArray(capGame.choices) && capGame.choices.some(c => normalizeAr(c) === candidateAns));
+
+        if (matchedCorrect) {
             clearTimeout(capGame.timeout);
             activeCapitals.delete(scope);
+            await closePollsByScope(currentConn, `${scope}_capitals`, true).catch(() => {});
             const pts = modifyUserPoints(sender, 150, pushName);
             const sNum = getCleanNumber(sender);
             await replyText(
@@ -232,6 +241,19 @@ export async function handleShadowGamesCommands({
                 `🏛️ *العاصمة:* ${capGame.item.answers[0]}\n` +
                 `💰 *الجائزة:* +150 نقطة (رصيدك: ${pts.points})\n` +
                 `⚡ *${botName}*`,
+                [sender]
+            );
+            return true;
+        } else if (matchedWrongChoice) {
+            clearTimeout(capGame.timeout);
+            activeCapitals.delete(scope);
+            await closePollsByScope(currentConn, `${scope}_capitals`, true).catch(() => {});
+            const sNum = getCleanNumber(sender);
+            await replyText(
+                '❌',
+                `❌ *إجابة خاطئة يا @${sNum}!*\n\n` +
+                `🏛️ *الإجابة الصحيحة لعاصمة ${capGame.item.country} هي:* *${capGame.item.answers[0]}* ✅\n` +
+                `💡 اكتب *عواصم* لجولة جديدة!`,
                 [sender]
             );
             return true;
@@ -266,12 +288,12 @@ export async function handleShadowGamesCommands({
         }
     }
 
-    // 3. تفاعل لعبة قنبلة (انضمام / ابدأ / مرر / ايقاف قنبلة)
+    // 3. تفاعل لعبة قنبلة (انضمام / ابدأ / مرر / الغاء / ايقاف قنبلة)
     const bombGame = activeBombs.get(scope);
     if (bombGame) {
-        if (/^(?:ايقاف\s*قنبله|الغاء\s*قنبله|وقف\s*قنبله)$/i.test(norm)) {
+        if (/^(?:الغاء|إلغاء|الغاء\s*قنبله|إلغاء\s*قنبله|قنبله\s*الغاء|ايقاف\s*قنبله|وقف\s*قنبله|قنبله\s*قف)$/i.test(norm)) {
             clearBombGame(scope);
-            await replyText('🛑', `🛑 *تم إلغاء لعبة القنبلة!*`);
+            await replyText('🛑', `🛑 *تم إلغاء لعبة القنبلة بنجاح!*`);
             return true;
         }
         if (bombGame.stage === 'lobby' && /^(?:انضمام|انضم|دخلني|انا)$/i.test(norm)) {
@@ -358,34 +380,56 @@ export async function handleShadowGamesCommands({
         return true;
     }
 
-    // 2. أمر عواصم
+    // 2. أمر عواصم (بالاستطلاع التفاعلي + 4 اختيارات)
     if (/^(?:\.|\/|!)?(?:عواصم|عاصمه|عاصمة)$/i.test(norm)) {
         if (activeCapitals.has(scope)) {
             const cur = activeCapitals.get(scope);
-            await replyText('🌍', `⚠️ فيه جولة عواصم شغالة بالفعل!\n🏛️ ما هي عاصمة *${cur.item.country}*؟\n💡 اكتب *تلميح عواصم* أو *استسلام عواصم*.`);
+            await replyText('🌍', `⚠️ فيه جولة عواصم شغالة بالفعل!\n🏛️ ما هي عاصمة *${cur.item.country}*؟\n💡 اختار من الاستطلاع أو اكتب *استسلام عواصم*.`);
             return true;
         }
         const item = CAPITALS_LIST[Math.floor(Math.random() * CAPITALS_LIST.length)];
+        const correctCap = item.answers[0];
+        const wrongPool = CAPITALS_LIST
+            .filter(c => normalizeAr(c.answers[0]) !== normalizeAr(correctCap))
+            .sort(() => Math.random() - 0.5)
+            .slice(0, 3)
+            .map(c => c.answers[0]);
+        const choices = [correctCap, ...wrongPool].sort(() => Math.random() - 0.5);
+
         const timeout = setTimeout(async () => {
             if (!activeCapitals.has(scope)) return;
             activeCapitals.delete(scope);
+            await closePollsByScope(currentConn, `${scope}_capitals`, true).catch(() => {});
             await currentConn.sendMessage(from, {
-                text: `⏰ *انتهى وقت جولة العواصم!*\n✅ عاصمة *${item.country}* هي: *${item.answers[0]}*`
+                text: `⏰ *انتهى وقت جولة العواصم!*\n✅ عاصمة *${item.country}* هي: *${correctCap}*`
             }).catch(() => {});
         }, 45000);
         timeout.unref?.();
-        activeCapitals.set(scope, { item, timeout, startedAt: Date.now() });
+        activeCapitals.set(scope, { item, choices, timeout, startedAt: Date.now() });
         pruneMap(activeCapitals);
 
-        await replyText(
-            '🌍',
-            `🌍 *لعبة العواصم — ${botName}* 🏛️\n` +
-            `─── 𖤐 ──── 𖤐 ───\n` +
-            `❓ ما هي عاصمة دولة: *${item.country}* ؟\n\n` +
-            `⏱️ *الوقت:* 45 ثانية\n` +
-            `💰 *الجائزة:* +150 نقطة\n` +
-            `💡 للمساعدة: *تلميح عواصم* | للانسحاب: *استسلام عواصم*`
-        );
+        await respondWithStrictTiming('🌍', async () => {
+            const pollSent = await sendCommandPoll(currentConn, from, {
+                title: `🌍 ما هي عاصمة ${item.country}؟ (اختر الإجابة | +150 نقطة)`,
+                options: [
+                    ...choices.map(c => ({ label: `🏛️ ${c}`, command: `جواب_عواصم ${c}` })),
+                    { label: '🏳️ استسلام / كشف الإجابة', command: 'استسلام عواصم' }
+                ],
+                quoted: mek,
+                botIdKey,
+                deleteOnVote: true,
+                chatScopeKey: `${scope}_capitals`
+            });
+            if (!pollSent) {
+                await currentConn.sendMessage(from, {
+                    text:
+                        `🌍 *لعبة العواصم — ${botName}* 🏛️\n` +
+                        `❓ ما هي عاصمة: *${item.country}*؟\n\n` +
+                        choices.map((c, i) => `${i + 1}️⃣ ${c}`).join('\n') +
+                        `\n\n⏱️ *الوقت:* 45 ثانية | 💰 *الجائزة:* +150 نقطة`
+                }, { quoted: mek });
+            }
+        });
         return true;
     }
 
@@ -421,14 +465,33 @@ export async function handleShadowGamesCommands({
         return true;
     }
 
-    // 4. أمر قنبلة
+    // 4. شرح لعبة قنبلة
+    if (/^(?:\.|\/|!)?(?:شرح\s*قنبله|قنبله\s*شرح|كيف\s*لعب\s*قنبله|شرح\s*لعبه\s*قنبله)$/i.test(norm)) {
+        await replyText(
+            '💣',
+            `💣 *شرح لعبة القنبلة الجماعية — ${botName}* 🔥\n` +
+            `─── 𖤐 ──── 𖤐 ───\n\n` +
+            `📌 *فكرة اللعبة:*\n` +
+            `لعبة جماعية سريعة فيها قنبلة موقوتة بتنتقل بين اللاعبين بوقت عشوائي، واللي تنفجر في إيده بيخرج من الجولة لحد ما يفضل فائز واحد بس!\n\n` +
+            `🎮 *خطوات اللعب:*\n` +
+            `1️⃣ اكتب *قنبلة* لفتح غرفة اللعبة.\n` +
+            `2️⃣ أي عضو عايز يشارك يكتب *انضمام* (أقل عدد لاعبين: 2).\n` +
+            `3️⃣ اكتب *ابدأ قنبلة* لبدء العدّ العشوائي.\n` +
+            `4️⃣ اللاعب اللي القنبلة في إيده يكتب بسرعة *مرر @منشن* (أو *مرر* عشوائي) قبل ما تنفجر فيه!\n` +
+            `5️⃣ لإلغاء اللعبة في أي وقت اكتب *الغاء* أو *الغاء قنبلة*.\n\n` +
+            `🏆 *جائزة الناجي الأخير:* +250 نقطة في البروفايل!`
+        );
+        return true;
+    }
+
+    // 4b. أمر قنبلة
     if (/^(?:\.|\/|!)?(?:قنبله|قنبلة|لعبه\s*قنبله)$/i.test(norm)) {
         if (!isRealGroup) {
             await replyText('⚠️', `⚠️ لعبة القنبلة الجماعية بتتلعب جوه الجروبات بس! 💣`);
             return true;
         }
         if (activeBombs.has(scope)) {
-            await replyText('💣', `⚠️ فيه لعبة قنبلة شغالة بالفعل في الجروب!\n• اكتب *انضمام* للاشتراك أو *ابدأ قنبلة* للانطلاق أو *ايقاف قنبلة* للإلغاء.`);
+            await replyText('💣', `⚠️ فيه لعبة قنبلة شغالة بالفعل في الجروب!\n• اكتب *انضمام* للاشتراك أو *ابدأ قنبلة* للانطلاق أو *الغاء* لإلغاء اللعبة.`);
             return true;
         }
         activeBombs.set(scope, {
@@ -450,15 +513,75 @@ export async function handleShadowGamesCommands({
             `1️⃣ أي حد عايز يلعب يكتب: *انضمام*\n` +
             `2️⃣ لما تتجمعوا (2 أو أكتر) اكتبوا: *ابدأ قنبلة*\n` +
             `3️⃣ اللي معاه القنبلة يكتب *مرر* أو *مرر @منشن* قبل ما تنفجر!\n` +
+            `🛑 للإلغاء: *الغاء* أو *الغاء قنبلة* | 📖 للشرح: *شرح قنبلة*\n` +
             `🏆 *جائزة الناجي الأخير:* +250 نقطة`,
             [sender]
         );
         return true;
     }
 
-    // 5. أمر توب / المتصدرين / ترتيب النقاط
-    if (/^(?:\.|\/|!)?(?:توب|المتصدرين|ترتيب\s*النقاط|الاغنياء|الأغنياء|leaderboard)$/i.test(norm)) {
+    // 5. أمر توب / المتصدرين — يجيب أعضاء الروم الحالي بالنقط بتاعتهم!
+    if (/^(?:\.|\/|!)?(?:توب|المتصدرين|ترتيب\s*النقاط|توب\s*الروم|توب\s*الجروب|الاغنياء|الأغنياء|leaderboard)$/i.test(norm)) {
         const db = loadDB();
+        const medals = ['🥇', '🥈', '🥉', '4️⃣', '5️⃣', '6️⃣', '7️⃣', '8️⃣', '9️⃣', '🔟'];
+
+        if (isRealGroup && typeof getGroupMetadata === 'function') {
+            const meta = await getGroupMetadata();
+            const participants = meta?.participants || [];
+            if (participants.length > 0) {
+                const stripDeviceNum = (j) => String(j || '').split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
+                const myNum = stripDeviceNum(currentConn?.user?.id);
+                const myLidNum = stripDeviceNum(currentConn?.user?.lid);
+                const roomMembers = [];
+                const seenNums = new Set();
+
+                for (const p of participants) {
+                    const pPhone = stripDeviceNum(p.phoneNumber || '');
+                    const pIdNum = stripDeviceNum(p.id || '');
+                    const primaryNum = pPhone || pIdNum;
+                    if (!primaryNum || primaryNum === myNum || primaryNum === myLidNum) continue;
+                    if (seenNums.has(primaryNum)) continue;
+                    seenNums.add(primaryNum);
+
+                    const lookupJid = p.phoneNumber || p.id;
+                    let found = findUserKeyAndData(lookupJid, db);
+                    if (!found.data && p.id && p.id !== lookupJid) {
+                        found = findUserKeyAndData(p.id, db);
+                    }
+                    const u = found.data;
+                    if (u?.isInfinite) continue;
+                    const points = typeof u?.points === 'number' ? u.points : 1000;
+                    const level = u?.level || Math.max(1, Math.floor(points / 1000) + 1);
+                    const mentionJid = p.id || `${primaryNum}@s.whatsapp.net`;
+                    const displayName = (u?.name && u.name !== 'عضو جديد') ? u.name : '';
+                    roomMembers.push({ mentionJid, primaryNum, displayName, points, level });
+                }
+
+                const topRoom = roomMembers
+                    .sort((a, b) => b.points - a.points)
+                    .slice(0, 10);
+
+                if (topRoom.length > 0) {
+                    const mentions = topRoom.map(m => m.mentionJid);
+                    const lines = topRoom.map((u, i) =>
+                        `${medals[i]} @${getCleanNumber(u.mentionJid)}${u.displayName ? ` (${u.displayName})` : ''} — 💰 *${u.points.toLocaleString('en-US')}* نقطة (Lv.${u.level})`
+                    );
+                    await replyText(
+                        '🏆',
+                        `🏆 *متصدرين الروم (توب 10) — ${botName}* 👑\n` +
+                        `📌 *الجروب:* ${meta.subject || 'الروم الحالي'}\n` +
+                        `─── 𖤐 ──── 𖤐 ───\n\n` +
+                        lines.join('\n') +
+                        `\n\n─── 𖤐 ──── 𖤐 ───\n` +
+                        `💡 العب *عواصم / فكك / قنبلة / بكاسة* أو اكتب *يومي* و*عمل* عشان تتصدر الروم!`,
+                        mentions
+                    );
+                    return true;
+                }
+            }
+        }
+
+        // احتياطي في الخاص: أعلى 10 في النظام
         const users = Object.entries(db.users || {})
             .filter(([, u]) => u && typeof u === 'object' && !u.isInfinite)
             .map(([jid, u]) => ({
@@ -476,8 +599,7 @@ export async function handleShadowGamesCommands({
             return true;
         }
 
-        const medals = ['🥇', '🥈', '🥉', '4️⃣', '5️⃣', '6️⃣', '7️⃣', '8️⃣', '9️⃣', '🔟'];
-        const lines = users.map((u, i) => `${medals[i]} *${u.name}* — 💰 ${u.points.toLocaleString('en-US')} نقطة (مستوى ${u.level})`);
+        const lines = users.map((u, i) => `${medals[i]} *${u.name}* — 💰 ${u.points.toLocaleString('en-US')} نقطة (Lv.${u.level})`);
         await replyText(
             '🏆',
             `🏆 *لوحة المتصدرين (توب 10) — ${botName}* 👑\n` +
