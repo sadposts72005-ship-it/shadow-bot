@@ -17,6 +17,11 @@ import downloaderModule, { handleConvertCommand, checkConvertSession } from './p
 import datelsHandler, { extractMessageBody, extractTarget } from './plugins/datels.js';
 import { checkPendingSoundStickerAudio } from './plugins/sticker.js';
 import { recordMessageForAntiDelete, handleMediaToolsCommands } from './plugins/media-tools.js';
+import { handleShadowGamesCommands } from './plugins/shadow-games.js';
+import { handleShadowEconomyCommands } from './plugins/shadow-economy.js';
+import { handleShadowMediaCommands } from './plugins/shadow-media.js';
+import { handleShadowToolsCommands, checkAfkMentionsAndReturn } from './plugins/shadow-tools.js';
+import { handleMatchesCommand } from './plugins/matches.js';
 import { getBotLanguage, setBotLanguage, resolveLanguageInput, translateIncomingForeignCommand } from './core/lang.js';
 import { handleAiCommand } from './plugins/ai.js';
 import { decryptIncomingPollVote, getConnBotIdKey } from './core/polls.js';
@@ -2567,6 +2572,89 @@ export async function handleAllMessages(mek, currentConn) {
                     return (sNum && (pNum === sNum || pLid === sNum)) || (sLid && (pNum === sLid || pLid === sLid));
                 });
             }
+        })) {
+            return;
+        }
+
+        // 💤 فحص منشنات وضع الانشغال (AFK) وعودة العضو تلقائياً
+        checkAfkMentionsAndReturn({
+            mek,
+            currentConn,
+            from,
+            sender,
+            rawBody: body,
+            botName
+        }).catch(() => {});
+
+        // ⚽ أمر متشات (مباريات اليوم وحتى أسبوع + النتائج المنتهية والحية)
+        if (await handleMatchesCommand({
+            mek,
+            currentConn,
+            from,
+            normalizedBody,
+            rawBody: body,
+            botName,
+            respondWithStrictTiming
+        })) {
+            return;
+        }
+
+        // 🎮 ألعاب شادو الإضافية (تحدي | عواصم | فكك | قنبلة | توب)
+        if (await handleShadowGamesCommands({
+            mek,
+            currentConn,
+            from,
+            sender,
+            pushName: mek.pushName || '',
+            normalizedBody,
+            rawBody: body,
+            isRealGroup,
+            botName,
+            respondWithStrictTiming
+        })) {
+            return;
+        }
+
+        // 💰 اقتصاد شادو السريع (يومي | عمل | تحويل | سرقة)
+        if (await handleShadowEconomyCommands({
+            mek,
+            currentConn,
+            from,
+            sender,
+            pushName: mek.pushName || '',
+            normalizedBody,
+            rawBody: body,
+            isRealGroup,
+            botName,
+            respondWithStrictTiming
+        })) {
+            return;
+        }
+
+        // 🎵📸 ميديا وتأثيرات شادو الإضافية (برات | تأثير | لصورة | لصوت)
+        if (await handleShadowMediaCommands({
+            mek,
+            currentConn,
+            from,
+            normalizedBody,
+            rawBody: body,
+            botName,
+            respondWithStrictTiming
+        })) {
+            return;
+        }
+
+        // 🛠️ أدوات شادو اليومية (طقس | عملة | اختصار | باركود | مشغول | بنج | اسماء الله | حكمة)
+        if (await handleShadowToolsCommands({
+            mek,
+            currentConn,
+            from,
+            sender,
+            pushName: mek.pushName || '',
+            normalizedBody,
+            rawBody: body,
+            botName,
+            respondWithStrictTiming
         })) {
             return;
         }

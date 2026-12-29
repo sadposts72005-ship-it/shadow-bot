@@ -4,6 +4,8 @@ import { GoogleGenerativeAI } from '@google/generative-ai';
 import { loadLocalDB } from '../core/database.js';
 import { MENU_COMMAND_GUIDE } from './menu.js';
 import { getBotLanguage } from '../core/lang.js';
+import { fetchMatchesForAi } from './matches.js';
+import { fetchWeatherSummary } from './shadow-tools.js';
 
 // 📚 بناء مرجع مختصر وشامل لكل أوامر البوت مرة واحدة عند التشغيل ليكون الـ AI عارف كل تفاصيل البوت
 const BOT_COMMANDS_COMPACT_GUIDE = (() => {
@@ -410,7 +412,7 @@ export function shouldRunWebSearch(question) {
 
     const { year } = getCurrentCairoDateInfo();
     const forceLiveSignals = new RegExp(
-        `(?:${year}|${year - 1}|السناد[يى]|السنه\\s*د[يى]|العام\\s*الحال[يى]|اليوم|النهارده|دلوقتي|حالي[اًا]?|الان|اخر|أحدث|احدث|جديد|نتيج[هة]|ماتش|مبارا[هة]|دوري|كاس|كأس|بطول[هة]|سعر|اسعار|دولار|دهب|ذهب|بيتكوين|اخبار|خبر|حرب|رئيس|ملك|تشكيل|موعد|ميعاد|ترتيب|مبيعات|اصدار|إصدار|نسخة|نسخه|فيلم|مسلسل|تحديث)`,
+        `(?:${year}|${year - 1}|السناد[يى]|السنه\\s*د[يى]|العام\\s*الحال[يى]|اليوم|النهارده|بكرا|غدا|دلوقتي|حالي[اًا]?|الان|اخر|أحدث|احدث|جديد|عاجل|ترند|نتيج[هة]|نتائج|متشات|ماتشات|ماتش|مبارا[هة]|مباريات|كور[هة]|دوري|كاس|كأس|بطول[هة]|اهلي|زمالك|ريال|برشلون[هة]|ليفربول|صلاح|ميسي|رونالدو|طقس|الجو|حرار[هة]|مطر|سعر|اسعار|دولار|دهب|ذهب|بيتكوين|اخبار|خبر|حرب|رئيس|ملك|تشكيل|موعد|ميعاد|ترتيب|مبيعات|اصدار|إصدار|نسخة|نسخه|فيلم|مسلسل|تحديث)`,
         'i'
     );
     if (forceLiveSignals.test(q)) return true;
@@ -545,6 +547,50 @@ async function fetchLiveExchangeRateIfNeeded(question) {
     return '';
 }
 
+async function fetchLiveWeatherIfNeeded(question) {
+    if (!/(?:طقس|الطقس|الجو|درج[هة]\s*الحرار[هة]|حرار[هة]|مطر|امطار|أمطار|برد|حر\s+اليوم|weather)/i.test(question)) return '';
+    try {
+        const cityMatch = question.match(/(?:في|ف|بـ?|لـ?)\s+([\u0600-\u06FFa-zA-Z]{3,20})/);
+        const city = cityMatch?.[1] || 'القاهرة';
+        const w = await fetchWeatherSummary(city);
+        if (!w) return '';
+        return `- [حالة الطقس الحية الآن في ${w.city}${w.country ? ` (${w.country})` : ''}]: الحرارة ${w.temp}°C (المحسوسة ${w.feelsLike}°C)، الحالة: ${w.condition}، الرطوبة ${w.humidity}%، الرياح ${w.wind} كم/س، العظمى اليوم ${w.maxToday ?? '—'}°C والصغرى ${w.minToday ?? '—'}°C، احتمال المطر ${w.rainProb ?? 0}%، غداً العظمى ${w.maxTomorrow ?? '—'}°C والصغرى ${w.minTomorrow ?? '—'}°C.`;
+    } catch (_) {
+        return '';
+    }
+}
+
+async function fetchLiveFootballIfNeeded(question) {
+    if (!/(?:كور[هة]|متشات|ماتشات|ماتش|مبارا[هة]|مباريات|دوري|ابطال|أبطال|اهلي|أهلي|زمالك|ريال|برشلون|ليفربول|سيتي|ارسنال|تشيلسي|هلال|نصر|صلاح|ميسي|رونالدو|نتيج[هة]|نتائج|ملعب|هدف|اهداف)/i.test(question)) return '';
+    try {
+        const [matchesTxt, sportsNews] = await Promise.all([
+            fetchMatchesForAi(question),
+            fetchGoogleNewsRss('أخبار كرة القدم ' + question.slice(0, 60), 'ar')
+        ]);
+        const parts = [];
+        if (matchesTxt) parts.push('*جدول ونتائج المباريات الحية (ESPN):*\n' + matchesTxt);
+        if (sportsNews.length) parts.push('*آخر أخبار الكورة:*\n' + sportsNews.slice(0, 4).join('\n'));
+        return parts.join('\n\n');
+    } catch (_) {
+        return '';
+    }
+}
+
+async function fetchTopArabicHeadlinesIfNeeded(question) {
+    if (!/(?:اخر\s*الاخبار|آخر\s*الأخبار|اخبار\s*اليوم|أخبار\s*اليوم|اخبار\s*مصر|أخبار\s*مصر|اخبار\s*العالم|ايه\s*الجديد|عاجل)/i.test(question)) return '';
+    try {
+        const res = await axios.get('https://news.google.com/rss?hl=ar&gl=EG&ceid=EG:ar', {
+            headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
+            timeout: 5000
+        });
+        const items = [...String(res.data || '').matchAll(/<item>[\s\S]*?<title>([\s\S]*?)<\/title>/gi)];
+        const lines = items.slice(0, 6).map(m => `- ${decodeHtmlEntities(m[1])}`);
+        return lines.length ? '*أهم عناوين الأخبار العاجلة الآن:*\n' + lines.join('\n') : '';
+    } catch (_) {
+        return '';
+    }
+}
+
 /**
  * تجميع نتائج بحث حية ومتعددة المصادر للإجابة بدقة على أحداث وأسئلة السنة الحالية (2026+)
  */
@@ -559,7 +605,7 @@ export async function fetchLiveWebContext(rawQuestion) {
     const enQuery = await translateTextToEnglish(cleanQ);
     const hasEn = enQuery && enQuery.toLowerCase() !== cleanQ.toLowerCase();
 
-    const [arNews, enNews, bingNews, bingWebEn, bingWebAr, wikiEn, wikiAr, fxRate] = await Promise.all([
+    const [arNews, enNews, bingNews, bingWebEn, bingWebAr, wikiEn, wikiAr, fxRate, liveWeather, liveFootball, topHeadlines] = await Promise.all([
         fetchGoogleNewsRss(cleanQ, 'ar'),
         fetchGoogleNewsRss(hasEn ? enQuery : cleanQ, 'en'),
         fetchBingNewsRss(hasEn ? enQuery : cleanQ),
@@ -567,10 +613,16 @@ export async function fetchLiveWebContext(rawQuestion) {
         fetchBingWebSnippets(cleanQ, 'ar-EG'),
         fetchWikipediaSummary(hasEn ? enQuery : cleanQ, 'en'),
         fetchWikipediaSummary(cleanQ, 'ar'),
-        fetchLiveExchangeRateIfNeeded(rawQuestion)
+        fetchLiveExchangeRateIfNeeded(rawQuestion),
+        fetchLiveWeatherIfNeeded(rawQuestion),
+        fetchLiveFootballIfNeeded(rawQuestion),
+        fetchTopArabicHeadlinesIfNeeded(rawQuestion)
     ]);
 
     const blocks = [];
+    if (liveWeather) blocks.push(liveWeather);
+    if (liveFootball) blocks.push(liveFootball);
+    if (topHeadlines) blocks.push(topHeadlines);
     if (fxRate) blocks.push(fxRate);
     if (wikiEn.length) blocks.push('*معلومات ويكيبيديا الإنجليزية (الأحدث عالمياً):*\n' + wikiEn.slice(0, 3).join('\n'));
     if (wikiAr.length) blocks.push('*معلومات ويكيبيديا العربية:*\n' + wikiAr.slice(0, 2).join('\n'));
@@ -579,7 +631,7 @@ export async function fetchLiveWebContext(rawQuestion) {
     const combinedNews = [...arNews.slice(0, 3), ...bingNews.slice(0, 3), ...enNews.slice(0, 2)];
     if (combinedNews.length) blocks.push('*أحدث الأخبار والتقارير المؤرخة:*\n' + combinedNews.join('\n'));
 
-    return blocks.join('\n\n').slice(0, 6400);
+    return blocks.join('\n\n').slice(0, 7200);
 }
 
 async function queryGemini({ prompt, history = [], systemPrompt, image = null, apiKey }) {
