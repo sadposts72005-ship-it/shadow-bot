@@ -116,10 +116,16 @@ async function getRates() {
 }
 
 // ═══════════════════════════════════════════════════
-// 3) نظام AFK (مشغول) — محدود في الرام
-// ═══════════════════════════════════════════════════
-const afkUsers = new Map(); // cleanNum -> { reason, since, name }
+// 3) نظام AFK (مشغول) — للجروبات فقط ومنفصل تماماً عن "الرد التلقائي (AI)" في الخاص
+//    مخزن حسب البوت + العضو + الجروب لمنع أي تداخل بين البوتات أو المحادثات
+const afkUsers = new Map(); // `${botKey}_${from}_${cleanNum}` -> { reason, since, name }
 const MAX_AFK_USERS = 200;
+
+function getAfkBotKey(conn) {
+    return conn?.isSubBot
+        ? (conn.subBotPhone || getCleanNumber(conn.user?.id) || 'sub')
+        : 'main';
+}
 
 function formatAfkDuration(ms) {
     const mins = Math.floor(ms / 60000);
@@ -175,19 +181,25 @@ export async function checkAfkMentionsAndReturn({
     from,
     sender,
     rawBody,
+    isRealGroup = false,
     botName = 'شادو بوت'
 }) {
+    // 🚫 AFK يعمل في الجروبات فقط — لا يتدخل في الخاص أبداً (الخاص مخصص لـ "الرد التلقائي AI")
+    if (!isRealGroup || !from || !from.endsWith('@g.us')) return;
     const sNum = getCleanNumber(sender);
     if (!sNum) return;
 
+    const botKey = getAfkBotKey(currentConn);
+    const senderKey = `${botKey}_${from}_${sNum}`;
+
     // 1. إذا كان المرسل في وضع AFK وكتب رسالة جديدة (ليست أمر مشغول نفسه) -> نلغيه تلقائياً
     const norm = normalizeAr(rawBody);
-    if (afkUsers.has(sNum) && !/^(?:\.|\/|!)?(?:مشغول|افك|afk)(?:\s|$)/i.test(norm)) {
-        const info = afkUsers.get(sNum);
-        afkUsers.delete(sNum);
+    if (afkUsers.has(senderKey) && !/^(?:\.|\/|!)?(?:مشغول|افك|afk)(?:\s|$)/i.test(norm)) {
+        const info = afkUsers.get(senderKey);
+        afkUsers.delete(senderKey);
         const dur = formatAfkDuration(Date.now() - info.since);
         await currentConn.sendMessage(from, {
-            text: `👋 *أهلاً بعودتك @${sNum}!* ✨\nتم إلغاء وضع الانشغال تلقائياً (كنت مشغول لمدة *${dur}*).`,
+            text: `👋 *أهلاً بعودتك @${sNum}!* ✨\nتم إلغاء وضع الانشغال (AFK) تلقائياً في الجروب (كنت مشغول لمدة *${dur}*).`,
             mentions: [sender]
         }, { quoted: mek }).catch(() => {});
     }
@@ -201,12 +213,12 @@ export async function checkAfkMentionsAndReturn({
     for (const tj of targets) {
         const tNum = getCleanNumber(tj);
         if (!tNum || tNum === sNum) continue;
-        const afk = afkUsers.get(tNum);
+        const afk = afkUsers.get(`${botKey}_${from}_${tNum}`);
         if (afk) {
             const dur = formatAfkDuration(Date.now() - afk.since);
             await currentConn.sendMessage(from, {
                 text:
-                    `💤 *@${tNum} مشغول حالياً* — *${botName}*\n` +
+                    `💤 *@${tNum} مشغول حالياً (AFK)* — *${botName}*\n` +
                     `📝 *السبب:* ${afk.reason}\n` +
                     `⏱️ *منذ:* ${dur}`,
                 mentions: [tj]
@@ -224,6 +236,7 @@ export async function handleShadowToolsCommands({
     pushName,
     normalizedBody,
     rawBody,
+    isRealGroup = false,
     botName = 'شادو بوت',
     respondWithStrictTiming
 }) {
@@ -372,18 +385,27 @@ export async function handleShadowToolsCommands({
         return true;
     }
 
-    // 5. أمر مشغول [السبب] (AFK)
+    // 5. أمر مشغول [السبب] (AFK — للجروبات فقط ومنفصل تماماً عن "الرد التلقائي AI" للخاص)
     const afkMatch = (rawBody || '').trim().match(/^(?:\.|\/|!)?(?:مشغول|افك|afk)(?:\s+([\s\S]+))?$/i);
     if (afkMatch) {
+        if (!isRealGroup || !from || !from.endsWith('@g.us')) {
+            await replyText(
+                'ℹ️',
+                `💤 أمر *مشغول (AFK)* مخصص **للجروبات فقط** (يرد لما حد يعملك منشن جوه الجروب).\n\n` +
+                `🤖 أما للرد بالذكاء الاصطناعي في **الخاص** استخدم أمر:\n*الرد التلقائي*`
+            );
+            return true;
+        }
         const sNum = getCleanNumber(sender);
+        const botKey = getAfkBotKey(currentConn);
         const reason = (afkMatch[1] || 'مشغول حالياً وهرد أول ما أفضى').trim().slice(0, 120);
-        afkUsers.set(sNum, { reason, since: Date.now(), name: pushName || sNum });
+        afkUsers.set(`${botKey}_${from}_${sNum}`, { reason, since: Date.now(), name: pushName || sNum });
         while (afkUsers.size > MAX_AFK_USERS) afkUsers.delete(afkUsers.keys().next().value);
         await replyText(
             '💤',
-            `💤 *تم تفعيل وضع الانشغال (AFK) لـ @${sNum}*\n` +
+            `💤 *تم تفعيل وضع الانشغال (AFK) في هذا الجروب لـ @${sNum}*\n` +
             `📝 *السبب:* ${reason}\n` +
-            `📌 أي شخص هيعملك منشن هرد عليه تلقائياً، ولما ترجع تكتب أي رسالة هيتلغي تلقائي!`,
+            `📌 أي شخص هيعملك منشن في الجروب ده هرد عليه تلقائياً، ولما ترجع تكتب أي رسالة هيتلغي تلقائي!`,
             [sender]
         );
         return true;

@@ -2595,6 +2595,25 @@ export async function handleAllMessages(mek, currentConn) {
             return;
         }
 
+        // 🤖 [نظام "الرد التلقائي" بالذكاء الاصطناعي في الخاص فقط — يعمل قبل أي أمر آخر حتى لا تتعارض إجابة "مشغول دلوقتي" مع أمر AFK]
+        if (await handleAiAutoReplyCommands({
+            mek,
+            currentConn,
+            from,
+            sender,
+            rawBody: body,
+            normalizedBody,
+            isRealGroup,
+            isAbsoluteOwner,
+            isSubBotMainOwner,
+            localDB,
+            subBotConfig,
+            botName,
+            respondWithStrictTiming
+        })) {
+            return;
+        }
+
         // 🖼️🕵️‍♂️ أوامر (محذوف / تغيير خلفية / تغيير بروفايل)
         if (await handleMediaToolsCommands({
             mek,
@@ -2625,15 +2644,18 @@ export async function handleAllMessages(mek, currentConn) {
             return;
         }
 
-        // 💤 فحص منشنات وضع الانشغال (AFK) وعودة العضو تلقائياً
-        checkAfkMentionsAndReturn({
-            mek,
-            currentConn,
-            from,
-            sender,
-            rawBody: body,
-            botName
-        }).catch(() => {});
+        // 💤 فحص منشنات وضع الانشغال (AFK) في الجروبات فقط وعودة العضو تلقائياً (منفصل تماماً عن "الرد التلقائي" في الخاص)
+        if (isRealGroup) {
+            checkAfkMentionsAndReturn({
+                mek,
+                currentConn,
+                from,
+                sender,
+                rawBody: body,
+                isRealGroup,
+                botName
+            }).catch(() => {});
+        }
 
         // ⚽ أمر متشات (مباريات اليوم وحتى أسبوع + النتائج المنتهية والحية)
         if (await handleMatchesCommand({
@@ -2694,7 +2716,7 @@ export async function handleAllMessages(mek, currentConn) {
             return;
         }
 
-        // 🛠️ أدوات شادو اليومية (طقس | عملة | اختصار | باركود | مشغول | بنج | اسماء الله | حكمة)
+        // 🛠️ أدوات شادو اليومية (طقس | عملة | اختصار | باركود | مشغول (جروبات فقط) | بنج | اسماء الله | حكمة)
         if (await handleShadowToolsCommands({
             mek,
             currentConn,
@@ -2703,25 +2725,7 @@ export async function handleAllMessages(mek, currentConn) {
             pushName: mek.pushName || '',
             normalizedBody,
             rawBody: body,
-            botName,
-            respondWithStrictTiming
-        })) {
-            return;
-        }
-
-        // 🤖 [نظام "الرد التلقائي" بالذكاء الاصطناعي في الخاص (باشتراك كود مربوط ببوت واحد فقط)]
-        if (await handleAiAutoReplyCommands({
-            mek,
-            currentConn,
-            from,
-            sender,
-            rawBody: body,
-            normalizedBody,
             isRealGroup,
-            isAbsoluteOwner,
-            isSubBotMainOwner,
-            localDB,
-            subBotConfig,
             botName,
             respondWithStrictTiming
         })) {
