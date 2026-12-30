@@ -22,6 +22,7 @@ import { handleShadowEconomyCommands } from './plugins/shadow-economy.js';
 import { handleShadowMediaCommands } from './plugins/shadow-media.js';
 import { handleShadowToolsCommands, checkAfkMentionsAndReturn } from './plugins/shadow-tools.js';
 import { handleMatchesCommand } from './plugins/matches.js';
+import { handleAiAutoReplyCommands, maybeHandlePrivateAiAutoReply } from './plugins/auto-reply-ai.js';
 import { getBotLanguage, setBotLanguage, resolveLanguageInput, translateIncomingForeignCommand } from './core/lang.js';
 import { handleAiCommand } from './plugins/ai.js';
 import { decryptIncomingPollVote, getConnBotIdKey } from './core/polls.js';
@@ -338,6 +339,22 @@ async function handleEarlyDmAutoReplyIfNeeded(mek, currentConn, from, sender, cl
     const preBotKey = (currentConn.isSubBot || preSubCfg)
         ? (cleanPhoneNumber(preSubCfg?.phone || currentConn.subBotPhone || preNum) || 'sub')
         : 'main_bot';
+    const preRoomKey = `${preBotKey}_${from}`;
+    const isMutedOrSleep = Boolean(botSleepMap.get(preRoomKey) || botMuteMap.get(preRoomKey));
+    const earlyAiHandled = await maybeHandlePrivateAiAutoReply({
+        mek,
+        currentConn,
+        from,
+        sender,
+        rawBody: '',
+        localDB: preLocalDB,
+        subBotConfig: preSubCfg,
+        botName: preSubCfg?.name || 'شادو بوت',
+        isBotOwner: false,
+        isAbsoluteOwner: false,
+        isSleepingOrMuted: isMutedOrSleep
+    });
+    if (earlyAiHandled) return;
     await trySendDmAutoReply({
         mek,
         currentConn,
@@ -345,7 +362,7 @@ async function handleEarlyDmAutoReplyIfNeeded(mek, currentConn, from, sender, cl
         cleanSender,
         localDB: preLocalDB,
         botIdKey: preBotKey,
-        roomKey: `${preBotKey}_${from}`,
+        roomKey: preRoomKey,
         subBotConfig: preSubCfg
     });
 }
@@ -2690,6 +2707,43 @@ export async function handleAllMessages(mek, currentConn) {
             respondWithStrictTiming
         })) {
             return;
+        }
+
+        // 🤖 [نظام "الرد التلقائي" بالذكاء الاصطناعي في الخاص (باشتراك كود مربوط ببوت واحد فقط)]
+        if (await handleAiAutoReplyCommands({
+            mek,
+            currentConn,
+            from,
+            sender,
+            rawBody: body,
+            normalizedBody,
+            isRealGroup,
+            isAbsoluteOwner,
+            isSubBotMainOwner,
+            localDB,
+            subBotConfig,
+            botName,
+            respondWithStrictTiming
+        })) {
+            return;
+        }
+
+        // 🤖 لو أمر "الرد التلقائي" مفعّل على هذا البوت والرسالة في الخاص من شخص غير المالك -> يرد الـ AI بالنيابة عن صاحبه!
+        if (!isRealGroup && !mek.key?.fromMe && (from.endsWith('@s.whatsapp.net') || from.endsWith('@lid'))) {
+            const aiDmHandled = await maybeHandlePrivateAiAutoReply({
+                mek,
+                currentConn,
+                from,
+                sender,
+                rawBody: body,
+                localDB,
+                subBotConfig,
+                botName,
+                isBotOwner,
+                isAbsoluteOwner,
+                isSleepingOrMuted: Boolean(botSleepMap.get(roomKey) || botMuteMap.get(roomKey))
+            });
+            if (aiDmHandled) return;
         }
 
         // 📩 [أمر سجل رد + الرد التلقائي في الخاص مرة واحدة كل 12 ساعة - خاص بصاحب البوت الفرعي والحج الأساسي فقط]
