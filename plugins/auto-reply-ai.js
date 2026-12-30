@@ -265,8 +265,19 @@ function buildUnsubscribedMessage(botName, extraNote = '') {
     );
 }
 
-function getSetupSessionKey(botIdKey, sender) {
-    return `${botIdKey}_${getCleanDigits(sender) || sender}`;
+function getSetupSessionKey(botIdKey, fromOrSender) {
+    return `${botIdKey}_${getCleanDigits(fromOrSender) || fromOrSender}`;
+}
+
+function isBotOwnAutoReplyText(text = '') {
+    const t = String(text || '');
+    return t.includes('ممكن تحط كود الاشتراك') ||
+        t.includes('انت هتفعل الأمر ده ليه') ||
+        t.includes('طب تحب أقول حاجة معينة') ||
+        t.includes('تم تفعيل أمر «الرد التلقائي') ||
+        t.includes('تم تفعيل اشتراك «الرد التلقائي') ||
+        t.includes('تم استرجاع اشتراكك بنجاح') ||
+        t.includes('تم إلغاء خطوات إعداد الرد التلقائي');
 }
 
 function getDmHistory(convKey) {
@@ -450,21 +461,28 @@ export async function handleAiAutoReplyCommands({
     respondWithStrictTiming
 }) {
     const botIdKey = resolveBotIdKey(currentConn, subBotConfig);
-    const sessionKey = getSetupSessionKey(botIdKey, sender);
+    const sessionKey = getSetupSessionKey(botIdKey, from || sender);
+    const fallbackSenderKey = getSetupSessionKey(botIdKey, sender);
     const norm = normalizeAr(normalizedBody || rawBody);
     const rawTrimmed = String(rawBody || '').trim();
     const canManage = isMainBotSocket(currentConn, subBotConfig)
         ? isAbsoluteOwner
         : (isAbsoluteOwner || isSubBotMainOwner);
 
-    // 1. فحص جلسة إعداد تفاعلية جارية لنفس المالك
-    const session = pendingSetupSessions.get(sessionKey);
-    if (session) {
+    // تجاهل أي رسالة صادرة من البوت نفسه (رسائل الإعداد التلقائية) حتى لا تستهلك الجلسة
+    if (isBotOwnAutoReplyText(rawTrimmed)) return false;
+
+    // 1. فحص جلسة إعداد تفاعلية جارية لنفس المالك (يدعم fromMe=true عند مراسلة صاحب البوت لنفسه ويدعم LID/PN)
+    const activeKey = pendingSetupSessions.has(sessionKey)
+        ? sessionKey
+        : (pendingSetupSessions.has(fallbackSenderKey) ? fallbackSenderKey : null);
+    const session = activeKey ? pendingSetupSessions.get(activeKey) : null;
+    if (session && activeKey) {
         if (Date.now() - session.startedAt > SETUP_TTL_MS) {
-            pendingSetupSessions.delete(sessionKey);
-        } else if (canManage && !mek.key?.fromMe) {
-            if (/^(?:الغاء|إلغاء|كنسل|cancel|خروج)$/i.test(norm)) {
-                pendingSetupSessions.delete(sessionKey);
+            pendingSetupSessions.delete(activeKey);
+        } else if (canManage) {
+            if (/^(?:الغاء|إلغاء|كنسل|cancel|خروج|تراجع|وقف)$/i.test(norm)) {
+                pendingSetupSessions.delete(activeKey);
                 await respondWithStrictTiming('🛑', async () => {
                     await currentConn.sendMessage(from, { text: '🛑 تم إلغاء خطوات إعداد الرد التلقائي.' }, { quoted: mek });
                 });
@@ -473,7 +491,7 @@ export async function handleAiAutoReplyCommands({
 
             // خطوة انتظار الكود بعد كتابة "اشتراك الرد التلقائي"
             if (session.step === 'awaiting_code') {
-                pendingSetupSessions.delete(sessionKey);
+                pendingSetupSessions.delete(activeKey);
                 await redeemCodeForBot({
                     codeInput: rawTrimmed,
                     mek, currentConn, from, sender, localDB, botIdKey, subBotConfig, botName, respondWithStrictTiming
@@ -486,7 +504,7 @@ export async function handleAiAutoReplyCommands({
                 const reasonClean = /^(?:لا|مفيش|تخطي|عادي|مش\s*محدد)$/i.test(norm)
                     ? 'مشغول دلوقتي'
                     : rawTrimmed.slice(0, 300);
-                pendingSetupSessions.set(sessionKey, {
+                pendingSetupSessions.set(activeKey, {
                     step: 'awaiting_note',
                     reason: reasonClean,
                     startedAt: Date.now()
@@ -508,7 +526,7 @@ export async function handleAiAutoReplyCommands({
                 const noteClean = /^(?:لا|مفيش|تخطي|عادي|لا\s*شكرا|لأ)$/i.test(norm)
                     ? ''
                     : rawTrimmed.slice(0, 800);
-                pendingSetupSessions.delete(sessionKey);
+                pendingSetupSessions.delete(activeKey);
 
                 const subCheck = await checkBotAutoReplySubscription(currentConn, localDB, botIdKey, subBotConfig);
                 if (!subCheck.active) {
@@ -561,7 +579,7 @@ export async function handleAiAutoReplyCommands({
     }
 
     // 2. أمر: اشتراك الرد التلقائي [كود اختياري]
-    const subMatch = rawTrimmed.match(/^(?:\.|\/|!)?(?:اشتراك\s*(?:ال)?رد\s*(?:ال)?تلقا[يئى]ي|تفعيل\s*كود\s*(?:ال)?رد\s*(?:ال)?تلقا[يئى]ي)(?:\s+([A-Za-z0-9\-]+))?$/i);
+    const subMatch = rawTrimmed.match(/^(?:\.|\/|!)?(?:اشتراك\s*(?:ال)?رد\s*(?:ال)?تلقا[يئى][يئى]|تفعيل\s*كود\s*(?:ال)?رد\s*(?:ال)?تلقا[يئى][يئى])(?:\s+([A-Za-z0-9\-]+))?$/i);
     if (subMatch) {
         if (!canManage) {
             await respondWithStrictTiming('🔒', async () => {
@@ -587,7 +605,7 @@ export async function handleAiAutoReplyCommands({
     }
 
     // 3. أمر: ايقاف الرد التلقائي
-    if (/^(?:\.|\/|!)?(?:ايقاف|إيقاف|وقف|الغاء|إلغاء|قفل|تعطيل)\s*(?:ال)?رد\s*(?:ال)?تلقا[يئى]ي$/i.test(norm)) {
+    if (/^(?:\.|\/|!)?(?:ايقاف|إيقاف|وقف|الغاء|إلغاء|قفل|تعطيل)\s*(?:ال)?رد\s*(?:ال)?تلقا[يئى][يئى]$/i.test(norm)) {
         if (!canManage) {
             if (isRealGroup) return false;
             await respondWithStrictTiming('❌', async () => {
@@ -607,7 +625,7 @@ export async function handleAiAutoReplyCommands({
     }
 
     // 4. أمر: حالة الرد التلقائي
-    if (/^(?:\.|\/|!)?(?:حاله|حالة|معلومات)\s*(?:ال)?رد\s*(?:ال)?تلقا[يئى]ي$/i.test(norm)) {
+    if (/^(?:\.|\/|!)?(?:حاله|حالة|معلومات)\s*(?:ال)?رد\s*(?:ال)?تلقا[يئى][يئى]$/i.test(norm)) {
         if (!canManage) {
             await respondWithStrictTiming('🔒', async () => {
                 await currentConn.sendMessage(from, { text: buildUnsubscribedMessage(botName) }, { quoted: mek });
@@ -640,7 +658,7 @@ export async function handleAiAutoReplyCommands({
     }
 
     // 5. أمر: الرد التلقائي (أو تفعيل الرد التلقائي / رد تلقائي)
-    if (/^(?:\.|\/|!)?(?:تفعيل\s+|تشغيل\s+|تحديث\s+|تعديل\s+)?(?:ال)?رد\s*(?:ال)?تلقا[يئى]ي(?:\s+ai)?$/i.test(norm)) {
+    if (/^(?:\.|\/|!)?(?:تفعيل\s+|تشغيل\s+|تحديث\s+|تعديل\s+)?(?:ال)?رد\s*(?:ال)?تلقا[يئى][يئى](?:\s+ai)?$/i.test(norm)) {
         if (!canManage) {
             await respondWithStrictTiming('🔒', async () => {
                 await currentConn.sendMessage(from, { text: buildUnsubscribedMessage(botName) }, { quoted: mek });
