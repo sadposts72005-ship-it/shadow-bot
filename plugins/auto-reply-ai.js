@@ -7,7 +7,7 @@
 import axios from 'axios';
 import { loadLocalDB, saveLocalDB } from '../core/database.js';
 import { cleanPhoneNumber, loadSubBotsRegistry, saveSubBotsRegistry } from '../core/subbot.js';
-import { askTextAI, formatAiResponseForWhatsApp } from './ai.js';
+import { askTextAI, formatAiResponseForWhatsApp, getShadowBotKnowledgeBlock } from './ai.js';
 
 const RTDB_URL = (process.env.FIREBASE_RTDB_URL || 'https://shadow-bott-default-rtdb.firebaseio.com').replace(/\/+$/, '');
 const HAJJ_TELEGRAM = 'https://t.me/Shadwwmy';
@@ -759,6 +759,9 @@ export async function maybeHandlePrivateAiAutoReply({
     const userPrompt = incomingText || '[أرسل المستخدم رسالة غير نصية مثل استيكر أو صورة أو فويس أو نقطة]';
     const history = getDmHistory(convKey);
 
+    const isMain = isMainBotSocket(currentConn, subBotConfig);
+    const knowledgeBlock = getShadowBotKnowledgeBlock({ isMainBot: isMain });
+
     const systemPrompt =
         `أنت شات ذكاء اصطناعي (AI) واسمك "${botName}"، وتقوم حالياً بالرد على الرسائل الخاصة بالنيابة عن صاحب الرقم (${ownerName}) في غيابه.\n` +
         `المعلومات التي تركها لك صاحب الرقم قبل غيابه (التزم بها بدقة ولا تخترع أي مواعيد أو حقائق من عندك):\n` +
@@ -767,8 +770,13 @@ export async function maybeHandlePrivateAiAutoReply({
         `\nقواعد الرد:\n` +
         `1. في أول رسالة لك مع هذا الشخص وضّح بلطف إنك شات AI بترد بالنيابة عن صاحب الرقم وإن صاحب الرقم مشغول دلوقتي واذكر السبب (وأي ملاحظة تركها إذا كانت مهمة).\n` +
         `2. إذا سألك الشخص أي سؤال عن صاحب الرقم (مثل: هيرجع إمتى؟ فين هو؟ سايبلي رسالة؟) جاوبه بدقة مما تركه لك صاحب الرقم فقط. ولو المعلومة مش موجودة قله بصراحة إنه مقالكش وهيرد عليه أول ما يفضى.\n` +
-        `3. لو الشخص بيكمل دردشة أو يسألك حاجة عادية أو يسلّم، رد عليه بودّ وبأسلوب مصري طبيعي ومختصر (1 إلى 4 سطور بالكتير بدون إطالة).\n` +
-        `4. لو سألك الشخص إزاي يفعّل ميزة "الرد التلقائي" دي لنفسه أو بكام، قوله إنها ميزة مدفوعة (شهر 150ج / شهرين 280ج / 3 شهور 350ج) ويبعت للحج شادو على تليجرام: ${HAJJ_TELEGRAM} (${HAJJ_TELEGRAM_HANDLE}).`;
+        `3. لو الشخص سأل عن *التنصيب* أو *مكان البوت* أو *أي أمر من أوامر البوت*: جاوبه بدقة من المعلومات بالأسفل وابعتله الرابط https://shadow-bott.web.app/ مباشرة!\n` +
+        (isMain
+            ? `4. أنت *البوت الأساسي* للحج شادو — لو الشخص عنده *أي مشكلة* في البوت أو التنصيب أو الربط أو الأوامر، ساعده فوراً خطوة بخطوة بوضوح عشان تحل مشكلته، ولو محتاجة تدخل المالك وجّهه لتليجرام الحج شادو: ${HAJJ_TELEGRAM} (${HAJJ_TELEGRAM_HANDLE}).\n`
+            : `4. أنت *بوت فرعي* — تعرف على البوت ومكان التنصيب والأوامر فقط؛ ولو حد طلب دعم فني أو حل مشكلة معقدة وجّهه للبوت الأساسي أو الحج شادو: ${HAJJ_TELEGRAM} (${HAJJ_TELEGRAM_HANDLE}).\n`) +
+        `5. لو الشخص بيكمل دردشة أو يسألك حاجة عادية أو يسلّم، رد عليه بودّ وبأسلوب مصري طبيعي ومختصر (1 إلى 5 سطور بالكتير بدون إطالة غير لازمة).\n` +
+        `6. لو سألك الشخص إزاي يفعّل ميزة "الرد التلقائي" دي لنفسه أو بكام، قوله إنها ميزة مدفوعة (شهر 150ج / شهرين 280ج / 3 شهور 350ج) ويبعت للحج شادو على تليجرام: ${HAJJ_TELEGRAM} (${HAJJ_TELEGRAM_HANDLE}).\n` +
+        knowledgeBlock;
 
     try {
         const aiReply = await askTextAI(userPrompt, {
